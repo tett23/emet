@@ -1,10 +1,13 @@
 import std::Monoid
 import std::Monad
+import std::Semigroup
 
 pub class Foldable t where {
   foldMap :: Monoid m => (a -> <|e> m) -> t a -> <|e> m
   foldr :: (a -> b -> <|e> b) -> b -> t a -> <|e> b
   foldl' :: (b -> a -> <|e> b) -> b -> t a -> <|e> b
+  foldMap g xs = foldr (\x acc -> append (g x) acc) mempty xs
+  foldl' g acc xs = List.foldl' g acc (foldr (\x rest -> x : rest) [] xs)
 }
 
 pub mapM_ :: (Foldable t, Monad m) => (a -> <|e> m b) -> t a -> <|e> m Unit

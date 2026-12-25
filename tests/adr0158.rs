@@ -6,8 +6,9 @@ mod haskell_project;
 mod wasmtime;
 
 use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use emet::cbor::{encode_cbor, parse_cbor};
@@ -121,6 +122,20 @@ fn vm(src: &str) -> Outcome {
 /// The time that a program may take. It is long, because the tests share the machine.
 const TIME_LIMIT: Duration = Duration::from_secs(120);
 
+/// Starts `command`. On Linux a program that this process has just written is busy while a child
+/// that another test forked still has the file open.
+fn spawn(command: &mut Command) -> Child {
+    for _ in 0..500 {
+        match command.spawn() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            child => return child.expect("run the program"),
+        }
+    }
+    panic!("the program stays busy: {command:?}");
+}
+
 /// Runs a program, and stops it after `TIME_LIMIT`. The output goes to files in `dir`, because
 /// a pipe that nobody reads would block the program.
 fn run_within(mut command: Command, dir: &Path) -> (ExitStatus, String, String) {
@@ -128,12 +143,8 @@ fn run_within(mut command: Command, dir: &Path) -> (ExitStatus, String, String) 
     let [stdout, stderr] = paths
         .each_ref()
         .map(|path| File::create(path).expect("a file"));
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(stdout)
-        .stderr(stderr)
-        .spawn()
-        .expect("run the program");
+    let command = command.stdin(Stdio::null()).stdout(stdout).stderr(stderr);
+    let mut child = spawn(command);
     let start = Instant::now();
     let status = loop {
         if let Some(status) = child.try_wait().expect("wait for the program") {

@@ -3096,6 +3096,54 @@ fn lower_selected_expr(
     if let Some(reference) = comparison_ref(expr, locals, ctx) {
         return EvalExprRef::new(EvalExpr::Comparison(Rc::new(reference)));
     }
+    if let Some(sites) = ctx.class_sites
+        && let Some(canonical) = written_canonical(expr, locals, ctx)
+        && let Some(reference) = ctx.classes.standard_ref(sites, &canonical, expr.span)
+    {
+        let fallback = lower_unwritten_expr(expr, locals, ctx);
+        return ctx
+            .classes
+            .standard_expr(reference, sites, &canonical, expr.span, fallback);
+    }
+    lower_unwritten_expr(expr, locals, ctx)
+}
+
+/// The canonical name of the method or function of the standard library that `expr` names,
+/// when the program writes an instance of a standard class (Emet ADR 0156).
+fn written_canonical(
+    expr: &Spanned<Expr>,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> Option<Rc<str>> {
+    if !ctx.classes.has_written_standard() {
+        return None;
+    }
+    if let Some(canonical) = standard_canonical(&expr.node, locals, ctx) {
+        return Some(canonical);
+    }
+    // A module that another one imports has no names for the methods of the standard library.
+    let Expr::Var(name) = &expr.node else {
+        return None;
+    };
+    if locals.contains(name)
+        || !matches!(
+            ctx.resolve_global_target(name),
+            EvalGlobalTarget::Unresolved
+        )
+    {
+        return None;
+    }
+    let &(canonical, _) = ctx.std_unqualified.get(name)?;
+    crate::standard_classes::method_of(canonical)?;
+    Some(Rc::from(canonical))
+}
+
+/// Lowers an expression that uses no written instance of a standard class.
+fn lower_unwritten_expr(
+    expr: &Spanned<Expr>,
+    locals: &BTreeSet<String>,
+    ctx: &LowerCtx<'_>,
+) -> EvalExprRef {
     if let Some(sites) = ctx.class_sites {
         if let Some(classes) = sites.concrete.get(&expr.span)
             && let Some((canonical, arity)) =
@@ -3132,9 +3180,11 @@ fn lower_selected_expr(
             && let Some(evidence) = sites.calls.get(&expr.span)
             && let EvalGlobalTarget::FnIdx(fn_idx) = ctx.resolve_global_target(name)
         {
-            return EvalExprRef::new(EvalExpr::EvidenceFn(Rc::new(
-                ctx.classes.function_ref(fn_idx, evidence),
-            )));
+            return EvalExprRef::new(EvalExpr::EvidenceFn(Rc::new(ctx.classes.function_ref(
+                fn_idx,
+                evidence,
+                (sites, expr.span),
+            ))));
         }
         if ctx.scope.is_some()
             && matches!(expr.node, Expr::Qualified(_) | Expr::FieldAccess { .. })
@@ -3144,9 +3194,11 @@ fn lower_selected_expr(
                 ..
             } = &*lower_expr_node(expr, locals, ctx)
         {
-            return EvalExprRef::new(EvalExpr::EvidenceFn(Rc::new(
-                ctx.classes.function_ref(*fn_idx, evidence),
-            )));
+            return EvalExprRef::new(EvalExpr::EvidenceFn(Rc::new(ctx.classes.function_ref(
+                *fn_idx,
+                evidence,
+                (sites, expr.span),
+            ))));
         }
     }
     lower_expr_node(expr, locals, ctx)
@@ -6587,11 +6639,22 @@ impl<'a> Machine<'a> {
             }),
             EvalExpr::DeclaredMethod(method) => {
                 match self.program.classes.select(method, env.evidence()) {
-                    Some((fn_def, Some(evidence))) => {
+                    classes::Selected::Function(fn_def, Some(evidence)) => {
                         self.invoke_with_evidence(fn_def, evidence, tail)
                     }
-                    Some((fn_def, None)) => self.invoke_or_partial_fn(fn_def, tail),
-                    None => Ok(Control::Eval {
+                    classes::Selected::Function(fn_def, None) => {
+                        self.invoke_or_partial_fn(fn_def, tail)
+                    }
+                    classes::Selected::Lacking => {
+                        let classes = &self.program.classes;
+                        Err(Box::new(classes.lacking(method, env.evidence())))
+                    }
+                    classes::Selected::Builtin => Ok(Control::Eval {
+                        expr: method.builtin(),
+                        env,
+                        tail,
+                    }),
+                    classes::Selected::Open => Ok(Control::Eval {
                         expr: method.fallback(),
                         env,
                         tail,

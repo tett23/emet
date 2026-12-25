@@ -648,6 +648,9 @@ pub struct StdReference {
     pub range: ByteRange,
     /// The file and position, once [`locate_std_references`] has seen the source.
     pub span: Option<Span>,
+    /// The method of a standard class that the user wrote and the type whose instance it
+    /// needs (Emet ADR 0156).
+    pub method: Option<(String, String)>,
 }
 
 /// Gives each reference its file and position. `locate` returns the file label and the
@@ -891,17 +894,23 @@ impl LowerCtx {
     /// Records that the user refers to the function `callee` at `range`
     /// (Emet ADR 0157).
     fn record_reference(&mut self, callee: &str, range: Option<ByteRange>, scope: &FnLowerScope) {
+        let method = self.copies.used_method(&scope.module_id, range);
         // The user's own functions hold their references themselves.
-        let is_std = callee == appends::UNDECIDED
+        let is_std = method.is_some()
+            || callee == appends::UNDECIDED
             || callee.starts_with("__typeclass")
             || (callee.contains('.') && !callee.starts_with("__"));
-        if is_std && let Some(range) = range {
+        if is_std
+            && !crate::standard_classes::is_module_key(&scope.module_id)
+            && let Some(range) = range
+        {
             self.references.push(StdReference {
                 caller: self.current_fn.clone(),
                 callee: without_rat(callee).to_owned(),
                 module_id: scope.module_id.clone(),
                 range,
                 span: None,
+                method,
             });
         }
     }
@@ -1229,6 +1238,7 @@ fn lower_modules_to_mcore_internal(
         }
     }
 
+    ctx.add_standard_bodies();
     let mut bag = DiagnosticBag::new();
     let mut exports = BTreeMap::new();
     let mut pending_fns: Vec<PendingTopFn> = Vec::new();
@@ -1477,7 +1487,7 @@ fn lower_modules_to_mcore_internal(
                 }
                 let declared = ctx.declared_instance(&m_in.module_id, decl.span);
                 // The methods of an instance with a context are copied where they are used
-                // (Emet ADR 0155). No reference selects a standard instance of the program.
+                // (Emet ADR 0155).
                 let copied = declared
                     .as_ref()
                     .is_some_and(|instance| instance.has_context)
@@ -1499,7 +1509,11 @@ fn lower_modules_to_mcore_internal(
                             &BodyOrigin::new(m_in, &mod_renames),
                         );
                     }
-                    if copied {
+                    if copied
+                        || declared
+                            .as_ref()
+                            .is_some_and(|instance| instance.with_own_vars.contains(&mname))
+                    {
                         continue;
                     }
                     let arity = meqs.first().map_or(0, |e| e.params.len());
@@ -3665,6 +3679,16 @@ fn lower_expr(
             captures: Vec::new(),
         });
     }
+    if let Some((func, arity)) = ctx.written_standard(expr, span, scope, bag) {
+        return Ok(if arity == 0 {
+            build_saturated_call(func, Vec::new(), 0, tail_pos)
+        } else {
+            CoreExpr::Closure {
+                func,
+                captures: Vec::new(),
+            }
+        });
+    }
     if let Some((func, arity)) = class_method_target(ctx, expr, span, scope) {
         ctx.record_reference(&func, span, scope);
         ctx.ensure_typeclass_builtin(&func);
@@ -4722,6 +4746,9 @@ fn lower_app_chain(
         return Ok(ctx.apply_comparison(method, args, tail_pos));
     }
     if let Some((func, arity)) = ctx.planned_standard(head, head_span, scope, bag) {
+        return Ok(build_saturated_call(func, args, arity, tail_pos));
+    }
+    if let Some((func, arity)) = ctx.written_standard(head, head_span, scope, bag) {
         return Ok(build_saturated_call(func, args, arity, tail_pos));
     }
     if let Some((func, arity)) = class_method_target(ctx, head, head_span, scope) {

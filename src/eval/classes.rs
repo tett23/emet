@@ -1,10 +1,12 @@
 //! The methods of the classes that a program declares, selected by the types that the type
 //! checker resolved (Emet ADR 0155).
 
+mod standard;
+
 use super::comparison::{CompareOp, PLANNED, Planned};
 use super::*;
 use crate::comparison::{CompareKind, CompareNode, ComparePlans, PlanId};
-use crate::instances::{InstanceId, InstanceTable, Selection};
+use crate::instances::{Constraint, InstanceId, InstanceTable, Selection};
 
 /// The evidence that a reference had under the evidence of the function around it.
 #[derive(Debug, Clone)]
@@ -33,20 +35,67 @@ impl<T: Clone> Cached<T> {
     }
 }
 
-/// The function of a method, with the evidence that its body needs.
-type Selected = (Rc<FnDef>, Option<Rc<Evidence>>);
+/// What a reference to a method means under the evidence of the function around it.
+#[derive(Debug, Clone)]
+pub(super) enum Selected {
+    /// The function of the method, with the evidence that its body needs.
+    Function(Rc<FnDef>, Option<Rc<Evidence>>),
+    /// The builtin method or function of the standard library (Emet ADR 0156).
+    Builtin,
+    /// The instance does not write the method, which has no default.
+    Lacking,
+    /// The types leave the instance open.
+    Open,
+}
 
-/// A reference to a method of a declared class.
+/// What a [`MethodRef`] names.
+#[derive(Debug, Clone)]
+enum Subject {
+    /// A method of a class for these arguments.
+    Method { class: String, args: Vec<TypeId> },
+    /// A function of the standard library with a body, and its constraints.
+    Function(Vec<Constraint<TypeId>>),
+}
+
+/// A reference to a method of a declared class, or to a method or a function of the standard
+/// library that may use an instance that the program writes.
 #[derive(Debug)]
 pub(super) struct MethodRef {
     name: String,
-    class: String,
-    args: Vec<TypeId>,
+    subject: Subject,
     /// The types of the variables of the signature of the method.
     vars: Evidence,
-    cache: RefCell<Option<Cached<Option<Selected>>>>,
+    cache: RefCell<Option<Cached<Selected>>>,
     /// Selects by the value of an argument, when the types leave the instance open.
     fallback: Option<EvalExprRef>,
+    /// The builtin of a method or a function of the standard library.
+    builtin: Option<EvalExprRef>,
+    site: Site,
+}
+
+/// Where a reference is: the module, and the position in it.
+#[derive(Debug, Clone, Default)]
+pub(super) struct Site {
+    source: Option<(String, Arc<str>)>,
+    range: Option<ByteRange>,
+}
+
+impl Site {
+    fn new(sites: &ResolvedClassSites, range: ByteRange) -> Self {
+        Self {
+            source: sites.declared.source.clone(),
+            range: Some(range),
+        }
+    }
+
+    fn span(&self) -> Span {
+        match (&self.source, self.range) {
+            (Some((file, text)), Some(range)) => {
+                Span::from_source(file.clone(), text, range.start, range.end)
+            }
+            _ => Span::new("<eval>", 1, 1, ByteRange::new(0, 0)),
+        }
+    }
 }
 
 impl MethodRef {
@@ -60,6 +109,10 @@ impl MethodRef {
             .clone()
             .unwrap_or_else(|| EvalExprRef::new(EvalExpr::Unit))
     }
+
+    pub(super) fn builtin(&self) -> EvalExprRef {
+        self.builtin.clone().unwrap_or_else(|| self.fallback())
+    }
 }
 
 /// A reference to a constrained function.
@@ -67,6 +120,8 @@ impl MethodRef {
 pub(super) struct FunctionRef {
     pub(super) fn_idx: usize,
     types: PassedTypes,
+    /// The position, when a diagnostic can need it.
+    site: Option<Site>,
 }
 
 /// The types that a reference passes to a function.
@@ -97,6 +152,13 @@ pub(super) struct ClassRuntime {
     declared: BTreeMap<(String, ByteRange), Declared>,
     methods: RefCell<BTreeMap<(InstanceId, String), Rc<FnDef>>>,
     defaults: RefCell<BTreeMap<(String, String), Rc<FnDef>>>,
+    /// The functions of the standard library with a body, by their canonical names.
+    functions: RefCell<BTreeMap<String, Rc<FnDef>>>,
+    has_written_standard: bool,
+    /// Whether an instance of a standard class lacks a method without a default.
+    has_lacking: bool,
+    /// The last call that gave a function each evidence, for the diagnostic of such a method.
+    calls: RefCell<BTreeMap<Evidence, Site>>,
     /// Each evidence once, so that a reference recognizes the one it had before.
     evidence: RefCell<BTreeMap<Evidence, Rc<Evidence>>>,
 }
@@ -129,12 +191,20 @@ impl ClassRuntime {
                 }
             }
         }
-        Self {
+        let has_written_standard = instances.has_written_standard();
+        let runtime = Self {
             types: RefCell::new(types),
+            has_lacking: instances.has_lacking(),
             instances,
             plans: RefCell::new(plans),
             declared,
+            has_written_standard,
             ..Self::default()
+        };
+        if has_written_standard {
+            runtime.with_standard_bodies()
+        } else {
+            runtime
         }
     }
 
@@ -210,11 +280,15 @@ impl ClassRuntime {
         let mut types = self.types.borrow_mut();
         Some(MethodRef {
             name: name.to_owned(),
-            class: class.clone(),
-            args: args.iter().map(|ty| types.intern(ty)).collect(),
+            subject: Subject::Method {
+                class: class.clone(),
+                args: args.iter().map(|ty| types.intern(ty)).collect(),
+            },
             vars: vars.into_iter().collect(),
             cache: RefCell::new(None),
             fallback: None,
+            builtin: None,
+            site: Site::default(),
         })
     }
 
@@ -222,10 +296,12 @@ impl ClassRuntime {
         &self,
         fn_idx: usize,
         evidence: &BTreeMap<String, crate::typesys::Ty>,
+        (sites, span): (&ResolvedClassSites, ByteRange),
     ) -> FunctionRef {
         FunctionRef {
             fn_idx,
             types: self.passed_types(evidence),
+            site: self.has_lacking.then(|| Site::new(sites, span)),
         }
     }
 
@@ -296,11 +372,14 @@ impl ClassRuntime {
         function: &FunctionRef,
         outer: Option<&Rc<Evidence>>,
     ) -> Rc<Evidence> {
-        if let Some(evidence) = Cached::get(&function.types.cache, outer) {
-            return evidence;
+        let evidence = Cached::get(&function.types.cache, outer).unwrap_or_else(|| {
+            let evidence = self.pass(&function.types.vars, outer);
+            Cached::set(&function.types.cache, outer, Rc::clone(&evidence));
+            evidence
+        });
+        if let Some(site) = &function.site {
+            self.note_call(&evidence, outer, site);
         }
-        let evidence = self.pass(&function.types.vars, outer);
-        Cached::set(&function.types.cache, outer, Rc::clone(&evidence));
         evidence
     }
 
@@ -319,46 +398,63 @@ impl ClassRuntime {
         instances
     }
 
-    /// The method that `method` selects in a function with the evidence `outer`. `None` when
-    /// the types leave the instance open.
-    pub(super) fn select(
-        &self,
-        method: &MethodRef,
-        outer: Option<&Rc<Evidence>>,
-    ) -> Option<Selected> {
+    /// What `method` means in a function with the evidence `outer`.
+    pub(super) fn select(&self, method: &MethodRef, outer: Option<&Rc<Evidence>>) -> Selected {
         if let Some(selected) = Cached::get(&method.cache, outer) {
             return selected;
         }
-        let selected = self.select_uncached(method, outer);
+        let selected = match &method.subject {
+            Subject::Method { class, args } => self.select_method(method, class, args, outer),
+            Subject::Function(goals) => self.select_function(method, goals, outer),
+        };
         Cached::set(&method.cache, outer, selected.clone());
         selected
     }
 
-    fn select_uncached(
+    fn select_method(
         &self,
         method: &MethodRef,
+        class: &str,
+        args: &[TypeId],
         outer: Option<&Rc<Evidence>>,
-    ) -> Option<Selected> {
+    ) -> Selected {
         let mut types = self.types.borrow_mut();
-        let args: Vec<TypeId> = method
-            .args
+        let args: Vec<TypeId> = args
             .iter()
             .map(|&ty| outer.map_or(ty, |outer| types.substitute(ty, outer)))
             .collect();
-        let Selection::Found(instance, evidence) =
-            self.instances.select(&mut types, &method.class, &args)
-        else {
-            return None;
+        let (instance, mut evidence) = match self.instances.select(&mut types, class, &args) {
+            Selection::Found(instance, evidence) => (instance, evidence),
+            Selection::Missing if !args.iter().any(|&arg| types.is_open(arg)) => {
+                return Selected::Builtin;
+            }
+            Selection::Missing | Selection::Undetermined(_) => return Selected::Open,
         };
+        if instance.lacks(&method.name) {
+            return Selected::Lacking;
+        }
+        // The body has the constraints of the method itself too (Emet ADR 0156).
+        for (var, inner) in instance.own_vars(&method.name) {
+            let Some(&ty) = method.vars.get(var) else {
+                return Selected::Open;
+            };
+            let ty = outer.map_or(ty, |outer| types.substitute(ty, outer));
+            evidence.insert(inner.clone(), types.detach(ty));
+        }
         drop(types);
         let key = (instance.id.clone(), method.name.clone());
         if let Some(function) = self.methods.borrow().get(&key) {
             let evidence = (!evidence.is_empty()).then(|| self.share(evidence));
-            return Some((Rc::clone(function), evidence));
+            return Selected::Function(Rc::clone(function), evidence);
         }
-        let key = (method.class.clone(), method.name.clone());
-        let function = Rc::clone(self.defaults.borrow().get(&key)?);
-        Some((function, Some(self.pass(&method.vars, outer))))
+        let key = (class.to_owned(), method.name.clone());
+        match self.defaults.borrow().get(&key) {
+            Some(function) => {
+                let evidence = self.pass(&method.vars, outer);
+                Selected::Function(Rc::clone(function), Some(evidence))
+            }
+            None => Selected::Open,
+        }
     }
 
     /// Whether the program writes an instance of `Eq` or `Ord`.

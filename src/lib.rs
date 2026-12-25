@@ -36,6 +36,7 @@ pub mod reparse;
 pub mod repl;
 pub mod runtime;
 pub mod scope;
+mod standard_classes;
 pub mod stdlib;
 pub mod syntax;
 pub mod testing;

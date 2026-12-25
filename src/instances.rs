@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::comparison::ComparePlans;
 use crate::diagnostic::{ByteRange, Span};
+use crate::standard_classes;
 use crate::type_table::{HeadMatch, TypeId, TypeTable};
 use crate::typesys::{Ty, is_declared_class};
 
@@ -21,13 +23,24 @@ pub(crate) type Constraint<T> = (String, Vec<T>);
 /// The most contexts that a selection follows, as in the type checker.
 const MAX_CONTEXTS: usize = 16;
 
+/// The most constraints that a search for a written instance follows.
+const MAX_GOALS: usize = 1024;
+
 /// An instance that the type checker accepted.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct CheckedInstance {
     pub(crate) class: String,
     pub(crate) head: Vec<Ty>,
     pub(crate) context: Vec<Constraint<Ty>>,
+    /// The methods that the instance writes.
+    pub(crate) methods: BTreeSet<String>,
+    /// For each method with a constraint of its own, the type variables of these constraints
+    /// and their names in the body (Emet ADR 0156).
+    pub(crate) own_vars: BTreeMap<String, OwnVars>,
 }
+
+/// The type variables of the constraints of a method, and their names in its body.
+pub(crate) type OwnVars = BTreeMap<String, String>;
 
 /// A `data` type, for the comparison of its values (Emet ADR 0147).
 #[derive(Debug, Clone)]
@@ -99,9 +112,61 @@ pub(crate) struct InstanceDecl {
     pub(crate) id: InstanceId,
     declaration: ByteRange,
     pub(crate) context: Vec<Constraint<TypeId>>,
+    pub(crate) body: InstanceBody,
+    own_vars: BTreeMap<String, OwnVars>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InstanceBody {
+    /// A program writes these methods.
+    Written(BTreeSet<String>),
+    /// The compiler implements the methods.
+    Builtin,
 }
 
 impl InstanceDecl {
+    fn new(
+        module: &str,
+        declaration: ByteRange,
+        instance: &CheckedInstance,
+        body: InstanceBody,
+        types: &mut TypeTable,
+    ) -> Self {
+        let mut intern = |tys: &[Ty]| tys.iter().map(|t| types.intern(t)).collect();
+        Self {
+            id: InstanceId {
+                module: module.to_owned(),
+                class: instance.class.clone(),
+                head: intern(&instance.head),
+            },
+            declaration,
+            context: instance
+                .context
+                .iter()
+                .map(|(class, args)| (class.clone(), intern(args)))
+                .collect(),
+            body,
+            own_vars: instance.own_vars.clone(),
+        }
+    }
+
+    /// The type variables of the constraints of `method` itself, and their names in its body.
+    pub(crate) fn own_vars(&self, method: &str) -> impl Iterator<Item = (&String, &String)> {
+        self.own_vars.get(method).into_iter().flatten()
+    }
+
+    /// Whether a use of `method`, which the instance does not write, has no body to run.
+    pub(crate) fn lacks(&self, method: &str) -> bool {
+        match &self.body {
+            InstanceBody::Written(methods) => {
+                standard_classes::is_class(&self.id.class)
+                    && !methods.contains(method)
+                    && !standard_classes::has_default(&self.id.class, method)
+            }
+            InstanceBody::Builtin => false,
+        }
+    }
+
     /// Matches the head with `args` and binds its variables.
     fn matches(&self, types: &TypeTable, args: &[TypeId], bound: &mut Evidence) -> HeadMatch {
         self.id
@@ -130,6 +195,9 @@ impl InstanceDecl {
 #[derive(Debug, Default)]
 pub(crate) struct InstanceTable {
     by_class: BTreeMap<String, Vec<InstanceDecl>>,
+    /// The builtin instances of the standard classes, when the program writes an instance of
+    /// one of these classes. No reference selects them, since their methods have no body.
+    builtin: BTreeMap<String, Vec<InstanceDecl>>,
 }
 
 #[derive(Debug)]
@@ -150,22 +218,8 @@ impl InstanceTable {
         let mut table = Self::default();
         for (module, declared) in modules {
             for (&declaration, instance) in &declared.instances {
-                let intern = |types: &mut TypeTable, tys: &[Ty]| {
-                    tys.iter().map(|t| types.intern(t)).collect()
-                };
-                let decl = InstanceDecl {
-                    id: InstanceId {
-                        module: module.clone(),
-                        class: instance.class.clone(),
-                        head: intern(types, &instance.head),
-                    },
-                    declaration,
-                    context: instance
-                        .context
-                        .iter()
-                        .map(|(class, args)| (class.clone(), intern(types, args)))
-                        .collect(),
-                };
+                let body = InstanceBody::Written(instance.methods.clone());
+                let decl = InstanceDecl::new(module, declaration, instance, body, types);
                 table
                     .by_class
                     .entry(instance.class.clone())
@@ -173,7 +227,91 @@ impl InstanceTable {
                     .push(decl);
             }
         }
+        if table.has_written_standard() {
+            for instance in crate::typesys::builtin_instances() {
+                let at = ByteRange::new(0, 0);
+                let decl = InstanceDecl::new("", at, &instance, InstanceBody::Builtin, types);
+                table
+                    .builtin
+                    .entry(instance.class.clone())
+                    .or_default()
+                    .push(decl);
+            }
+        }
         table
+    }
+
+    /// Whether the program writes an instance of a standard class other than `Eq` and `Ord`.
+    pub(crate) fn has_written_standard(&self) -> bool {
+        self.by_class
+            .keys()
+            .any(|class| standard_classes::is_class(class))
+    }
+
+    /// Whether an instance of a standard class lacks a method that has no default.
+    pub(crate) fn has_lacking(&self) -> bool {
+        self.by_class
+            .values()
+            .flatten()
+            .any(|decl| standard_classes::methods_of(&decl.id.class).any(|name| decl.lacks(name)))
+    }
+
+    /// Whether one of `goals`, constraints of standard classes, uses an instance that the
+    /// program writes, also through the contexts of other instances and the fields of a type
+    /// that derives `Show`. Type variables reach none (Emet ADR 0156).
+    pub(crate) fn reaches_written(
+        &self,
+        types: &mut TypeTable,
+        plans: &ComparePlans,
+        goals: Vec<Constraint<TypeId>>,
+    ) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut rest = goals;
+        while let Some(goal) = rest.pop() {
+            if !standard_classes::is_class(&goal.0) || !seen.insert(goal.clone()) {
+                continue;
+            }
+            // Fields whose types grow give new goals without end.
+            if seen.len() > MAX_GOALS {
+                return true;
+            }
+            let (class, args) = goal;
+            if !self.candidates(types, &class, &args).is_empty()
+                && !args
+                    .iter()
+                    .any(|&arg| types.is_variable(arg) || types.is_hole(arg))
+            {
+                return true;
+            }
+            let mut found = false;
+            for decl in self.builtin.get(&class).into_iter().flatten() {
+                let mut bound = Evidence::new();
+                if decl.matches(types, &args, &mut bound) != HeadMatch::Yes {
+                    continue;
+                }
+                found = true;
+                for (class, args) in &decl.context {
+                    let args = args.iter().map(|&arg| types.substitute(arg, &bound));
+                    rest.push((class.clone(), args.collect()));
+                }
+            }
+            let [ty] = args.as_slice() else {
+                continue;
+            };
+            let Some((name, parts)) = types.parts(*ty) else {
+                continue;
+            };
+            let name = name.to_owned();
+            let parts = match plans.fields(&name, *ty, types) {
+                _ if found => continue,
+                Some(ctors) if class == "Show" => {
+                    ctors.into_iter().flat_map(|(_, fields)| fields).collect()
+                }
+                _ => parts,
+            };
+            rest.extend(parts.into_iter().map(|part| (class.clone(), vec![part])));
+        }
+        false
     }
 
     /// The instance that `module` declares at `declaration`.
@@ -324,6 +462,7 @@ mod tests {
                     class: "Size@".to_owned(),
                     head: vec![head],
                     context,
+                    ..CheckedInstance::default()
                 };
                 (ByteRange::new(i, i + 1), instance)
             })

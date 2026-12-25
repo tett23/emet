@@ -93,6 +93,8 @@ impl BaseTypeEnv {
                             name.clone(),
                             ClassInfo {
                                 declared: None,
+                                // No method of these classes has a constraint of its own.
+                                method_constraints: BTreeMap::new(),
                                 supers,
                                 params: params
                                     .iter()
@@ -175,6 +177,7 @@ impl BaseTypeEnv {
                 args: vec![arg],
                 span: ByteRange::new(0, 0),
                 is_written: false,
+                methods: None,
             };
             if let Some(data) = self.typeclassopedia_data.values_mut().find(|data| {
                 head.as_ref()

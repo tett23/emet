@@ -4,6 +4,8 @@
 //! default method are lowered once for each evidence that a reference to them needs. The
 //! bodies are lowered from a queue, so a long chain of calls does not use the stack.
 
+mod standard;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
 
@@ -106,6 +108,9 @@ impl MethodBody {
 pub(super) struct DeclaredInstance {
     pub(super) id: InstanceId,
     pub(super) has_context: bool,
+    /// The methods with constraints of their own, which are copied for each use too (Emet ADR
+    /// 0156).
+    pub(super) with_own_vars: BTreeSet<String>,
 }
 
 pub(super) struct Copies {
@@ -124,6 +129,7 @@ pub(super) struct Copies {
     measured: BTreeSet<CopySource>,
     /// The functions already reported because their types grow without end.
     endless: BTreeSet<CopySource>,
+    standard: standard::StandardUses,
 }
 
 /// A copy to lower.
@@ -133,6 +139,8 @@ struct PendingCopy {
     name: String,
     /// The module and the position of the first reference that needs the copy.
     reference: (String, Option<ByteRange>),
+    /// The position of the call that gave the types of `evidence`, through other copies.
+    origin: (String, Option<ByteRange>),
 }
 
 struct DefaultBody {
@@ -163,6 +171,7 @@ impl Copies {
             growth: GrowthGraph::default(),
             measured: BTreeSet::new(),
             endless: BTreeSet::new(),
+            standard: standard::StandardUses::default(),
         }
     }
 
@@ -268,7 +277,13 @@ impl Copies {
             .instances
             .candidates(&self.types, class, args)
             .into_iter()
-            .map(|(decl, bound)| (decl.id.clone(), decl.context_vars(&self.types), bound))
+            .map(|(decl, bound)| {
+                let own: Vec<(String, String)> = decl
+                    .own_vars(name)
+                    .map(|(var, inner)| (var.clone(), inner.clone()))
+                    .collect();
+                (decl.id.clone(), decl.context_vars(&self.types), own, bound)
+            })
             .collect();
         let default = CopySource::Default {
             class: class.to_owned(),
@@ -278,7 +293,7 @@ impl Copies {
             .defaults
             .get(&(class.to_owned(), name.to_owned()))
             .map(|default| (default.params.clone(), default.vars.clone()));
-        for (instance, context_vars, bound) in candidates {
+        for (instance, context_vars, own_vars, bound) in candidates {
             let written = self
                 .methods
                 .contains_key(&(instance.clone(), name.to_owned()));
@@ -286,6 +301,13 @@ impl Copies {
                 instance,
                 method: name.to_owned(),
             };
+            // The types for the constraints of the method itself, which every instance that
+            // may apply gets (Emet ADR 0156).
+            for (var, inner) in &own_vars {
+                if let Some(&ty) = vars.get(var) {
+                    self.add_flow(caller, (&method, inner), ty, false, call);
+                }
+            }
             match (&bound, &default_vars) {
                 (Some(_), Some((_, needed))) if !written => {
                     for (var, &ty) in vars.iter().filter(|(var, _)| needed.contains(*var)) {
@@ -320,9 +342,16 @@ impl Copies {
             }
             // An instance without the method uses the default for the type of its head.
             if !written
-                && let Some((params, _)) = &default_vars
+                && let Some((params, needed)) = &default_vars
                 && let CopySource::Method { instance, .. } = &method
             {
+                if bound.is_none() {
+                    for (var, &ty) in vars {
+                        if needed.contains(var) && !params.contains(var) {
+                            self.add_flow(caller, (&default, var), ty, false, call);
+                        }
+                    }
+                }
                 for (param, &head) in params.iter().zip(&instance.head) {
                     self.add_flow(&method, (&default, param), head, true, call);
                 }
@@ -390,6 +419,8 @@ enum Target {
     },
     /// A type variable leaves this constraint open.
     Open(Constraint<TypeId>),
+    /// The instance of this class for this type does not write the method.
+    Lacking(Constraint<TypeId>),
 }
 
 fn method_copy(
@@ -423,6 +454,13 @@ impl LowerCtx {
         Some(DeclaredInstance {
             id: instance.id.clone(),
             has_context: !instance.context.is_empty(),
+            with_own_vars: declared
+                .instances
+                .get(&declaration)?
+                .own_vars
+                .keys()
+                .cloned()
+                .collect(),
         })
     }
 
@@ -555,11 +593,23 @@ impl LowerCtx {
                 types.substitute(ty, &scope.evidence)
             })
             .collect();
-        let (instance, evidence) = match instances.select(types, class, &args) {
+        let (instance, mut evidence) = match instances.select(types, class, &args) {
             Selection::Found(instance, evidence) => (instance, evidence),
             Selection::Undetermined(goal) => return Some(Target::Open(goal)),
             Selection::Missing => return Some(Target::Open((class.to_owned(), args))),
         };
+        if instance.lacks(name) {
+            return Some(Target::Lacking((class.to_owned(), args)));
+        }
+        // The body has the constraints of the method itself too (Emet ADR 0156).
+        for (var, inner) in instance.own_vars(name) {
+            let ty = types.intern(sites.calls.get(&span)?.get(var)?);
+            let ty = types.substitute(ty, &scope.evidence);
+            if types.is_open(ty) {
+                return Some(Target::Open((class.to_owned(), vec![ty])));
+            }
+            evidence.insert(inner.clone(), types.detach(ty));
+        }
         let instance = instance.id.clone();
         if let Some(target) = self.method_of((class, name), &instance, evidence, scope) {
             return Some(target);
@@ -606,11 +656,12 @@ impl LowerCtx {
             ..
         } = &mut self.copies;
         let body = methods.get(&(instance.clone(), name.to_owned()))?;
-        let declared = instances.of_class(class);
-        let vars = declared
+        let declared = instances
+            .of_class(class)
             .iter()
-            .find(|declared| declared.id == *instance)?
-            .context_vars(types);
+            .find(|declared| declared.id == *instance)?;
+        let mut vars = declared.context_vars(types);
+        vars.extend(declared.own_vars(name).map(|(_, inner)| inner.clone()));
         let (mut context, mut others): (Evidence, Evidence) = evidence
             .into_iter()
             .partition(|(var, _)| vars.contains(var));
@@ -703,7 +754,8 @@ impl LowerCtx {
                 *ty = types.detach(*ty);
             }
         } else if evidence.is_empty() || evidence.values().any(|&ty| types.is_open(ty)) {
-            return None;
+            // A guess by the argument could miss the instance that the program writes.
+            return self.open_written_goal(span, scope).map(Target::Open);
         }
         Some(Target::Copy {
             source,
@@ -749,6 +801,10 @@ impl LowerCtx {
                 );
                 let at = (scope.module_id.clone(), span);
                 self.report(message, Some(help), ("", Vec::new()), at, bag);
+                Some(reference.to_owned())
+            }
+            Target::Lacking(goal) => {
+                self.report_lacking(&goal, reference, span, scope, bag);
                 Some(reference.to_owned())
             }
             Target::Copy {
@@ -897,11 +953,13 @@ impl LowerCtx {
         self.fn_arities.insert(name.clone(), arity);
         let (source, evidence) = key.clone();
         self.copies.names.insert(key, name.clone());
+        let origin = self.copies.standard.origin(&evidence, &reference);
         self.copies.pending.push_back(PendingCopy {
             source,
             evidence,
             name: name.clone(),
             reference,
+            origin,
         });
         name
     }
@@ -933,6 +991,7 @@ impl LowerCtx {
                 ..
             } = &copy;
             let growth_of = self.copies.measure(source);
+            self.copies.standard.enter(evidence, &copy.origin);
             let evidence = evidence.clone();
             let function = match source {
                 CopySource::Function(function) | CopySource::Head { function, .. } => {
@@ -966,6 +1025,7 @@ impl LowerCtx {
             // The first copy of a method shows how its types grow.
             self.report_endless(&copy, bag);
             self.extra_funcs.extend(function);
+            self.copies.standard.leave();
         }
     }
 
