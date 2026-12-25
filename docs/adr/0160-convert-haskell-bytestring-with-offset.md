@@ -1,6 +1,6 @@
 # ADR 0160: Haskell の `ByteString` を、位置と長さを持つ値として変換する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

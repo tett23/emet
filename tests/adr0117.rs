@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::typesys::check_project_dir;
 
-const EXPECTED_MIMOID_REV: &str = "3707622bede5fc2c7e0ecd68bf9f892e5cc00339";
+const EXPECTED_MIMOID_REV: &str = "cf3770237104445c85b99651a9b9874612c142fd";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -82,10 +82,10 @@ import System.IO.Unsafe (unsafePerformIO)
 
 checkPermissionErr :: Int -> Int
 checkPermissionErr n =
-  let e1 = mkIOError PermissionError "denied" (Just "a.peg")
-      e2 = mkIOError DoesNotExistError "missing" Nothing
-      e3 = mkIOError UnsupportedOperation "unsupported" Nothing
-      e4 = mkIOError UserError "user" Nothing
+  let e1 = mkIOError PermissionError "denied" Nothing (Just "a.peg")
+      e2 = mkIOError DoesNotExistError "missing" Nothing Nothing
+      e3 = mkIOError UnsupportedOperation "unsupported" Nothing Nothing
+      e4 = mkIOError UserError "user" Nothing Nothing
       b1 = if isPermissionError e1 then 1 else 0
       b2 = if isPermissionError e2 then 1 else 0
       b3 = if isPermissionError e3 then 1 else 0
@@ -95,7 +95,7 @@ checkPermissionErr n =
 
 checkTryIoError :: Int -> Int
 checkTryIoError _ =
-  let res = unsafePerformIO (try (ioError (mkIOError PermissionError "denied" (Just "b.peg"))) :: IO (Either IOError Int))
+  let res = unsafePerformIO (try (ioError (mkIOError PermissionError "denied" Nothing (Just "b.peg"))) :: IO (Either IOError Int))
   in case res of
        Left e -> if isPermissionError e then 7 else 2
        Right v -> v
@@ -239,7 +239,7 @@ name = "hs_std_io_error_app"
 version = "0.1.0"
 "#;
     let main_src = r#"
-import hs::System::IO::Error::{isPermissionError, isDoesNotExistError, mkIOError}
+import hs::System::IO::Error::{isPermissionError, isDoesNotExistError, isUserError}
 
 pub main :: Int
 main = 42

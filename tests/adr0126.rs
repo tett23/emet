@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 
-const EXPECTED_MIMOID_REV: &str = "3707622bede5fc2c7e0ecd68bf9f892e5cc00339";
+const EXPECTED_MIMOID_REV: &str = "cf3770237104445c85b99651a9b9874612c142fd";
 const DEFAULT_HOST_STACK_BYTES: usize = 8 * 1024 * 1024;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 const MACHO_PAGE_SIZE: u64 = 0x4000;

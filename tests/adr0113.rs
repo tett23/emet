@@ -9,7 +9,7 @@ use emet::compiler::mcore_ir::{
 };
 use emet::diagnostic::DiagnosticCode;
 
-const EXPECTED_MIMOID_REV: &str = "3707622bede5fc2c7e0ecd68bf9f892e5cc00339";
+const EXPECTED_MIMOID_REV: &str = "cf3770237104445c85b99651a9b9874612c142fd";
 
 fn has_diag_code(err: &emet::diagnostic::DiagnosticBag, code: &'static str) -> bool {
     let expected = DiagnosticCode::from_static(code);

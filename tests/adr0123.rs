@@ -21,7 +21,7 @@ use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
 use wasmtime::wasmtime;
 
-const EXPECTED_MIMOID_REV: &str = "3707622bede5fc2c7e0ecd68bf9f892e5cc00339";
+const EXPECTED_MIMOID_REV: &str = "cf3770237104445c85b99651a9b9874612c142fd";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 

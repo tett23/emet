@@ -3049,7 +3049,7 @@ mod imp {
                             .is_some_and(|f| f.params.len() == args.len())
                 });
             match next {
-                Some((next, _)) if !params.is_empty() || next.ends_with("__inner") => name = next,
+                Some((next, _)) if !params.is_empty() || next.ends_with("__1inner") => name = next,
                 _ => return (name.to_owned(), params.len()),
             }
         }

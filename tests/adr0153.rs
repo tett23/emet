@@ -808,6 +808,67 @@ main = digits 0 (mapHs Haskell.toInt (nums (Haskell.fromInt 1))) * 1000
     }
 }
 
+/// `error` in Haskell stops the program with the code of a run-time error
+/// (`tett23/mimoid ADR 0167`, A3).
+#[test]
+fn adr0153_i4_haskell_error_exits_with_70() {
+    let outputs = Project::new(
+        &[(
+            "M.hs",
+            "module M (stop) where
+stop :: Int -> Int
+stop n = if n == 0 then error \"stopped at zero\" else n
+",
+        )],
+        "import std::Haskell
+import h::{stop}
+
+pub main :: Int
+main = Haskell.toInt (stop (Haskell.fromInt 0))
+",
+    )
+    .assert_fails(
+        "error",
+        &["mimoid: runtime error 9: uncaught exception"],
+        &[],
+    );
+    assert!(!outputs.is_empty());
+    for out in outputs {
+        assert_eq!(out.status.code(), Some(70), "{out:?}");
+    }
+}
+
+/// `Rational` is an exact fraction since `tett23/mimoid ADR 0188`.
+#[test]
+fn adr0153_i4_rational_is_a_ratio_of_integers() {
+    assert_runs(
+        "Rational",
+        &[(
+            "M.hs",
+            "module M (half, third) where
+import Data.Ratio (denominator)
+half :: Int -> Rational
+half n = fromIntegral n / 2
+third :: Rational -> Int
+third r = fromInteger (denominator (r / 3))
+",
+        )],
+        "import std::Haskell
+import h::{half, third}
+
+one :: hs::Prelude::Rational
+one = half (Haskell.fromInt 1)
+
+same :: hs::Prelude::Ratio hs::Prelude::Integer
+same = one
+
+pub main :: Int
+main = Haskell.toInt (third same)
+",
+        "6",
+    );
+}
+
 #[test]
 fn adr0153_i8_exported_emet_functions_use_haskell_types() {
     const CALLS: &str = "module M (quadruple) where
