@@ -178,6 +178,8 @@ struct Builder {
     evidence: Evidence,
     /// The reference that needs it first.
     at: (String, Option<ByteRange>),
+    /// The types that this reference uses the class at, as a diagnostic shows them.
+    shown: String,
 }
 
 /// What an alias in the place of the name of a function stands for.
@@ -518,6 +520,7 @@ impl LowerCtx {
         args: &[TypeId],
         scope: &FnLowerScope,
     ) -> Option<CoreExpr> {
+        let shown = shown_types(self.copies.types(), args);
         let (types, instances) = self.copies.types_and_instances();
         let found = match instances.select(types, class, args) {
             Selection::Found(instance, bound) => {
@@ -572,12 +575,12 @@ impl LowerCtx {
             });
         }
         let arity = dicts.len();
-        let name = self.builder(source);
+        let name = self.builder(source, shown);
         Some(build_saturated_call(name, dicts, arity, false))
     }
 
     /// The function that makes the dictionaries of `source`.
-    fn builder(&mut self, source: DictSource) -> String {
+    fn builder(&mut self, source: DictSource, shown: String) -> String {
         if let Some(builder) = self.dictionaries.builders.get(&source) {
             return builder.name.clone();
         }
@@ -633,6 +636,7 @@ impl LowerCtx {
             dicts,
             evidence,
             at: self.dictionaries.at.clone(),
+            shown,
         };
         self.dictionaries.builders.insert(source, builder);
         name
@@ -899,14 +903,13 @@ impl LowerCtx {
                     && let Some(function) = &function
                     && !is_module_key(&builder.at.0)
                 {
-                    let shown = shown_types(self.copies.types(), &args);
                     self.references.push(StdReference {
                         caller: name.clone(),
                         callee: function.clone(),
                         module_id: builder.at.0.clone(),
                         range,
                         span: None,
-                        method: Some((method.clone(), shown)),
+                        method: Some((method.clone(), builder.shown.clone())),
                     });
                 }
                 function

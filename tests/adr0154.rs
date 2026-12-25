@@ -11,6 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use emet::compiler::BuildConfig;
+use emet::compiler::mcore::{CoreFunc, CoreProgram};
 use emet::compiler::mcore_ir::emit_mcore_ir_artifacts;
 use emet::diagnostic::DiagnosticBag;
 use emet::syntax::parse_module;
@@ -247,6 +248,19 @@ fn run_vm_child(name: &str) {
     assert!(status.success(), "{name}: {status}");
 }
 
+/// The exit code of `emet check` for `src`, on a stack like that of the main thread.
+fn check_on_main_stack(name: &str, src: &str) -> i32 {
+    let ws = backends::Workspace::new(name);
+    let input = ws.write("main.emet", src);
+    let args = [
+        "check".to_owned(),
+        input.to_str().expect("UTF-8 path").to_owned(),
+    ];
+    let check = move || emet::run_cli(&args, &mut std::io::sink(), &mut std::io::stderr());
+    let child = std::thread::Builder::new().stack_size(8 << 20).spawn(check);
+    child.expect("start the thread").join().expect("no panic")
+}
+
 const VM_CHILD: &str = "EMET_ADR0154_VM_CHILD";
 
 /// The type doubles 60 times. The value and the dictionary hold the one before them twice, so a
@@ -261,6 +275,7 @@ fn adr0154_i6_a3_doubling_type_uses_little_memory() {
         .map(|(n, f)| (n, program(f, "f 60 one")));
     if std::env::var_os(VM_CHILD).is_some() {
         for (name, src) in &rows {
+            assert_eq!(check_on_main_stack(name, src), 0, "{name}");
             assert_eq!(backends::vm_eval(src), Ok(7), "{name}");
         }
         return;
@@ -370,19 +385,27 @@ fn adr0154_i5_arithmetic_on_growing_type_is_rejected() {
     }
 }
 
-#[test]
-fn adr0154_i4_other_calls_still_compile() {
-    let twice = format!(
+/// A class whose default method calls another method.
+fn default_method() -> String {
+    format!(
         "{}instance Size a => Size (Box a) where {{\n  size n (Box x) = size n x + 1\n}}",
         SIZE.replace(
             "size :: Int -> a -> Int\n",
             "size :: Int -> a -> Int\n  twice :: a -> Int\n  twice x = size 0 x + size 0 x\n",
         )
-    );
+    )
+}
+
+#[test]
+fn adr0154_i4_other_calls_still_compile() {
     assert_rows(&[
         ("unused", program(LIST, "one"), 1),
         ("swap", program(SWAP, "int (f 3 one True)"), 1),
-        ("default", program(&twice, "twice (Box (Box one))"), 6),
+        (
+            "default",
+            program(&default_method(), "twice (Box (Box one))"),
+            6,
+        ),
         (
             "unconstrained",
             program(
@@ -457,19 +480,11 @@ fn adr0154_i1_i2_builtin_that_a_target_lacks_is_not_in_a_dictionary() {
 
 /// The versions of `function`, and how many of them receive a dictionary.
 fn copies(src: &str, function: &str) -> (usize, usize) {
-    let mut bag = DiagnosticBag::new();
-    let module = parse_module(FILE, src, &mut bag).expect("parses");
-    let config = BuildConfig {
-        optimize: false,
-        ..BuildConfig::default()
-    };
-    let art = emit_mcore_ir_artifacts(FILE, src, &module, &config).expect("compiles");
+    let core = core(src);
     let prefix = format!("{function}__ev_");
-    let funcs = art.core.funcs.iter();
+    let funcs = core.funcs.iter();
     let versions: Vec<_> = funcs.filter(|f| f.name.starts_with(&prefix)).collect();
-    let is_given = |f: &&&emet::compiler::mcore::CoreFunc| {
-        f.params.first().is_some_and(|p| p.starts_with("__dict_"))
-    };
+    let is_given = |f: &&&CoreFunc| f.params.first().is_some_and(|p| p.starts_with("__dict_"));
     (versions.len(), versions.iter().filter(is_given).count())
 }
 
@@ -485,6 +500,105 @@ fn adr0154_i1_i3_copy_count() {
     let sum = levels_with_sum(9);
     assert_eq!(copies(&sum, "f9"), (512, 0));
     assert_eq!(copies(&program(LIST, "int (f 3 one)"), "f"), (1, 1));
+}
+
+/// The core program of `src`, before the optimizer.
+fn core(src: &str) -> CoreProgram {
+    let mut bag = DiagnosticBag::new();
+    let module = parse_module(FILE, src, &mut bag).expect("parses");
+    let config = BuildConfig {
+        optimize: false,
+        ..BuildConfig::default()
+    };
+    let art = emit_mcore_ir_artifacts(FILE, src, &module, &config);
+    art.unwrap_or_else(|bag| panic!("{}", backends::render(&bag, src)))
+        .core
+}
+
+/// The number of the copies that receive a dictionary. The unused original of a function with
+/// constraints also has parameters with this prefix.
+fn given_functions(core: &CoreProgram) -> usize {
+    let is_dictionary = |p: &String| p.starts_with("__dict_");
+    let is_given = |f: &&CoreFunc| f.name.contains("__ev_") && f.params.iter().any(is_dictionary);
+    core.funcs.iter().filter(is_given).count()
+}
+
+/// The default method `twice` calls `size` at the type of its instance, which only looks like
+/// a type that grows.
+#[test]
+fn adr0154_i4_default_method_receives_no_dictionary() {
+    let src = program(&default_method(), "twice (Box (Box one))");
+    assert_eq!(given_functions(&core(&src)), 0);
+    let grows = program(LIST, "int (f 3 one)");
+    assert_ne!(given_functions(&core(&grows)), 0);
+}
+
+/// The names in `text` without the numbers that the compiler adds.
+fn without_numbers(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '_' {
+            while chars.next_if(char::is_ascii_digit).is_some() {}
+        }
+    }
+    out
+}
+
+/// A line for a file: its path, the number of its functions, and the FNV-1a hash of their
+/// bodies in the order of the text.
+fn summary(path: &str) -> String {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    let src = std::fs::read_to_string(root.join(path)).expect("a file of the repository");
+    let core = core(&src);
+    assert_eq!(given_functions(&core), 0, "{path}: no type variable grows");
+    let funcs = core.funcs.iter();
+    let mut funcs: Vec<String> = funcs.map(|f| without_numbers(&format!("{f:?}"))).collect();
+    funcs.sort_unstable();
+    let bytes = funcs.iter().flat_map(|f| f.bytes().chain(*b"\n"));
+    let hash = bytes.fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{path}\t{}\t{hash:016x}\n", funcs.len())
+}
+
+/// The programs without a type variable that grows have the functions that they had before the
+/// dictionaries, except that an unused function whose callee has no code is gone (ADR 0144). A
+/// change to the lowering that is meant to change these functions replaces the table with the
+/// one that this test prints.
+#[test]
+fn adr0154_i4_a5_other_programs_unchanged() {
+    const EXPECTED: &str = include_str!("fixtures/adr0154/functions.tsv");
+    let paths = EXPECTED.lines().filter_map(|line| line.split('\t').next());
+    let got: String = paths.map(summary).collect();
+    assert_eq!(
+        got, EXPECTED,
+        "tests/fixtures/adr0154/functions.tsv:\n{got}"
+    );
+}
+
+/// The diagnostic for a builtin that a target lacks shows the type with the type variable of
+/// the function, not with a number of the compiler.
+#[test]
+fn adr0154_i5_builtin_in_a_dictionary_shows_the_type_variable() {
+    let decls = "f :: Show item => Int -> item -> String\n\
+                 f n x = n <= 0 ? show x : f (n - 1) [x]";
+    let src = program(decls, "int (f 3 one == \"[[[1]]]\")");
+    for (backend, res) in backends::results("show", &src) {
+        match (backend, res) {
+            ("tree", res) => assert_eq!(res, Ok(1)),
+            ("vm", Err(e)) => assert!(e.contains("E02102"), "{e}"),
+            (_, Err(e)) => {
+                let message = "`show` for `List item` is not supported on this target";
+                assert!(
+                    e.contains("E09008") && e.contains(message),
+                    "{backend}: {e}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+    }
 }
 
 /// The place of the diagnostic is the operator, and the place of the second one is the call
