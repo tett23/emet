@@ -222,6 +222,7 @@ impl Plans {
         match node {
             CompareNode::Structural
             | CompareNode::ByValue
+            | CompareNode::Given
             | CompareNode::Method { .. }
             | CompareNode::Via { .. } => Self::Structural,
             CompareNode::Elements(plan) | CompareNode::Down(plan) => Self::Same(*plan),

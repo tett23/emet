@@ -12,7 +12,7 @@ use crate::typesys::bare_name;
 use super::planned::Comparer;
 use super::{
     CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, CtorMeta, FnLowerScope, LowerCtx,
-    OperandRepr, PrimOp, build_saturated_call, standard_name,
+    OperandRepr, PrimOp, standard_name,
 };
 
 /// The types of the values that a program compares by their structure.
@@ -43,6 +43,9 @@ pub(super) enum Method {
     Ordering,
     Min(Tie),
     Max(Tie),
+    /// `>` and `>=`, which only the dictionaries have (see [`super::dictionaries::OPERATORS`]).
+    Greater,
+    GreaterEqual,
 }
 
 /// The argument that `min` or `max` returns when the two are equal.
@@ -65,6 +68,26 @@ impl Method {
         })
     }
 
+    /// The method that has the name `name` in its class.
+    pub(super) fn from_name(name: &str) -> Option<Self> {
+        let all = [
+            Self::Eq,
+            Self::Neq,
+            Self::Compare,
+            Self::Ordering,
+            Self::Min(Tie::First),
+            Self::Max(Tie::First),
+            Self::Greater,
+            Self::GreaterEqual,
+        ];
+        all.into_iter().find(|method| method.names().1 == name)
+    }
+
+    /// Whether the other methods of the class follow from this one.
+    pub(super) const fn is_primary(self) -> bool {
+        matches!(self, Self::Eq | Self::Compare)
+    }
+
     /// The class and the name in it.
     const fn names(self) -> (&'static str, &'static str) {
         match self {
@@ -74,7 +97,15 @@ impl Method {
             Self::Ordering => ("Ord", "ordering"),
             Self::Min(_) => ("Ord", "min"),
             Self::Max(_) => ("Ord", "max"),
+            Self::Greater => ("Ord", ">"),
+            Self::GreaterEqual => ("Ord", ">="),
         }
+    }
+
+    /// This method, where `max` or `min` returns the second one of two equal arguments when
+    /// `is_second` holds.
+    pub(super) fn returning(self, is_second: bool) -> Self {
+        self.choosing(&mut |_| is_second)
     }
 
     /// This method, where `takes_second` tells for `max` or `min` which one of two equal
@@ -94,10 +125,15 @@ impl Method {
         }
     }
 
-    const fn kind(self) -> CompareKind {
+    pub(super) const fn kind(self) -> CompareKind {
         match self {
             Self::Eq | Self::Neq => CompareKind::Eq,
-            Self::Compare | Self::Ordering | Self::Min(_) | Self::Max(_) => CompareKind::Ord,
+            Self::Compare
+            | Self::Ordering
+            | Self::Min(_)
+            | Self::Max(_)
+            | Self::Greater
+            | Self::GreaterEqual => CompareKind::Ord,
         }
     }
 }
@@ -209,13 +245,13 @@ impl LowerCtx {
             Comparison::Default(method, comparer) if args.len() == 2 => {
                 let y = args.remove(1);
                 let x = args.remove(0);
-                return self.comparison(method, &comparer, x, y);
+                return self.comparison(method, &comparer, x, y, false);
             }
             Comparison::Default(method, comparer) => {
                 (self.comparison_function(method, &comparer), 2)
             }
         };
-        build_saturated_call(function, args, arity, is_tail)
+        self.saturated(function, args, arity, is_tail)
     }
 
     /// The function for `method` on values of one type, for the places that need a function.
@@ -227,7 +263,7 @@ impl LowerCtx {
         let name = self.fresh(&format!("compare_{}", method.names().1));
         self.comparison_functions.insert(key, name.clone());
         self.fn_arities.insert(name.clone(), 2);
-        let body = self.comparison(method, comparer, var("x"), var("y"));
+        let body = self.comparison(method, comparer, var("x"), var("y"), false);
         self.extra_funcs.push(CoreFunc {
             name: name.clone(),
             is_pub: false,
@@ -239,18 +275,21 @@ impl LowerCtx {
         name
     }
 
-    fn comparison(
+    pub(super) fn comparison(
         &mut self,
         method: Method,
         comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
+        is_tail: bool,
     ) -> CoreExpr {
         let zero = || CoreExpr::Lit(CoreLit::Nat(BigNat::zero()));
         match method {
-            Method::Eq => self.planned_operator(PrimOp::Eq, comparer, x, y),
-            Method::Neq => self.planned_operator(PrimOp::Ne, comparer, x, y),
-            Method::Compare => self.planned_order(comparer, x, y),
+            Method::Eq => self.planned_operator(PrimOp::Eq, comparer, x, y, is_tail),
+            Method::Neq => self.planned_operator(PrimOp::Ne, comparer, x, y, false),
+            Method::Compare => self.planned_order(comparer, x, y, is_tail),
+            Method::Greater => self.ordered(PrimOp::Gt, comparer, x, y),
+            Method::GreaterEqual => self.ordered(PrimOp::Ge, comparer, x, y),
             Method::Ordering => {
                 let order = self.fresh("order");
                 let is = |op| prim(op, OperandRepr::Exact, var(&order), zero());
@@ -263,12 +302,12 @@ impl LowerCtx {
                         self.ordering_ctor("GT"),
                     ),
                 );
-                let value = self.planned_order(comparer, x, y);
+                let value = self.planned_order(comparer, x, y, false);
                 let_(order, value, body)
             }
             Method::Min(tie) | Method::Max(tie) => {
                 let (a, b) = (self.fresh("a"), self.fresh("b"));
-                let order = self.planned_order(comparer, var(&a), var(&b));
+                let order = self.planned_order(comparer, var(&a), var(&b), false);
                 let is_min = matches!(method, Method::Min(_));
                 // The order for which the result is the argument that equal ones give.
                 let (op, chosen, other) = match (is_min, tie) {

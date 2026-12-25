@@ -1100,6 +1100,52 @@ impl VmRc {
     }
 }
 
+/// The values inside a tuple, a list or a constructor. A copy of the value shares them, so a
+/// value that holds the one before it twice at each level takes memory in proportion to its
+/// depth (Emet ADR 0154).
+#[derive(Debug, Clone)]
+struct VmFields(Rc<Vec<VmVal>>);
+
+impl VmFields {
+    fn as_slice(&self) -> &[VmVal] {
+        &self.0
+    }
+
+    /// The values. Copies them if another value shares them.
+    fn into_vec(self) -> Vec<VmVal> {
+        Rc::unwrap_or_clone(self.0)
+    }
+}
+
+impl std::ops::Deref for VmFields {
+    type Target = [VmVal];
+
+    fn deref(&self) -> &[VmVal] {
+        &self.0
+    }
+}
+
+impl From<Vec<VmVal>> for VmFields {
+    fn from(values: Vec<VmVal>) -> Self {
+        Self(Rc::new(values))
+    }
+}
+
+impl FromIterator<VmVal> for VmFields {
+    fn from_iter<I: IntoIterator<Item = VmVal>>(values: I) -> Self {
+        values.into_iter().collect::<Vec<_>>().into()
+    }
+}
+
+impl IntoIterator for VmFields {
+    type Item = VmVal;
+    type IntoIter = std::vec::IntoIter<VmVal>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
 #[derive(Debug, Clone)]
 enum VmVal {
     Unit,
@@ -1115,8 +1161,8 @@ enum VmVal {
         type_tag: String,
         handle: u64,
     },
-    Tuple(Vec<VmVal>),
-    List(Vec<VmVal>),
+    Tuple(VmFields),
+    List(VmFields),
     Bytes(ByteSlice),
     ByteString(ByteSlice),
     Text(TextSlice),
@@ -1126,7 +1172,7 @@ enum VmVal {
         tag: u32,
         ctor_name: String,
         field_names: Option<Vec<String>>,
-        fields: Vec<VmVal>,
+        fields: VmFields,
         rc: VmRc,
     },
     ReuseToken(Option<(Rc<Cell<usize>>, Rc<LiveCellGuard>)>),
@@ -1508,7 +1554,7 @@ impl<'a> Vm<'a> {
             tag: 0,
             ctor_name: "__Record".to_owned(),
             field_names: Some(names),
-            fields,
+            fields: fields.into(),
             rc: VmRc::new_one(&self.live_heap_cells),
         }
     }
@@ -1543,7 +1589,7 @@ impl<'a> Vm<'a> {
                 }
                 VmVal::List(rest) => {
                     out.extend(rest);
-                    return Ok(VmVal::List(out));
+                    return Ok(VmVal::List(out.into()));
                 }
                 _ => return Err(vm_err("E02101", "the rest of a list is not a list")),
             }
@@ -1836,14 +1882,14 @@ impl<'a> Vm<'a> {
                 for x in xs {
                     out.push(self.deep_force(x, depth)?);
                 }
-                Ok(VmVal::Tuple(out))
+                Ok(VmVal::Tuple(out.into()))
             }
             VmVal::List(xs) => {
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs {
                     out.push(self.deep_force(x, depth)?);
                 }
-                Ok(VmVal::List(out))
+                Ok(VmVal::List(out.into()))
             }
             VmVal::LazyCons(cell) => {
                 // Deep forcing demands the `lazy` rest too (Emet ADR 0134).
@@ -1873,7 +1919,7 @@ impl<'a> Vm<'a> {
                     tag,
                     ctor_name,
                     field_names,
-                    fields: out,
+                    fields: out.into(),
                     rc,
                 })
             }
@@ -1963,15 +2009,17 @@ impl<'a> Vm<'a> {
                     Some(FloatResult::Rat(r)) => Ok(VmVal::Rat(r)),
                     Some(FloatResult::Integer(n)) => Ok(VmVal::Int(n)),
                     Some(FloatResult::Split(n, x)) => {
-                        Ok(VmVal::Tuple(vec![VmVal::Int(n), VmVal::Floating(x)]))
+                        Ok(VmVal::Tuple(vec![VmVal::Int(n), VmVal::Floating(x)].into()))
                     }
-                    Some(FloatResult::List(xs)) => {
-                        Ok(VmVal::List(xs.into_iter().map(VmVal::Floating).collect()))
-                    }
-                    Some(FloatResult::Decoded(m, e)) => Ok(VmVal::Tuple(vec![
-                        VmVal::Int(m),
-                        VmVal::Int(BigInt::from_i64(e)),
-                    ])),
+                    Some(FloatResult::List(xs)) => Ok(VmVal::List(
+                        xs.into_iter()
+                            .map(VmVal::Floating)
+                            .collect::<Vec<_>>()
+                            .into(),
+                    )),
+                    Some(FloatResult::Decoded(m, e)) => Ok(VmVal::Tuple(
+                        vec![VmVal::Int(m), VmVal::Int(BigInt::from_i64(e))].into(),
+                    )),
                     None => Err(vm_err(
                         "E02101",
                         format!("a function of `{width}` requires a number"),
@@ -2029,7 +2077,7 @@ impl<'a> Vm<'a> {
             }
             (VmIntrinsic::PureFeedback, [function, arg]) => {
                 let (cell, feedback) = busy_feedback();
-                let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+                let input = VmVal::Tuple(vec![arg.clone(), feedback].into());
                 let result = self.apply_intrinsic_callback(function.clone(), vec![input], depth)?;
                 tie_feedback_pair(&cell, result)
             }
@@ -2038,7 +2086,7 @@ impl<'a> Vm<'a> {
             }
             (VmIntrinsic::ReaderFeedback, [function, arg, environment]) => {
                 let (cell, feedback) = busy_feedback();
-                let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+                let input = VmVal::Tuple(vec![arg.clone(), feedback].into());
                 let pair = self.apply_intrinsic_callback(
                     function.clone(),
                     vec![input, environment.clone()],
@@ -2061,7 +2109,7 @@ impl<'a> Vm<'a> {
                         *cell.borrow_mut() = VmThunkState::Done(current.clone());
                         list.push(current.clone());
                     } else {
-                        return Ok(VmVal::List(list));
+                        return Ok(VmVal::List(list.into()));
                     }
                 }
                 VmVal::Data {
@@ -2099,14 +2147,14 @@ impl<'a> Vm<'a> {
         let mut list = Vec::new();
         loop {
             let (cell, feedback) = busy_feedback();
-            let input = VmVal::Tuple(vec![arg.clone(), feedback]);
+            let input = VmVal::Tuple(vec![arg.clone(), feedback].into());
             let result = self.apply_intrinsic_callback(function.clone(), vec![input], depth)?;
             match result {
                 VmVal::List(values) => {
                     if let Some(pair) = values.get(list.len()) {
                         list.push(tie_feedback_pair(&cell, pair.clone())?);
                     } else {
-                        return Ok(VmVal::List(list));
+                        return Ok(VmVal::List(list.into()));
                     }
                 }
                 VmVal::Data {
@@ -2115,12 +2163,12 @@ impl<'a> Vm<'a> {
                     tag,
                     ctor_name,
                     field_names,
-                    mut fields,
+                    fields,
                     ..
                 } if matches!(ctor_name.as_str(), "Just" | "Right" | "Identity")
                     && fields.len() == 1 =>
                 {
-                    let pair = fields.pop().expect("single constructor field");
+                    let pair = fields[0].clone();
                     let item = tie_feedback_pair(&cell, pair)?;
                     return Ok(VmVal::Data {
                         type_name,
@@ -2128,7 +2176,7 @@ impl<'a> Vm<'a> {
                         tag,
                         ctor_name,
                         field_names,
-                        fields: vec![item],
+                        fields: vec![item].into(),
                         rc: VmRc::none(),
                     });
                 }
@@ -2220,7 +2268,7 @@ impl<'a> Vm<'a> {
                                 tag: *tag,
                                 ctor_name: ctor_name.clone(),
                                 field_names: field_names.clone(),
-                                fields: fvals,
+                                fields: fvals.into(),
                                 rc: VmRc::new_one(&self.live_heap_cells),
                             };
                         }
@@ -2259,7 +2307,7 @@ impl<'a> Vm<'a> {
                                 tag: *tag,
                                 ctor_name: ctor_name.clone(),
                                 field_names: field_names.clone(),
-                                fields: fvals,
+                                fields: fvals.into(),
                                 rc: reused_rc,
                             };
                         }
@@ -2268,14 +2316,14 @@ impl<'a> Vm<'a> {
                             for r in items {
                                 vals.push(self.force_keeping_lazy(regs[*r].clone(), depth)?);
                             }
-                            regs[*dst] = VmVal::Tuple(vals);
+                            regs[*dst] = VmVal::Tuple(vals.into());
                         }
                         SsaInst::AllocList { dst, items } => {
                             let mut vals = Vec::with_capacity(items.len());
                             for r in items {
                                 vals.push(self.force_keeping_lazy(regs[*r].clone(), depth)?);
                             }
-                            regs[*dst] = VmVal::List(vals);
+                            regs[*dst] = VmVal::List(vals.into());
                         }
                         SsaInst::FieldGet { dst, src, field } => {
                             let target = self.force(regs[*src].clone(), depth)?;
@@ -2577,7 +2625,7 @@ fn vm_wrapper(name: &str, item: VmVal) -> VmVal {
         tag: 0,
         ctor_name: name.to_owned(),
         field_names: None,
-        fields: vec![item],
+        fields: vec![item].into(),
         rc: VmRc::none(),
     }
 }
@@ -2588,9 +2636,10 @@ fn busy_feedback() -> (Rc<RefCell<VmThunkState>>, VmVal) {
 }
 
 fn tie_feedback_pair(cell: &RefCell<VmThunkState>, pair: VmVal) -> Result<VmVal, Box<Diagnostic>> {
-    if let VmVal::Tuple(mut items) = pair
+    if let VmVal::Tuple(items) = pair
         && items.len() == 2
     {
+        let mut items = items.into_vec();
         let feedback = items.pop().expect("second tuple field");
         let value = items.pop().expect("first tuple field");
         let self_reference =
@@ -2633,7 +2682,7 @@ fn record_fields(record: VmVal) -> Result<(Vec<String>, Vec<VmVal>), Box<Diagnos
             field_names: Some(names),
             fields,
             ..
-        } => Ok((names, fields)),
+        } => Ok((names, fields.into_vec())),
         _ => Err(vm_err("E02108", "record operation on non-record")),
     }
 }
@@ -2884,9 +2933,9 @@ fn eval_vm_prim(
         PrimOp::Concat | PrimOp::ListAppend | PrimOp::UndecidedAppend => match (lhs, rhs) {
             (VmVal::String(a), VmVal::String(b)) => Ok(VmVal::String(format!("{a}{b}"))),
             (VmVal::List(a), VmVal::List(b)) => {
-                let mut combined = a.clone();
+                let mut combined = a.to_vec();
                 combined.extend(b.iter().cloned());
-                Ok(VmVal::List(combined))
+                Ok(VmVal::List(combined.into()))
             }
             _ => Err(vm_err("E02101", "`++` operands must match")),
         },
@@ -2895,7 +2944,7 @@ fn eval_vm_prim(
                 let mut out = Vec::with_capacity(1 + tail.len());
                 out.push(lhs.clone());
                 out.extend(tail.iter().cloned());
-                Ok(VmVal::List(out))
+                Ok(VmVal::List(out.into()))
             }
             _ => Err(vm_err("E02101", "right operand of `:` must be List")),
         },
@@ -2975,8 +3024,8 @@ fn compare_vm_heads(
 ) -> Result<Ordering, Box<Diagnostic>> {
     fn all(
         pending: &mut Vec<VmComparison>,
-        xs: Vec<VmVal>,
-        ys: Vec<VmVal>,
+        xs: impl IntoIterator<Item = VmVal, IntoIter: ExactSizeIterator>,
+        ys: impl IntoIterator<Item = VmVal, IntoIter: ExactSizeIterator>,
     ) -> Result<Ordering, Box<Diagnostic>> {
         let pairs = xs.into_iter().zip(ys);
         let start = pending.len();
@@ -3063,9 +3112,10 @@ fn compare_vm_heads(
 fn split_vm_list(list: VmVal) -> Option<(VmVal, VmVal)> {
     match list {
         VmVal::LazyCons(cell) => Some((*cell).clone()),
-        VmVal::List(mut items) if !items.is_empty() => {
+        VmVal::List(items) if !items.is_empty() => {
+            let mut items = items.into_vec();
             let head = items.remove(0);
-            Some((head, VmVal::List(items)))
+            Some((head, VmVal::List(items.into())))
         }
         _ => None,
     }
@@ -3127,7 +3177,7 @@ fn extract_alt_field(
         },
         (VmVal::List(items), CoreAltTag::ListCons) if !items.is_empty() => match index {
             0 => Ok(items[0].clone()),
-            1 => Ok(VmVal::List(items[1..].to_vec())),
+            1 => Ok(VmVal::List(items[1..].to_vec().into())),
             _ => Err(vm_err("E04105", "list cons field index out of bounds")),
         },
         _ => Err(vm_err("E04105", "invalid field load for pattern")),

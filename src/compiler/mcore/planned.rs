@@ -8,9 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::comparison::{CompareKind, CompareNode, PlanId, split_name};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag};
+use crate::instances::Evidence;
 use crate::type_table::TypeId;
 
 use super::comparisons::{alt, bool_lit, case, if_, let_, order_lit, prim, var};
+use super::dictionaries::{GivenDict, function};
 use super::{
     CoreAltTag, CoreExpr, CoreFunc, CtorMeta, FnLowerScope, LowerCtx, OperandRepr, PrimOp, Purity,
     build_saturated_call, copies, standard_name,
@@ -39,9 +41,9 @@ pub(super) enum Comparer {
 
 /// Where the comparison is written.
 #[derive(Clone, Copy)]
-struct Site<'a> {
-    span: Option<ByteRange>,
-    scope: &'a FnLowerScope,
+pub(super) struct Site<'a> {
+    pub(super) span: Option<ByteRange>,
+    pub(super) scope: &'a FnLowerScope,
 }
 
 impl LowerCtx {
@@ -61,20 +63,21 @@ impl LowerCtx {
 
     /// The type of the values that are compared at `site`, when it reaches a written instance.
     fn planned_type(&mut self, kind: CompareKind, site: Site<'_>) -> Option<TypeId> {
-        if !self.copies.plans.has_written() {
-            return None;
-        }
         let Site { span, scope } = site;
         let sites = self.class_sites.get(&scope.module_id)?;
         let ty = sites.numbers.operands.get(&span?)?.ty.clone();
         let ty = self.copies.types_mut().intern(&ty);
-        if scope.growth_of.is_some() {
+        if scope.growth_of.is_some() && self.copies.plans.has_written() {
             self.add_comparison_flows(ty, kind, site);
         }
         let ty = self.copies.types_mut().substitute(ty, &scope.evidence);
         // A version of a function without its evidence does not run this comparison.
         let types = self.copies.types();
-        (types.variables(ty).is_empty() && self.copies.plans.reaches(types, ty, kind)).then_some(ty)
+        if !types.variables(ty).is_empty() {
+            return None;
+        }
+        let is_planned = self.copies.plans.reaches(types, ty, kind);
+        (is_planned || self.compares_by_dictionary(ty, kind)).then_some(ty)
     }
 
     /// Whether `max`, or `min`, at `span` returns the second one of two equal values, whose
@@ -102,6 +105,10 @@ impl LowerCtx {
     ) -> Option<String> {
         let kind = CompareKind::Eq;
         let ty = self.planned_type(kind, Site { span, scope })?;
+        if self.compares_by_dictionary(ty, kind) {
+            self.set_dictionary_site((scope.module_id.clone(), span));
+            return self.dictionary_method((kind.class(), "neq"), &[ty], &Evidence::new(), scope);
+        }
         let plan = self.copies.plans.plan(ty, kind);
         let CompareNode::Method { instance, evidence } = self.copies.plan_node(plan) else {
             return None;
@@ -150,6 +157,14 @@ impl LowerCtx {
         site: Site<'_>,
         bag: &mut DiagnosticBag,
     ) -> Comparer {
+        if self.compares_by_dictionary(ty, kind) {
+            self.set_dictionary_site((site.scope.module_id.clone(), site.span));
+            let method = (kind.class(), kind.method());
+            return match self.dictionary_method(method, &[ty], &Evidence::new(), site.scope) {
+                Some(method) => Comparer::Method(method),
+                None => Comparer::Repr(self.compared_repr(ty, site.span, site.scope)),
+            };
+        }
         let first = self.copies.plans.plan(ty, kind);
         let mut queue = vec![first];
         let mut made: Vec<(PlanId, CompareNode)> = Vec::new();
@@ -204,6 +219,43 @@ impl LowerCtx {
         self.known_comparer(first)
     }
 
+    /// The function that compares the values of `ty` by its structure, whose arguments are
+    /// given or are too many for a function each (Emet ADR 0154).
+    pub(super) fn structure_comparer(
+        &mut self,
+        ty: TypeId,
+        kind: CompareKind,
+        dicts: &[GivenDict],
+        site: Site<'_>,
+        bag: &mut DiagnosticBag,
+    ) -> Comparer {
+        if !self.compares_by_dictionary(ty, kind) {
+            return self.comparer(ty, kind, site, bag);
+        }
+        let plan = self.copies.plans.plan(ty, kind);
+        if let Some(comparer) = self.comparers.get(&plan) {
+            return comparer.clone();
+        }
+        let name = self.fresh(&format!("__compare_{}_by", kind.method()));
+        let params = || dicts.iter().map(|dict| dict.var.clone());
+        let own = params().map(CoreExpr::Var).collect();
+        let comparer = Comparer::Planned(self.with_dictionaries(name.clone(), own, 2));
+        self.comparers.insert(plan, comparer.clone());
+        let node = self.copies.expanded_node(ty, kind);
+        for part in parts(&node) {
+            if !self.comparers.contains_key(&part) {
+                let ty = self.copies.plans.compared_type(part);
+                let comparer = self.comparer(ty, kind, site, bag);
+                self.comparers.insert(part, comparer);
+            }
+        }
+        let body = self.comparer_body(plan, &node, kind, site);
+        let params = params().chain(["x".to_owned(), "y".to_owned()]);
+        self.extra_funcs
+            .push(function(&name, params.collect(), body));
+        comparer
+    }
+
     /// The comparer of `plan`. After an error for too many types, some have none.
     fn known_comparer(&self, plan: PlanId) -> Comparer {
         let known = self.comparers.get(&plan).cloned();
@@ -239,14 +291,11 @@ impl LowerCtx {
                 };
                 prim(op, *repr, x, y)
             }
-            Comparer::Planned(function) => {
-                build_saturated_call(function.clone(), vec![x, y], 2, is_tail)
-            }
+            Comparer::Planned(function) => self.saturated(function.clone(), vec![x, y], 2, is_tail),
             Comparer::Method(function) => {
                 let arity = self.fn_arities.get(function).copied().unwrap_or(2);
                 let is_eq = kind == CompareKind::Eq;
-                let result =
-                    build_saturated_call(function.clone(), vec![x, y], arity, is_tail && is_eq);
+                let result = self.saturated(function.clone(), vec![x, y], arity, is_tail && is_eq);
                 if is_eq {
                     return result;
                 }
@@ -262,25 +311,46 @@ impl LowerCtx {
         }
     }
 
-    /// The operator `op` on `x` and `y`.
+    /// The operator `op` on `x` and `y`. Only `==` can be a tail call.
     pub(super) fn planned_operator(
         &mut self,
         op: PrimOp,
         comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
+        is_tail: bool,
     ) -> CoreExpr {
         match op {
-            PrimOp::Eq => self.compare_with(comparer, CompareKind::Eq, x, y, false),
+            PrimOp::Eq => self.compare_with(comparer, CompareKind::Eq, x, y, is_tail),
             PrimOp::Ne => {
                 let equal = self.compare_with(comparer, CompareKind::Eq, x, y, false);
                 if_(equal, bool_lit(false), bool_lit(true))
             }
             _ => {
-                let order = self.planned_order(comparer, x, y);
-                prim(op, OperandRepr::Exact, order, order_lit(0))
+                if let Comparer::Method(function) = comparer
+                    && let Some(operator) = self.dictionary_operator(function, op)
+                {
+                    return self.saturated(operator, vec![x, y], 2, is_tail);
+                }
+                self.ordered(op, comparer, x, y)
             }
         }
+    }
+
+    /// The operator `op`, one of `<`, `<=`, `>`, and `>=`, by the order of `x` and `y`. For
+    /// NaN, `compare` returns `1` although each of these is false.
+    pub(super) fn ordered(
+        &mut self,
+        op: PrimOp,
+        comparer: &Comparer,
+        x: CoreExpr,
+        y: CoreExpr,
+    ) -> CoreExpr {
+        if let Comparer::Repr(repr @ OperandRepr::Float(_)) = comparer {
+            return prim(op, *repr, x, y);
+        }
+        let order = self.planned_order(comparer, x, y, false);
+        prim(op, OperandRepr::Exact, order, order_lit(0))
     }
 
     /// The result of `compare` for `x` and `y`: that of a written method as it is.
@@ -289,12 +359,13 @@ impl LowerCtx {
         comparer: &Comparer,
         x: CoreExpr,
         y: CoreExpr,
+        is_tail: bool,
     ) -> CoreExpr {
         if let Comparer::Method(function) = comparer {
             let arity = self.fn_arities.get(function).copied().unwrap_or(2);
-            return build_saturated_call(function.clone(), vec![x, y], arity, false);
+            return self.saturated(function.clone(), vec![x, y], arity, is_tail);
         }
-        self.compare_with(comparer, CompareKind::Ord, x, y, false)
+        self.compare_with(comparer, CompareKind::Ord, x, y, is_tail)
     }
 
     fn comparer_body(
@@ -613,13 +684,13 @@ impl LowerCtx {
         scope: &FnLowerScope,
         bag: &mut DiagnosticBag,
     ) -> Option<(String, usize)> {
-        if !self.copies.plans.has_written() {
-            return None;
-        }
         let name = standard_name(self, expr, scope)?;
         let &(name, arity) = EQ_FUNCTIONS.iter().find(|(known, _)| *known == name)?;
         let function = match self.planned_comparer(CompareKind::Eq, span, scope, bag)? {
             Comparer::Repr(_) => return None,
+            Comparer::Method(function) if self.is_applied(&function) => {
+                return Some((self.elements_by(name, function), arity));
+            }
             Comparer::Planned(function) | Comparer::Method(function) => function,
         };
         Some((format!("{name}{BY}{function}"), arity))
@@ -636,7 +707,10 @@ fn ctor_tag(meta: &CtorMeta) -> CoreAltTag {
 /// The plans that the function for `node` uses.
 fn parts(node: &CompareNode) -> Vec<PlanId> {
     match node {
-        CompareNode::Structural | CompareNode::ByValue | CompareNode::Method { .. } => Vec::new(),
+        CompareNode::Structural
+        | CompareNode::Given
+        | CompareNode::ByValue
+        | CompareNode::Method { .. } => Vec::new(),
         CompareNode::Via { target: plan, .. }
         | CompareNode::Elements(plan)
         | CompareNode::Down(plan) => vec![*plan],

@@ -189,20 +189,10 @@ fn adr0152_i2_i6_elements_follow_instances() {
         ],
     );
     let nest = "data Nest a = Nil | Cons a (Nest (a, a)) deriving (Eq)\n";
-    assert_evaluator_only(
-        "",
-        nest,
-        &[("bit (Cons (K 1 2) Nil == Cons (K 1 3) Nil)", 1, "E09008")],
-    );
+    // Emet ADR 0154 passes dictionaries for the types that grow.
+    assert_truths(nest, &[("Cons (K 1 2) Nil == Cons (K 1 3) Nil", true)]);
     let grows = "f :: Eq a => Int -> a -> Bool\nf n x = n <= 0 ? x == x : f (n - 1) [x]\n";
-    assert_evaluator_only(
-        "",
-        grows,
-        &[
-            ("bit (f 0 (K 1 2))", 1, "E09008"),
-            ("bit (f 300 (K 1 2))", 1, "E09008"),
-        ],
-    );
+    assert_truths(grows, &[("f 0 (K 1 2)", true), ("f 300 (K 1 2)", true)]);
 }
 
 #[test]

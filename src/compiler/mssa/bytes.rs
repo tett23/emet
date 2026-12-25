@@ -33,7 +33,7 @@ pub(super) fn eval_builtin(name: &str, args: &[VmVal]) -> VmResult {
         ("Bytes.length", [value]) => Ok(VmVal::Int(BigInt::from_i64(unpack(value)?.len() as i64))),
         ("Bytes.null", [value]) => Ok(VmVal::Bool(unpack(value)?.is_empty())),
         ("Bytes.concat", [a, b]) => concat([a, b]),
-        ("Bytes.concatList", [VmVal::List(items)]) => concat(items),
+        ("Bytes.concatList", [VmVal::List(items)]) => concat(items.iter()),
         ("Bytes.slice", [start, end, value]) => {
             let start = offset(start);
             let end = offset(end);
@@ -102,7 +102,7 @@ pub(super) fn maybe(value: Option<VmVal>) -> VmVal {
         tag,
         ctor_name: name.to_owned(),
         field_names: None,
-        fields,
+        fields: fields.into(),
         rc: VmRc::none(),
     }
 }
@@ -118,7 +118,7 @@ pub(super) fn as_vm_data(bytes: &ByteSlice) -> VmVal {
         tag: 0,
         ctor_name: "Bytes".to_owned(),
         field_names: None,
-        fields: vec![as_vm_list(bytes.as_slice())],
+        fields: vec![as_vm_list(bytes.as_slice())].into(),
         rc: VmRc::none(),
     }
 }

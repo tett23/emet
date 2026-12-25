@@ -1,4 +1,6 @@
-use super::{Vm, VmIntrinsic, VmRc, VmVal, resolve_closure_target, vm_closure, vm_err, vm_wrapper};
+use super::{
+    Vm, VmFields, VmIntrinsic, VmRc, VmVal, resolve_closure_target, vm_closure, vm_err, vm_wrapper,
+};
 use crate::diagnostic::Diagnostic;
 use crate::syntax::TypeExpr;
 
@@ -171,7 +173,7 @@ impl Vm<'_> {
                     self.apply_intrinsic_callback(second.clone(), vec![arg.clone()], depth)?;
                 let second_value =
                     self.apply_intrinsic_callback(second_action, vec![environment.clone()], depth)?;
-                Ok(VmVal::Tuple(vec![first_value, second_value]))
+                Ok(VmVal::Tuple(vec![first_value, second_value].into()))
             }
             _ => Err(vm_err("E02105", "incorrect standard arrow argument count")),
         }
@@ -191,7 +193,7 @@ impl Vm<'_> {
         } else {
             let right_value =
                 self.apply_intrinsic_callback(second.clone(), vec![right.clone()], depth)?;
-            Ok(VmVal::Tuple(vec![left_value, right_value]))
+            Ok(VmVal::Tuple(vec![left_value, right_value].into()))
         }
     }
 
@@ -227,7 +229,7 @@ impl Vm<'_> {
                 };
                 let right =
                     self.apply_intrinsic_callback(second.clone(), vec![arg.clone()], depth)?;
-                map_monadic_value(right, |item| VmVal::Tuple(vec![value.clone(), item]))
+                map_monadic_value(right, |item| VmVal::Tuple(vec![value.clone(), item].into()))
             }
             VmVal::List(items) => {
                 let mut pairs = Vec::new();
@@ -240,10 +242,10 @@ impl Vm<'_> {
                     pairs.extend(
                         right_items
                             .into_iter()
-                            .map(|right| VmVal::Tuple(vec![item.clone(), right])),
+                            .map(|right| VmVal::Tuple(vec![item.clone(), right].into())),
                     );
                 }
-                Ok(VmVal::List(pairs))
+                Ok(VmVal::List(pairs.into()))
             }
             VmVal::Data {
                 type_name, fields, ..
@@ -264,7 +266,7 @@ impl Vm<'_> {
                     pairs.extend(
                         non_empty_items(fields)?
                             .into_iter()
-                            .map(|right| VmVal::Tuple(vec![item.clone(), right])),
+                            .map(|right| VmVal::Tuple(vec![item.clone(), right].into())),
                     );
                 }
                 let mut pairs = pairs.into_iter();
@@ -305,7 +307,7 @@ impl Vm<'_> {
             VmVal::Data {
                 type_name,
                 ctor_name,
-                mut fields,
+                fields,
                 ..
             } if fields.len() == 1
                 && matches!(
@@ -313,7 +315,7 @@ impl Vm<'_> {
                     ("Maybe", "Just") | ("Either", "Right") | ("Identity", "Identity")
                 ) =>
             {
-                self.apply_intrinsic_callback(outer.clone(), vec![fields.remove(0)], depth)
+                self.apply_intrinsic_callback(outer.clone(), fields.into_vec(), depth)
             }
             VmVal::List(items) => {
                 let mut result = Vec::new();
@@ -328,7 +330,7 @@ impl Vm<'_> {
                     };
                     result.extend(values);
                 }
-                Ok(VmVal::List(result))
+                Ok(VmVal::List(result.into()))
             }
             VmVal::Data {
                 type_name, fields, ..
@@ -471,11 +473,12 @@ fn pair_inputs<'a>(
 }
 
 fn arrow_pair_result(second: bool, other: &VmVal, value: VmVal) -> VmVal {
-    VmVal::Tuple(if second {
+    let items = if second {
         vec![other.clone(), value]
     } else {
         vec![value, other.clone()]
-    })
+    };
+    VmVal::Tuple(items.into())
 }
 
 fn make_pair_arrow(second: bool, function: &VmVal) -> VmVal {
@@ -540,11 +543,12 @@ fn kleisli_field(value: &VmVal) -> Option<&VmVal> {
     }
 }
 
-fn non_empty_items(mut fields: Vec<VmVal>) -> Result<Vec<VmVal>, Box<Diagnostic>> {
+fn non_empty_items(fields: VmFields) -> Result<Vec<VmVal>, Box<Diagnostic>> {
+    let mut fields = fields.into_vec();
     if fields.len() == 2
-        && let Some(VmVal::List(mut rest)) = fields.pop()
+        && let Some(VmVal::List(rest)) = fields.pop()
     {
-        fields.append(&mut rest);
+        fields.extend(rest);
         Ok(fields)
     } else {
         Err(vm_err("E02101", "invalid NonEmpty payload"))
@@ -558,7 +562,7 @@ fn non_empty(head: VmVal, rest: Vec<VmVal>) -> VmVal {
         tag: 0,
         ctor_name: "NonEmpty".to_owned(),
         field_names: None,
-        fields: vec![head, VmVal::List(rest)],
+        fields: vec![head, VmVal::List(rest.into())].into(),
         rc: VmRc::none(),
     }
 }
@@ -584,7 +588,7 @@ fn either(left: bool, item: VmVal) -> VmVal {
         tag: if left { 0 } else { 1 },
         ctor_name: if left { "Left" } else { "Right" }.to_owned(),
         field_names: None,
-        fields: vec![item],
+        fields: vec![item].into(),
         rc: VmRc::none(),
     }
 }
@@ -599,7 +603,7 @@ fn fold_alternative(value: &VmVal, list: bool) -> Result<VmVal, Box<Diagnostic>>
             };
             members.extend(items);
         }
-        Ok(VmVal::List(members))
+        Ok(VmVal::List(members.into()))
     } else {
         for value in values {
             if let VmVal::Data {
@@ -622,7 +626,7 @@ fn fold_alternative(value: &VmVal, list: bool) -> Result<VmVal, Box<Diagnostic>>
 
 fn foldable_values(value: &VmVal) -> Result<Vec<VmVal>, Box<Diagnostic>> {
     match value {
-        VmVal::List(items) => Ok(items.clone()),
+        VmVal::List(items) => Ok(items.to_vec()),
         VmVal::Data {
             type_name,
             ctor_name,
@@ -634,7 +638,7 @@ fn foldable_values(value: &VmVal) -> Result<Vec<VmVal>, Box<Diagnostic>> {
             | ("Maybe", "Just", [item])
             | ("Either", "Right", [item]) => Ok(vec![item.clone()]),
             ("NonEmpty", "NonEmpty", _) => non_empty_items(fields.clone()),
-            ("Set", _, [VmVal::List(items)]) => Ok(items.clone()),
+            ("Set", _, [VmVal::List(items)]) => Ok(items.to_vec()),
             ("Map", _, [VmVal::List(entries)]) => entries
                 .iter()
                 .map(|entry| {
@@ -670,14 +674,14 @@ fn pure_choice(monad: &str, value: VmVal) -> Result<VmVal, Box<Diagnostic>> {
         "Maybe" => Ok(maybe_value(Some(value))),
         "Identity" => Ok(vm_wrapper("Identity", value)),
         "Either" => Ok(either(false, value)),
-        "List" => Ok(VmVal::List(vec![value])),
+        "List" => Ok(VmVal::List(vec![value].into())),
         "NonEmpty" => Ok(VmVal::Data {
             type_name: "NonEmpty".to_owned(),
             type_module: None,
             tag: 0,
             ctor_name: "NonEmpty".to_owned(),
             field_names: None,
-            fields: vec![value, VmVal::List(Vec::new())],
+            fields: vec![value, VmVal::List(Vec::new().into())].into(),
             rc: VmRc::none(),
         }),
         "__Fun" => Ok(vm_closure("__typeclass_reader_pure", vec![value])),
@@ -745,7 +749,8 @@ fn map_monadic_value(value: VmVal, map: impl Fn(VmVal) -> VmVal) -> Result<VmVal
                 fields: vec![
                     map(value.clone()),
                     VmVal::List(rest.iter().cloned().map(&map).collect()),
-                ],
+                ]
+                .into(),
                 rc: VmRc::none(),
             })
         }

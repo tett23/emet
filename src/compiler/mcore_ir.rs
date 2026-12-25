@@ -3078,11 +3078,31 @@ fn reject_unresolved(
             }
         });
     }
-    let unused: BTreeSet<String> = funcs
-        .iter()
-        .filter(|func| !func.is_pub && !used.contains(func.name.as_str()) && is_unresolved(func))
-        .map(|func| func.name.clone())
-        .collect();
+    // A function that refers to a removed one goes too.
+    let mut callers: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut removed: Vec<&str> = Vec::new();
+    for func in funcs.iter() {
+        if func.is_pub || used.contains(func.name.as_str()) {
+            continue;
+        }
+        if is_unresolved(func) {
+            removed.push(&func.name);
+        }
+        visit_frontend_expr(&func.body, &mut |expr| {
+            if let FrontendExpr::App { func: name, .. } | FrontendExpr::Closure { func: name, .. } =
+                expr
+                && let Some((&name, _)) = by_name.get_key_value(name.as_str())
+            {
+                callers.entry(name).or_default().push(&func.name);
+            }
+        });
+    }
+    let mut unused: BTreeSet<String> = BTreeSet::new();
+    while let Some(name) = removed.pop() {
+        if unused.insert(name.to_owned()) {
+            removed.extend(callers.get(name).into_iter().flatten());
+        }
+    }
     funcs.retain(|func| !unused.contains(&func.name));
     if !funcs.iter().any(is_unresolved) {
         builtins.remove(UNRESOLVED);

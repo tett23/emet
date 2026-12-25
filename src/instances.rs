@@ -72,6 +72,10 @@ pub(crate) struct DeclaredClasses {
     pub(crate) classes: BTreeMap<ByteRange, String>,
     /// The instances that the module declares, by the position of the declaration.
     pub(crate) instances: BTreeMap<ByteRange, CheckedInstance>,
+    /// The type variables of each class that the module declares, and its upper classes.
+    pub(crate) uppers: BTreeMap<String, (Vec<String>, Vec<Constraint<Ty>>)>,
+    /// The constraints that the methods of these classes have themselves, by class and method.
+    pub(crate) own: BTreeMap<String, BTreeMap<String, Vec<Constraint<Ty>>>>,
     /// The constraints of the functions of the module that name a declared class.
     pub(crate) functions: BTreeMap<String, Vec<Constraint<Ty>>>,
     /// The `data` types that the module declares, and those of the standard library that it
@@ -102,7 +106,7 @@ pub(crate) struct InstanceId {
     /// The module that declares the instance.
     module: String,
     /// The name of the class, with the module that declares it.
-    class: String,
+    pub(crate) class: String,
     /// The types that the instance is for, with its type variables.
     pub(crate) head: Vec<TypeId>,
 }
@@ -325,6 +329,12 @@ impl InstanceTable {
             .get(class)?
             .iter()
             .find(|decl| decl.id.module == module && decl.declaration == declaration)
+    }
+
+    /// The declaration of the instance `id`.
+    pub(crate) fn declared(&self, id: &InstanceId) -> Option<&InstanceDecl> {
+        let instances = self.by_class.get(&id.class)?;
+        instances.iter().find(|decl| decl.id == *id)
     }
 
     /// The instances of `class`.

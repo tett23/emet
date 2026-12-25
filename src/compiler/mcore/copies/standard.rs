@@ -324,7 +324,7 @@ impl LowerCtx {
         }
         self.references.push(StdReference {
             caller: self.current_fn.clone(),
-            callee: function.to_owned(),
+            callee: self.applied_function(function).to_owned(),
             module_id: scope.module_id.clone(),
             range,
             span: None,
@@ -334,7 +334,7 @@ impl LowerCtx {
 
     /// Reports the reference to `method`, which the instance for `goal` does not write. The
     /// type checker has reported the references whose types it knows.
-    pub(super) fn report_lacking(
+    pub(in super::super) fn report_lacking(
         &mut self,
         (class, args): &Constraint<TypeId>,
         method: &str,

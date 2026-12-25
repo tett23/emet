@@ -581,9 +581,9 @@ fn check_copy_limits() {
         1,
         "grows too deep",
     );
-    assert_only_tree(
+    assert_rows(&[(
         "nest",
-        &sized(
+        sized(
             "instance (Size a, Size b) => Size (a, b) where {\n  size (x, y) = size x + size y\n}\n\n\
              data Nest a = Nil | Cons a (Nest (a, a))\n\n\
              instance Size a => Size (Nest a) where {\n  size Nil = 0\n  \
@@ -591,9 +591,8 @@ fn check_copy_limits() {
             "size (Cons one (Cons (one, two) Nil))",
         ),
         4,
-        "cannot compile `size`: type variable `a` grows without bound",
-    );
-    assert_only_tree(
+    )]);
+    assert_rows(&[(
         "growing_function",
         "class Size a where {\n  size :: Int -> a -> Int\n}\n\n\
          instance Size Int where {\n  size _ n = n\n}\n\n\
@@ -602,13 +601,13 @@ fn check_copy_limits() {
          instance Size a => Size (Box a) where {\n  \
          size n (Box x) = n <= 0 ? 5 : g (n - 1) (Box (Box x))\n}\n\n\
          two :: Int\ntwo = 2\n\n\
-         pub main :: Int\nmain = size 3 (Box two)\n",
+         pub main :: Int\nmain = size 3 (Box two)\n"
+            .to_owned(),
         5,
-        "grows too deep",
-    );
+    )]);
     // The type doubles 60 times. The values stay small, since the evaluator does not share
     // the parts of a tuple.
-    assert_only_tree(
+    assert_rows(&[(
         "pairs",
         "class Width a where {\n  width :: P a -> Int\n}\n\n\
          data P a = P | Q a\n\n\
@@ -619,10 +618,10 @@ fn check_copy_limits() {
          grow :: Width a => Int -> P a -> Int\ngrow n p = n <= 0 ? width p : grow (n - 1) (twice p)\n\n\
          start :: P Int\nstart = P\n\n\
          sixty :: Int\nsixty = 60\n\n\
-         pub main :: Int\nmain = grow sixty start\n",
+         pub main :: Int\nmain = grow sixty start\n"
+            .to_owned(),
         61,
-        "cannot compile `grow`: type variable `a` grows without bound",
-    );
+    )]);
 }
 
 #[test]

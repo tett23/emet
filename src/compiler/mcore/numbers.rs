@@ -18,7 +18,7 @@ use crate::typesys::Ty;
 pub use crate::typesys::numbers::NatSide;
 use crate::typesys::numbers::NumberSites;
 
-use super::copies::CopySource;
+use super::copies::{CopySource, Version};
 use super::{CoreExpr, CoreFunc, CoreLit, FnLowerScope, LowerCtx, PrimOp, Purity, lower_function};
 
 /// A type in [`super::Comparisons`].
@@ -277,7 +277,8 @@ impl LowerCtx {
         let source = CopySource::Open(function.to_owned());
         let evidence = self.number_evidence((&source, &name), span, &types, scope);
         let at = (scope.module_id.clone(), span);
-        Some(self.copy(source, evidence, &format!("{function}__at"), arity, at))
+        let prefix = format!("{function}__at");
+        Some(self.copy(source, &evidence, &prefix, arity, (at, scope)))
     }
 
     /// Adds the types of the type variables without a constraint that the numbers of the
@@ -351,7 +352,13 @@ impl LowerCtx {
         let evidence = self.number_evidence((&source, name), span, &types, scope);
         let arity = self.fn_arities.get(lifted).copied().unwrap_or(0);
         let at = (scope.module_id.clone(), span);
-        self.copy(source, evidence, &format!("{lifted}__at"), arity, at)
+        self.copy(
+            source,
+            &evidence,
+            &format!("{lifted}__at"),
+            arity,
+            (at, scope),
+        )
     }
 
     /// Keeps the body of the local function `lifted` when a reference may need a copy.
@@ -380,12 +387,13 @@ impl LowerCtx {
         &mut self,
         lifted: &str,
         name: &str,
-        evidence: Evidence,
+        version: Version,
         bag: &mut DiagnosticBag,
     ) -> Option<CoreFunc> {
         let body = self.local_bodies.get(lifted).cloned()?;
         let mut scope = body.scope.clone();
-        scope.evidence.extend(evidence);
+        scope.evidence.extend(version.evidence);
+        scope.dicts.extend(version.dicts);
         scope.growth_of = None;
         scope
             .current_copies
@@ -402,6 +410,13 @@ impl LowerCtx {
         expr: &Spanned<Expr>,
         scope: &FnLowerScope,
     ) -> Option<LoweredNumber> {
+        let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
+        if let Some(ty) = numbers.literals.get(&expr.span)
+            && !matches!(ty, Ty::Floating(_))
+        {
+            let ty = ty.clone();
+            self.check_number_type("a number literal", &ty, Some(expr.span), scope);
+        }
         let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
         if let Some(literal) = floating_literal(numbers, expr, &|ty| self.ty_repr(ty, scope)) {
             return Some(LoweredNumber::Literal(CoreExpr::Lit(CoreLit::Floating(
@@ -447,28 +462,27 @@ impl LowerCtx {
 
     /// The method of a number class at `span` for the type of the integers there.
     pub(super) fn typed_method(
-        &self,
+        &mut self,
         canonical: &str,
         span: Option<ByteRange>,
         scope: &FnLowerScope,
     ) -> Option<(String, usize)> {
-        if let Some(method) = floating::method_name(canonical, FloatWidth::F64)
-            && let OperandRepr::Float(width) = self.operand_repr(span, scope)
+        if canonical == "Fractional.realToFrac"
+            && let Some(numbers) = self.class_sites.get(&scope.module_id).map(|s| &s.numbers)
+            && let Some(ty) = numbers.converted.get(&span?).cloned()
         {
-            if canonical == "Fractional.realToFrac"
-                && let Some(name) = self.conversion_function(width, span?, scope)
-            {
-                return Some((name, 1));
-            }
-            let (_, op) = floating::function(&method)?;
-            return Some((floating::method_name(canonical, width)?, op.arity()));
+            // The conversion keeps NaN, which `toRational` in a dictionary does not have.
+            self.check_number_type("`realToFrac`", &ty, span, scope);
         }
-        if matches!(
-            canonical,
-            "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
-        ) && matches!(self.operand_repr(span, scope), OperandRepr::Rat)
+        let repr = self.operand_repr(span, scope);
+        if let OperandRepr::Float(width) = repr
+            && canonical == "Fractional.realToFrac"
+            && let Some(name) = self.conversion_function(width, span?, scope)
         {
-            return Some((format!("{canonical}{FOR_RAT}"), 1));
+            return Some((name, 1));
+        }
+        if let Some(typed) = method_for(canonical, repr) {
+            return Some(typed);
         }
         let is_division = matches!(
             canonical,
@@ -477,12 +491,31 @@ impl LowerCtx {
         if !is_division || !self.class_sites.contains_key(&scope.module_id) {
             return None;
         }
+        self.check_arithmetic(&format!("`{canonical}`"), span, scope);
         let ty = match self.operand_repr(span, scope) {
             OperandRepr::Exact => "Int".to_owned(),
             OperandRepr::Fixed { ty, .. } => ty.to_string(),
             _ => return None,
         };
         Some((typed_name(canonical, &ty), 2))
+    }
+}
+
+/// The builtin for the method of a number class for the numbers `repr`, with its number of
+/// parameters, when they have one of their own.
+pub(super) fn method_for(canonical: &str, repr: OperandRepr) -> Option<(String, usize)> {
+    match repr {
+        OperandRepr::Float(width) => {
+            let method = floating::method_name(canonical, width)?;
+            let (_, op) = floating::function(&method)?;
+            Some((method, op.arity()))
+        }
+        OperandRepr::Rat => matches!(
+            canonical,
+            "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
+        )
+        .then(|| (format!("{canonical}{FOR_RAT}"), 1)),
+        _ => None,
     }
 }
 
@@ -493,13 +526,13 @@ pub(super) enum LoweredNumber {
     Conversion(String),
 }
 
-fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
+pub(super) fn type_repr(types: &TypeTable, ty: TypeId) -> OperandRepr {
     match types.head_name(ty) {
         Some("Int" | "Nat") => OperandRepr::Exact,
         Some("Rat") => OperandRepr::Rat,
         Some(name) if let Some(width) = FloatWidth::from_name(name) => OperandRepr::Float(width),
         Some(name) => named_repr(name),
-        None if types.is_open(ty) => OperandRepr::Unresolved,
+        None if types.is_open(ty) || types.has_given(ty) => OperandRepr::Unresolved,
         None => OperandRepr::Other,
     }
 }
@@ -515,6 +548,9 @@ pub(super) fn reduced(types: &mut TypeTable, evidence: &Evidence) -> Evidence {
     evidence
         .iter()
         .filter_map(|(var, &ty)| {
+            if types.has_given(ty) {
+                return Some((var.clone(), ty));
+            }
             let ty = match type_repr(types, ty) {
                 OperandRepr::Exact => Ty::Int,
                 OperandRepr::Fixed { ty, .. } => Ty::Con(ty.to_string()),
