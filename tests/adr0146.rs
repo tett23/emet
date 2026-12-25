@@ -1,10 +1,10 @@
 //! Emet ADR 0146: `Float` and `Double` are the binary32 and binary64 numbers of IEEE 754.
 //!
-//! These tests run the evaluator and the mSSA VM. The conversion to `mcore-ir`, which native
-//! code and WebAssembly need, rejects the two types with `E09002`.
+//! These tests run the evaluator and the mSSA VM. `tests/adr0146_targets.rs` runs native code
+//! and WebAssembly.
 
 use emet::check::check_module;
-use emet::compiler::{BuildConfig, compile_and_run_compiled, run_build_cli};
+use emet::compiler::{BuildConfig, compile_and_run_compiled};
 use emet::diagnostic::{DiagnosticBag, Severity, SourceMap, format_human};
 use emet::eval::{DoubleBits, EvalConfig, FloatBits, Value, compile_and_eval};
 use emet::numeric::{BigInt, BigNat, BigRat, Unmetered};
@@ -1882,71 +1882,4 @@ fn adr0146_i8_floating_types_have_no_refinements() {
         let bag = check(&src);
         assert_eq!(error_codes(&bag), ["E02127"], "{}", render(&bag, &src));
     }
-}
-
-/// Native code and WebAssembly come with a later change.
-#[test]
-fn adr0146_native_code_rejects_the_types() {
-    let dir = std::env::temp_dir().join(format!("emet-adr0146-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create a directory");
-    let input = dir.join("main.emet");
-    let src = format!("{IMPORTS}pub main :: Double\nmain = Double.sqrt 2 + 0.5\n");
-    std::fs::write(&input, src).expect("write source");
-    for target in ["aarch64-apple-darwin", "wasm32-wasip1"] {
-        let args = [
-            input.to_str().expect("a UTF-8 path").to_owned(),
-            "--target".to_owned(),
-            target.to_owned(),
-            "-o".to_owned(),
-            dir.join("main.out")
-                .to_str()
-                .expect("a UTF-8 path")
-                .to_owned(),
-        ];
-        let mut stderr = Vec::new();
-        let status = run_build_cli(&args, &mut Vec::new(), &mut stderr);
-        let stderr = String::from_utf8_lossy(&stderr);
-        assert_ne!(status, 0, "{target}");
-        assert!(stderr.contains("E09002"), "{target}: {stderr}");
-    }
-    // The errors have the places of the methods, and the name for `Rat` is the same as before.
-    let src = "\
-import std::Fractional
-import std::Num
-
-size :: Double -> Double
-size x = Num.abs x
-
-ratio :: Int -> Rat
-ratio n = Fractional.realToFrac n
-
-refer :: a -> b -> Int
-refer _ _ = 1
-
-pub main :: Int
-main = refer size ratio
-";
-    std::fs::write(&input, src).expect("write source");
-    let args = [
-        input.to_str().expect("a UTF-8 path").to_owned(),
-        "--target".to_owned(),
-        "wasm32-wasip1".to_owned(),
-        "-o".to_owned(),
-        dir.join("main.out")
-            .to_str()
-            .expect("a UTF-8 path")
-            .to_owned(),
-    ];
-    let mut stderr = Vec::new();
-    assert_ne!(run_build_cli(&args, &mut Vec::new(), &mut stderr), 0);
-    let stderr = String::from_utf8_lossy(&stderr);
-    for part in [
-        "`abs` for `Double` is not supported on this target",
-        "main.emet:5:10",
-        "`Fractional.realToFrac` is not supported on this target",
-        "main.emet:8:11",
-    ] {
-        assert!(stderr.contains(part), "no `{part}` in:\n{stderr}");
-    }
-    std::fs::remove_dir_all(&dir).expect("remove the directory");
 }

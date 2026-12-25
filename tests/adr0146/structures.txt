@@ -1,0 +1,116 @@
+import std::Double
+import std::Enum
+import std::Float
+import std::Fractional
+import std::List
+import std::Num
+import std::Ord
+import std::Read
+import std::Real
+import std::RealFrac
+import std::String
+
+data Shape = Dot | Circle Double | Box { width :: Float, height :: Float } deriving (Eq, Ord)
+
+newtype Meters = Meters Double
+
+instance Show Meters where {
+  show (Meters x) = show x ++ "m"
+}
+
+n :: Double
+n = Double.nan
+
+one :: Double
+one = 1.0
+
+three :: Float
+three = 3.0
+
+big :: Double
+big = 1.0e16
+
+zero :: Double
+zero = 0.0
+
+list :: List Double
+list = [3.5, -0.0, 0.0, 1.0e10, -7.25, 0.1]
+
+withNan :: List Double
+withNan = [3.5, n, 1.0, n, -2.0]
+
+half :: Fractional a => a -> a
+half x = x / 2
+
+twice :: Num a => a -> a
+twice x = x * 2 + 1
+
+below :: Ord a => a -> a -> Bool
+below x y = x < y
+
+convert :: (Real a, Fractional b) => a -> b
+convert x = realToFrac x
+
+double :: Float -> Double
+double x = convert x
+
+ofInt :: Int -> Double
+ofInt x = convert x
+
+name :: Double -> String
+name 0 = "zero"
+name 0.1 = "tenth"
+name (-7.25) = "low"
+name x = show x
+
+texts :: List Double -> String
+texts xs = String.join " " (List.map show xs)
+
+flag :: Bool -> String
+flag b = b ? "T" : "F"
+
+applied :: (Double -> Double) -> Double -> String
+applied f x = show (f x)
+
+total :: List Double -> Double -> Double
+total [] acc = acc
+total (x : xs) acc = total xs (acc + x)
+
+count :: Int -> Double -> Double
+count i acc = i == 0 ? acc : count (i - 1) (acc + 0.1)
+
+countFloat :: Int -> Float -> Float
+countFloat i acc = i == 0 ? acc : countFloat (i - 1) (acc + 0.1)
+
+readDouble :: String -> Double
+readDouble s = got (read s)
+
+got :: Maybe Double -> Double
+got Nothing = -1.0
+got (Just x) = x
+
+pub main :: String
+main = String.join "\n" [
+  texts (List.sortBy compare list),
+  texts (List.sortBy compare withNan),
+  texts (List.map Num.abs list),
+  texts (List.map Double.sqrt list),
+  texts (List.map (\x -> -x) list),
+  texts (List.map Double.fromIntegral [1, 2, 9007199254740993]),
+  String.join " " (List.map name list),
+  String.join " " (List.map (\x -> show (RealFrac.floor x)) list),
+  flag (list == list) ++ flag (withNan == withNan) ++ flag ([n] < [one]) ++ flag ([n] > [one]),
+  flag (Circle one == Circle 1.0) ++ flag (Circle n == Circle n) ++ flag (Dot < Circle n),
+  flag (Box { width = 0.1, height = 2.0 } < Box { width = 0.1, height = 2.5 }),
+  flag (compare (Down one) (Down 2.0) > 0) ++ flag (compare one 4.0 > 0) ++ flag (compare n n == 1),
+  show (getDown (min (Down n) (Down one))) ++ show (getDown (max (Down (-zero)) (Down zero))),
+  show (half one) ++ " " ++ show (half three) ++ " " ++ show (twice one) ++ " " ++ show (twice 3),
+  flag (below one 2.0) ++ flag (below 2 1) ++ flag (below n one),
+  show (double 0.1) ++ " " ++ show (ofInt 9007199254740993),
+  applied Double.sqrt 2.0 ++ applied (Num.subtract one) 2.5 ++ applied (max (Double.float2Double three)) one,
+  show (total list 0.0) ++ " " ++ show (count 100000 0.0) ++ " " ++ show (countFloat 100000 0.0),
+  show (Meters 2.5) ++ show (readDouble " 12.5 "),
+  show (List.length (Enum.enumFromTo big (big + 4.0))),
+  texts (Enum.enumFromThenTo one 1.0 0.0) ++ texts (Enum.enumFromTo n 3.0),
+  String.join " " (List.map show (Enum.enumFromThenTo zero 0.1 1.0))
+]

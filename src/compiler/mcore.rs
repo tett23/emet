@@ -1821,7 +1821,7 @@ pub(crate) fn handled_ops(expr: &CoreExpr, out: &mut BTreeSet<(Option<String>, S
     });
 }
 
-fn visit_core_expr_mut(expr: &mut CoreExpr, f: &mut impl FnMut(&mut CoreExpr)) {
+pub(super) fn visit_core_expr_mut(expr: &mut CoreExpr, f: &mut impl FnMut(&mut CoreExpr)) {
     f(expr);
     match expr {
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
@@ -4527,6 +4527,10 @@ fn collect_core_free_vars(expr: &CoreExpr, bound: &BTreeSet<String>, out: &mut B
 
 /// `show` for `Int` and `Nat`.
 pub(crate) const SHOW_INTEGER: &str = "__typeclass_show_integer";
+/// `show` for `Float`.
+pub(crate) const SHOW_FLOAT: &str = "__typeclass_show_float";
+/// `show` for `Double`.
+pub(crate) const SHOW_DOUBLE: &str = "__typeclass_show_double";
 
 /// The canonical name of the standard function or method that `expr` names.
 fn standard_name(ctx: &LowerCtx, expr: &Expr, scope: &FnLowerScope) -> Option<String> {
@@ -4578,12 +4582,9 @@ fn class_method_target(
         "show" if matches!(sites.get("Show").copied(), Some("Nat" | "Int")) => {
             Some((SHOW_INTEGER, 1))
         }
-        "show"
-            if matches!(
-                sites.get("Show").copied(),
-                Some("Rat" | "Float" | "Double" | "Identity")
-            ) =>
-        {
+        "show" if sites.get("Show") == Some(&"Float") => Some((SHOW_FLOAT, 1)),
+        "show" if sites.get("Show") == Some(&"Double") => Some((SHOW_DOUBLE, 1)),
+        "show" if matches!(sites.get("Show").copied(), Some("Rat" | "Identity")) => {
             Some(("__typeclass_show_value", 1))
         }
         "Applicative.liftA2" if sites.get("Applicative") == Some(&"Identity") => {

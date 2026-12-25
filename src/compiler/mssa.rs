@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreFunc, CoreLit, CoreProgram, CtorMeta, CycleMode, OperandRepr, PrimOp,
-    SHOW_INTEGER, to_fixed_target,
+    SHOW_DOUBLE, SHOW_FLOAT, SHOW_INTEGER, to_fixed_target,
 };
 use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -1347,7 +1347,7 @@ impl VmIntrinsic {
             "__typeclass_kleisli_cid_apply" => Self::CategoryKleisliIdApply,
             "__typeclass_compose_kleisli_apply" => Self::ComposeKleisli,
             "__typeclass_compose_reader_apply" => Self::ComposeReader,
-            "__typeclass_show_value" | SHOW_INTEGER => Self::ShowValue,
+            "__typeclass_show_value" | SHOW_INTEGER | SHOW_FLOAT | SHOW_DOUBLE => Self::ShowValue,
             "__typeclass_alternative_fold_maybe" => Self::AlternativeFold { list: false },
             "__typeclass_alternative_fold_list" => Self::AlternativeFold { list: true },
             "Alternative.optional" => Self::Optional,

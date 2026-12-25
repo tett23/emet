@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticCode};
 use crate::fixed_int::{self, FixedError, FixedTy};
 use crate::numeric::{BigInt, NumericError, Unmetered, join_numeric_tier};
-use crate::syntax::{BinOp, EqBody, Expr, FunEq, GuardCond, Pattern, Spanned, WhereItem};
+use crate::syntax::{
+    BinOp, EqBody, Expr, FloatWidth, FunEq, GuardCond, Pattern, Spanned, WhereItem,
+};
 
 use super::{
     NumericTier, Pred, ResolvedClassSites, Scheme, Ty, TypeEngine, TypeErrKind,
@@ -43,6 +45,9 @@ pub(crate) struct NumberSites {
     /// The types of the values that references with `Semigroup` or `Monoid` join (Emet ADR
     /// 0152).
     pub(crate) joined: BTreeMap<ByteRange, Ty>,
+    /// The types of the numbers that references to `realToFrac` convert. `operands` has the
+    /// types of the results.
+    pub(crate) converted: BTreeMap<ByteRange, Ty>,
     /// The expressions of the type `Nat` in the place of a fixed-width integer.
     pub(crate) nat_to_fixed: BTreeMap<ByteRange, FixedTy>,
     /// The literals of a floating-point type, which [`crate::floating::literal`] reads
@@ -55,8 +60,8 @@ pub(crate) struct NumberSites {
     references: BTreeMap<ByteRange, Reference>,
     /// The types of the parameters of the functions that receive fixed-width integers.
     pub(crate) fixed_params: BTreeMap<String, Vec<Ty>>,
-    /// The types of the parameters and of the result of the functions with an integer among
-    /// them.
+    /// The types of the parameters and of the result of the functions with an integer or a
+    /// floating-point number among them.
     pub(crate) signatures: BTreeMap<String, Signature>,
     /// The type variables that the operators of a function depend on, by its name.
     open: OpenVars,
@@ -112,6 +117,7 @@ impl NumberSites {
     pub(crate) fn is_empty(&self) -> bool {
         self.operands.is_empty()
             && self.joined.is_empty()
+            && self.converted.is_empty()
             && self.nat_to_fixed.is_empty()
             && self.literals.is_empty()
             && self.references.is_empty()
@@ -146,6 +152,7 @@ impl NumberSites {
     pub(crate) fn extend(&mut self, other: Self) {
         self.operands.extend(other.operands);
         self.joined.extend(other.joined);
+        self.converted.extend(other.converted);
         self.nat_to_fixed.extend(other.nat_to_fixed);
         self.literals.extend(other.literals);
         self.local_calls.extend(other.local_calls);
@@ -289,6 +296,14 @@ impl PendingNumbers {
 pub(crate) fn fixed_ty(ty: &Ty) -> Option<FixedTy> {
     match ty.strip_refined() {
         Ty::Con(name) => FixedTy::from_name(name),
+        _ => None,
+    }
+}
+
+/// The width of the floating-point type `ty`.
+pub(crate) fn floating_ty(ty: &Ty) -> Option<FloatWidth> {
+    match ty.unlazy().strip_refined() {
+        Ty::Floating(width) => Some(*width),
         _ => None,
     }
 }
@@ -456,6 +471,12 @@ impl TypeEngine<'_> {
         for obligation in &self.pending_classes {
             let class = &obligation.constraint;
             if class.class_name == "Real" && results.contains(&obligation.span) {
+                if let [ty] = class.args.as_slice() {
+                    self.numbers
+                        .sites
+                        .converted
+                        .insert(obligation.span, ty.clone());
+                }
                 continue;
             }
             if let (
@@ -827,10 +848,12 @@ impl TypeEngine<'_> {
     ) -> NumberSites {
         let arity = equations.first().map_or(0, |(eq, _)| eq.params.len());
         let (params, row, result) = split_ty_fun_params_with_eff(&self.resolve(ty), arity);
-        let is_integer = |ty: &Ty| {
-            matches!(ty.unlazy().strip_refined(), Ty::Int | Ty::Nat) || fixed_ty(ty).is_some()
+        let is_number = |ty: &Ty| {
+            matches!(ty.unlazy().strip_refined(), Ty::Int | Ty::Nat)
+                || fixed_ty(ty).is_some()
+                || floating_ty(ty).is_some()
         };
-        if params.iter().chain([&result]).any(is_integer) {
+        if params.iter().chain([&result]).any(is_number) {
             let signature = Signature {
                 params: params.clone(),
                 effects: (row.effects.iter().filter_map(effect_name))
@@ -867,6 +890,12 @@ impl TypeEngine<'_> {
             add_vars(&mut self.numbers.sites.open, &open_vars(ty, function));
         }
         self.numbers.sites.literals = literals;
+        let mut converted = std::mem::take(&mut self.numbers.sites.converted);
+        for ty in converted.values_mut() {
+            *ty = self.named(ty);
+            add_vars(&mut self.numbers.sites.open, &open_vars(ty, function));
+        }
+        self.numbers.sites.converted = converted;
         let mut joined = std::mem::take(&mut self.numbers.sites.joined);
         for ty in joined.values_mut() {
             *ty = with_declared_names(&self.named(ty), &self.env.type_modules);

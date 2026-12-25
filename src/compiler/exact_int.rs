@@ -7,6 +7,7 @@
 
 use std::collections::BTreeSet;
 
+use super::float_lowering;
 use super::mcore::{PrimOp, Purity, SHOW_INTEGER, split_typed_name, to_fixed_target};
 use super::mcore_ir::{
     FrontendAlt, FrontendExpr, FrontendFunc, FrontendInlineHint, FrontendPrimOp as P,
@@ -14,9 +15,9 @@ use super::mcore_ir::{
 };
 use crate::fixed_int::{self, FixedOp, FixedTy};
 use crate::numeric::BigInt;
-use crate::syntax::BinOp;
+use crate::syntax::{BinOp, FloatWidth};
 use crate::typesys::Ty;
-use crate::typesys::numbers::{NatSide, Signature, fixed_ty, standard_types};
+use crate::typesys::numbers::{NatSide, Signature, fixed_ty, floating_ty, standard_types};
 
 type E = FrontendExpr;
 
@@ -120,6 +121,16 @@ fn builtin(name: &str, args: Vec<E>) -> E {
 
 fn stop(name: &str) -> E {
     builtin(name, Vec::new())
+}
+
+/// The number of bits of the exact integer `x`, as an exact integer.
+pub(super) fn bit_length(x: E) -> E {
+    immediate(builtin("__exact_bit_length", vec![x]))
+}
+
+/// Stops a program that would calculate without an end.
+pub(super) fn too_many_steps() -> E {
+    stop(NUMERIC_OVERFLOW)
 }
 
 fn pair(a: E, b: E) -> E {
@@ -250,10 +261,16 @@ impl Builder {
     }
 
     /// The exact integer `x` as a 64-bit integer. Stops when it does not fit.
-    fn machine_int(&mut self, x: E) -> E {
+    pub(super) fn machine_int(&mut self, x: E) -> E {
         self.bind(x, |_, x| {
             if_(is_small(x), raw(var(x)), helper("to_i64", vec![var(x)]))
         })
+    }
+
+    /// Shifts the exact integer `x` with the builtin `name`. `count` is not negative.
+    pub(super) fn shift(&mut self, name: &str, x: E, count: E) -> E {
+        let count = self.machine_int(count);
+        builtin(name, vec![x, count])
     }
 
     /// Calculates `fast` on two immediates and `slow` on other exact integers. A literal
@@ -679,6 +696,8 @@ pub(super) fn host_call(
     let value = call(args);
     match result.trim() {
         "Int" | "Nat" => b.tag(value),
+        // The host may give a number that binary32 does not have.
+        "Float" => float_lowering::rounded(FloatWidth::F32, value),
         ty => match FixedTy::from_name(ty) {
             Some(ty) if ty.bits < 64 => b.in_range(ty, value),
             _ => value,
@@ -700,7 +719,9 @@ pub(super) fn exported_function(
         .map(|i| format!("a{i}"))
         .collect();
     let raw_type = |ty: &Ty| {
-        if is_number(ty) || fixed_ty(ty).is_some() {
+        if floating_ty(ty).is_some() {
+            FrontendValType::Float64
+        } else if is_number(ty) || fixed_ty(ty).is_some() {
             FrontendValType::Scalar
         } else {
             FrontendValType::Unknown
@@ -713,23 +734,28 @@ pub(super) fn exported_function(
         .map(|(param, ty)| match fixed_ty(ty) {
             Some(ty) if ty.bits < 64 => b.in_range(ty, var(param)),
             _ if is_number(ty) => b.tag(var(param)),
+            _ if let Some(width) = floating_ty(ty) => float_lowering::rounded(width, var(param)),
             _ => var(param),
         })
         .collect();
     let value = app(inner, args);
     let result = &signature.result;
     let number = fixed_ty(result);
+    let with_end = |text| match printed_end {
+        None | Some("") => text,
+        Some(end) => p2(P::Append, text, E::StrLit(end.to_owned())),
+    };
     let (body, ret_type) = match printed_end {
-        Some(end) if number.is_some() || is_number(result) => {
+        Some(_) if let Some(width) = floating_ty(result) => {
+            let text = app(&float_lowering::show_name(width), vec![value]);
+            (with_end(text), FrontendValType::HeapPtr)
+        }
+        Some(_) if number.is_some() || is_number(result) => {
             let value = match number {
                 Some(ty) => b.exact_of_fixed(ty, value),
                 None => value,
             };
-            let mut text = b.show(value);
-            if !end.is_empty() {
-                text = p2(P::Append, text, E::StrLit(end.to_owned()));
-            }
-            (text, FrontendValType::HeapPtr)
+            (with_end(b.show(value)), FrontendValType::HeapPtr)
         }
         _ if is_number(result) => (b.machine_int(value), FrontendValType::Scalar),
         _ => (value, raw_type(result)),

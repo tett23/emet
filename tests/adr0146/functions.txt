@@ -1,0 +1,92 @@
+import std::Double
+import std::Enum
+import std::Float
+import std::Fractional
+import std::List
+import std::Num
+import std::Ord
+import std::Real
+import std::RealFrac
+import std::Read
+import std::String
+
+ds :: List Double
+ds = [0.0, -0.0, 1.0, -1.0, 0.1, 0.5, 1.5, 2.5, -2.5, -3.7, 3.7, 123456.789, 9999999.0, 1.0e7, 1.0e-2, 5.0e-324, 2.2250738585072014e-308, 1.7976931348623157e308, 9007199254740993.0, 1.0e22, 1.0e23, 4.35, 0.3, 2.0e-3, 4503599627370497.5, Double.nan, Double.infinity, -Double.infinity]
+
+fs :: List Float
+fs = [0.0, -0.0, 0.1, 0.5, 1.5, 2.5, -2.5, -3.7, 3.7, 16777217.0, 1.0e-45, 1.1754944e-38, 3.4028235e38, 0.3, 8388609.0, 1.0e10, Float.nan, Float.infinity, -Float.infinity]
+
+all :: (a -> String) -> List a -> String
+all f xs = String.join " " (List.map f xs)
+
+dint :: Double -> String
+dint x = String.join "," [show (truncate x), show (round x), show (floor x), show (ceiling x)]
+
+fint :: Float -> String
+fint x = String.join "," [show (truncate x), show (round x), show (floor x), show (ceiling x)]
+
+frac :: (Int, Double) -> String
+frac (n, r) = show n ++ "/" ++ show r
+
+fracf :: (Int, Float) -> String
+fracf (n, r) = show n ++ "/" ++ show r
+
+bools :: List Bool -> String
+bools xs = String.join "" (List.map (\b -> b ? "T" : "F") xs)
+
+cmp :: Double -> Double -> String
+cmp x y = bools [x < y, x <= y, x > y, x >= y, x == y, x /= y] ++ show (compare x y) ++ show (max x y) ++ show (min x y)
+
+ar :: Double -> Double -> String
+ar x y = String.join "," [show (x + y), show (x - y), show (x * y), show (x / y)]
+
+arf :: Float -> Float -> String
+arf x y = String.join "," [show (x + y), show (x - y), show (x * y), show (x / y)]
+
+rd :: String -> String
+rd s = got (read s) ++ gotf (read s)
+
+got :: Maybe Double -> String
+got Nothing = "none"
+got (Just x) = show x
+
+gotf :: Maybe Float -> String
+gotf Nothing = "none"
+gotf (Just x) = show x
+
+unary :: Double -> String
+unary x = String.join "," [show (abs x), show (negate x), show (signum x), show (recip x), show (Double.sqrt x), bools [Double.isNaN x, Double.isInfinite x, Double.isNegativeZero x], show (Float.double2Float x), show (succ x), show (pred x), show (subtract x 1.0)]
+
+unaryf :: Float -> String
+unaryf x = String.join "," [show (abs x), show (negate x), show (signum x), show (recip x), show (Float.sqrt x), bools [Float.isNaN x, Float.isInfinite x, Float.isNegativeZero x], show (Double.float2Double x), show (succ x), show (pred x), show (toD x)]
+
+ups :: List Float
+ups = Enum.enumFromThenTo 0.1 0.2 0.6
+
+toD :: Float -> Double
+toD x = realToFrac x
+
+toF :: Double -> Float
+toF x = realToFrac x
+
+ofI :: Int -> Float
+ofI x = realToFrac x
+
+ints :: List Int
+ints = [0, 1, -1, 16777217, 16777219, 9007199254740993, 9007199254740995, -9007199254740993, 123456789012345678901234567890, 10 ** 400, -(10 ** 39)]
+
+pub main :: String
+main = String.join "\n" [
+  all show ds, all show fs, all dint ds, all fint fs,
+  all (\x -> frac (properFraction x)) ds, all (\x -> fracf (properFraction x)) fs,
+  all (\x -> all (cmp x) [0.0, 1.0, Double.nan]) ds,
+  all (\x -> all (ar x) [0.1, 3.0, 1.0e300]) ds,
+  all (\x -> all (arf x) [0.1, 3.0, 1.0e30]) fs,
+  all unary ds, all unaryf fs,
+  all rd ["1.5", " ( -2.5e3 ) ", "0x1F", "0b101", "1e400", "1e-400", "NaN", "-Infinity", "1.", ".5", "1e", "1e+5", "()", "(1", "0x", "00012", "2.4703282292062327e-324", "2.4703282292062328e-324", "9007199254740993", "3.4028235677973366e38", "1.17549435e-38", "0.1e99999999999999999999", "0e99999999999999999999", "-0", "- 3", "--3", ""],
+  all (\n -> show (Double.fromIntegral n) ++ show (Float.fromIntegral n) ++ show (ofI n)) ints,
+  all show (Enum.enumFromTo one 5.5), all show (Enum.enumFromThenTo one 0.75 (-1.0)), all show ups
+  ]
+
+one :: Double
+one = 1.0

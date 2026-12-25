@@ -927,7 +927,8 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `Bits.unsignedShiftR` は上を `0` で埋めて右にずらし、`Bits.wrappingShiftL` は桁を捨てて左にずらす。
   浮動小数点数の `Float` は binary32、`Double` は binary64 の値の型である（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
   import なしで使え、同じ名前の型を定義したモジュールでは、その定義を使う。どちらも `Nat <: Int <: Rat` の階層には入らず、互いにも変わらない。
-  この版で浮動小数点数を計算できるのは評価器と mSSA VM だけである。`emet check` と `emet build` は、リテラルと算術を、`mcore-ir` への変換で `E09002` を出して拒む。ネイティブと wasm のビルドは、`std::Float` と `std::Double` の関数を `E09008` で拒む（「経路ごとに使えない関数」）。
+  浮動小数点数の計算は、評価器、mSSA VM、ネイティブ、wasm で動く。ネイティブと wasm には `Rat` の計算が無いので、`toRational`、リテラルだけの式ではない引数の `fromRational`、`Rat` との間の `realToFrac` のビルドを、参照の位置を指す `E09002` で拒む。
+  ネイティブと wasm は、`Float` と `Double` の値を 64 ビットの浮動小数点数で持つ。公開関数とホストの関数は、そのビット列を 64 ビットの整数（wasm の `i64`、C の `int64_t`）で受け渡す。`Float` の演算の結果と、ホストから受け取った `Float` は、binary32 へ丸める。
 
   数のリテラルは、次の場所で `Float` か `Double` の値になり、ほかの場所では `Nat` か `Rat` のままである。
   期待される型が `Float` か `Double` の場所、その式の `+`、`-`、`*`、`/` の両辺と単項の `-` の中、期待される型がこれらを含むリスト、タプル、コンストラクタと関数の引数、および算術演算子のもう片方の辺が `Float` か `Double` で、この辺がリテラルだけの式であるときである。
@@ -951,7 +952,8 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   `toRational` は、有限の値を正確な `Rat` にする。`Double` の無限大は `2^1024` か `-2^1024`、NaN は `3 * 2^1023` になり、`Float` では `2^128`、`-2^128`、`3 * 2^127` になる。
   `truncate`、`round`、`ceiling`、`floor`、`properFraction` の整数部も、これらの値では同じ数である。`round` は、ちょうど半分の値を偶数へ丸める。`Rat` の `round` は、0 から遠いほうへ丸める。
   `realToFrac` は、浮動小数点数どうしでは NaN、無限大、`-0.0` を保つ。
-  `enumFromTo` と `enumFromThenTo` は、GHC と同じく、上限に刻みの半分を足した値まで並べる。刻みが 0 の列や上限が無限大の列のように終わらない列は、要素を作らずに `E04100` で止まる。
+  `enumFromTo` と `enumFromThenTo` は、GHC と同じく、上限に刻みの半分を足した値まで並べる。刻みが 0 の列や上限が無限大の列のように終わらない列は、要素を作らずに止まる。
+  評価器と mSSA VM はこのとき `E04100` を出し、ネイティブと wasm は終了コード `70` で止まる。ネイティブと wasm の文面は `mimoid: runtime error 6` で始まり、数の大きさの限りを超えたときと同じで、列が終わらないことは書かれない。
   `show` は GHC と同じ最短の桁を書き、`read` は GHC の `readMaybe` と同じ形を読む。
   `Float` か `Double` を基にする篩型は `E02127` で拒む。
 
@@ -1004,12 +1006,12 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   | `Int` | `toRat` |
   | `Integral` | `even` `odd` |
   | `Ratio` | `add` `sub` `mul` `div` のほかの全て |
-  | `Float`、`Double` | 全て |
+  | `Float`、`Double` | `fromRational` |
   | `Function` | `bracket` `bracketEither` `bracketExcept` |
 
   クラスのメソッドと、入出力や効果の関数は、この表に含めない。
   mSSA VM は、同じ関数の多くと、`List.range`、`String.fromInt`、`String.fromNat`、`Bits` の全ての関数、`div`、`mod`、`quot`、`rem` を持たず、呼んだときに `E02102` で止まる。`Text`、`Bytes`、`ByteString.Char8` の関数は、mSSA VM では全て動く。
-  拒む診断は ``error[E09008]: `Ratio.floor` is not supported on this target`` の形で、利用者のソースコードの中の参照を指す。標準ライブラリの本体を通して届くときは、利用者が書いた最初の関数の参照を指す。
+  拒む診断は ``error[E09008]: `Ratio.floor` is not supported on this target`` の形で、利用者のソースコードの中の参照を指す。`Float` と `Double` の関数とメソッドのうち `Rat` が要るものは、`E09002` になる。標準ライブラリの本体を通して届くときは、利用者が書いた最初の関数の参照を指す。
   一度のビルドは、入口から届く参照のうち拒むものを、位置の順に全て報告する。入口から届かない関数の中の参照は拒まない。`emet check` と `--emit mcore-ir` は、対象を決めないので拒まない。
 - **文字列の長さと連結**（[ADR 0157](adr/0157-run-standard-functions-on-every-backend.md)）：`String.length`、`String.take`、`String.drop` は、どの経路でも Unicode のスカラー値を数える。
   ネイティブと wasm の `++` は、型検査器が決めた型で連結を選ぶ。リストは `List.append` を呼び、文字列は文字列の連結になる。署名の無い `where` の関数で型変数のまま残る `++` は、呼び出しの型ごとに関数を複製して選ぶ。

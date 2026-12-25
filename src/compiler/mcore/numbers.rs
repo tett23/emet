@@ -428,6 +428,23 @@ impl LowerCtx {
         })
     }
 
+    /// The function for `realToFrac` at `span` with a result of the type `width`, when the
+    /// type of its argument needs no rational number.
+    fn conversion_function(
+        &self,
+        width: FloatWidth,
+        span: ByteRange,
+        scope: &FnLowerScope,
+    ) -> Option<String> {
+        let numbers = &self.class_sites.get(&scope.module_id)?.numbers;
+        match (self.ty_repr(numbers.converted.get(&span)?, scope), width) {
+            (OperandRepr::Float(_), FloatWidth::F32) => Some("Float.double2Float".to_owned()),
+            (OperandRepr::Float(_), FloatWidth::F64) => Some("Double.float2Double".to_owned()),
+            (OperandRepr::Exact, _) => floating::method_name("Enum.toEnum", width),
+            _ => None,
+        }
+    }
+
     /// The method of a number class at `span` for the type of the integers there.
     pub(super) fn typed_method(
         &self,
@@ -438,6 +455,11 @@ impl LowerCtx {
         if let Some(method) = floating::method_name(canonical, FloatWidth::F64)
             && let OperandRepr::Float(width) = self.operand_repr(span, scope)
         {
+            if canonical == "Fractional.realToFrac"
+                && let Some(name) = self.conversion_function(width, span?, scope)
+            {
+                return Some((name, 1));
+            }
             let (_, op) = floating::function(&method)?;
             return Some((floating::method_name(canonical, width)?, op.arity()));
         }
