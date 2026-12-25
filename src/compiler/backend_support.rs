@@ -7,11 +7,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::exact_int::{EXACT_BUILTINS, builtin_function_name};
+use super::float_lowering::has_rational;
 use super::mcore::StdReference;
 use super::mcore_ir::{FrontendCoreModule, FrontendExpr, exact_function_name, expr_any};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 
 const CODE_UNSUPPORTED_FUNCTION: DiagnosticCode = DiagnosticCode::from_static("E09008");
+/// A function on `Float` or `Double` that needs a rational number (Emet ADR 0146).
+const CODE_UNSUPPORTED_RAT: DiagnosticCode = DiagnosticCode::from_static("E09002");
 
 /// Ends the name of a builtin that would call the methods of an instance that the program
 /// writes. No target supports it (Emet ADR 0156).
@@ -131,7 +134,8 @@ pub(crate) fn check_backend_support(
         return Ok(!removed.is_empty());
     }
 
-    let mut found: BTreeMap<(String, usize, usize, String), &StdReference> = BTreeMap::new();
+    let mut found: BTreeMap<(String, usize, usize, String), (&StdReference, DiagnosticCode)> =
+        BTreeMap::new();
     for reference in references {
         // The body of a public function with integers has its own function.
         let exact = exact_function_name(&reference.caller);
@@ -169,6 +173,7 @@ pub(crate) fn check_backend_support(
             }
             _ => names.iter().map(|name| quoted(name)).collect(),
         };
+        let code = code(names.iter().copied());
         for name in shown {
             found
                 .entry((
@@ -177,14 +182,15 @@ pub(crate) fn check_backend_support(
                     reference.range.end,
                     name,
                 ))
-                .or_insert(reference);
+                .or_insert((reference, code));
         }
     }
 
     let mut bag = DiagnosticBag::new();
     let no_span = || Span::new("<mcore-ir>", 1, 1, ByteRange::new(0, 0));
-    for ((_, _, _, name), reference) in &found {
+    for ((_, _, _, name), (reference, code)) in &found {
         bag.push(unsupported(
+            *code,
             name,
             reference.span.clone().unwrap_or_else(no_span),
         ));
@@ -192,21 +198,35 @@ pub(crate) fn check_backend_support(
     if found.is_empty() {
         // Code that the user did not write, such as an imported Haskell function.
         for name in missing {
-            bag.push(unsupported(&quoted(name), no_span()));
+            bag.push(unsupported(code([name]), &quoted(name), no_span()));
         }
     }
     Err(bag)
 }
 
-/// `name` in a message, without the end that marks a use of a written instance.
+/// `name` in a message, without the end that marks a use of a written instance. The end that
+/// chooses the function for a floating-point type becomes `for` and the type.
 fn quoted(name: &str) -> String {
-    format!("`{}`", name.split('@').next().unwrap_or(name))
+    let name = name.split('@').next().unwrap_or(name);
+    match name.rsplit_once("::") {
+        Some((function, ty @ ("Float" | "Double"))) => format!("`{function}` for `{ty}`"),
+        _ => format!("`{name}`"),
+    }
+}
+
+/// The code for the unsupported functions `names`.
+fn code<'a>(names: impl IntoIterator<Item = &'a str>) -> DiagnosticCode {
+    if names.into_iter().any(has_rational) {
+        CODE_UNSUPPORTED_RAT
+    } else {
+        CODE_UNSUPPORTED_FUNCTION
+    }
 }
 
 /// The diagnostic for `what`, which has the marks around its names.
-fn unsupported(what: &str, span: Span) -> Diagnostic {
+fn unsupported(code: DiagnosticCode, what: &str, span: Span) -> Diagnostic {
     Diagnostic::error(
-        CODE_UNSUPPORTED_FUNCTION,
+        code,
         span,
         format!("{what} is not supported on this target"),
     )

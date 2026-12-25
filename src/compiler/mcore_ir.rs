@@ -10,14 +10,14 @@ use crate::compiler::mcore::{
     OptimizationStats, PrimOp as CorePrimOp, StdReference, has_lazy_thunks,
     lower_module_to_mcore_for_lowering, optimize_mcore, without_rat,
 };
-use crate::compiler::{BuildConfig, exact_int};
+use crate::compiler::{BuildConfig, exact_int, float_lowering};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{HostEffectOpSpec, HostModuleSpec};
 use crate::fixed_int::FixedTy;
 use crate::numeric::BigInt;
 use crate::syntax::{Module, TypeExpr, parse_module, validate_source_bytes};
 use crate::typesys::bare_name;
-use crate::typesys::numbers::Signature;
+use crate::typesys::numbers::{Signature, floating_ty};
 
 pub use crate::compiler::mcore::{CycleMode, Purity};
 pub use crate::effects::HandlerKind;
@@ -1750,6 +1750,12 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
     exports: Exports<'_>,
     haskell_bundle: Option<&crate::haskell_import::CompiledHaskellBundle>,
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
+    let shown = exports
+        .printed_end
+        .and_then(|_| exports.signatures.get("main"))
+        .and_then(|signature| floating_ty(&signature.result));
+    let linked = float_lowering::link(program, shown)?;
+    let program = linked.as_ref().unwrap_or(program);
     let mut opaque_names = BTreeSet::new();
     for hm in host_modules {
         for ot in &hm.opaque_types {
@@ -2179,7 +2185,10 @@ impl<'a> LowerIrCtx<'a> {
                     }
                 }
             }
-            OperandRepr::Exact | OperandRepr::Fixed { .. } | OperandRepr::Other
+            OperandRepr::Exact
+            | OperandRepr::Fixed { .. }
+            | OperandRepr::Float(_)
+            | OperandRepr::Other
                 if op == CorePrimOp::Compare =>
             {
                 self.comparisons.scalar(repr, x, y)
@@ -2249,8 +2258,7 @@ impl<'a> LowerIrCtx<'a> {
             });
     }
 
-    /// Reports a use of `Float` or `Double`, which `mcore-ir` does not have yet (Emet ADR
-    /// 0146).
+    /// Reports an operator that `Float` and `Double` do not have (Emet ADR 0146).
     fn reject_floating(&mut self, what: &str) {
         self.bag.push(Diagnostic::error(
             CODE_UNSUPPORTED_RAT,
@@ -2274,10 +2282,7 @@ impl<'a> LowerIrCtx<'a> {
                 ));
                 FrontendExpr::UnitLit
             }
-            CoreLit::Floating(x) => {
-                self.reject_floating(&format!("the literal `{x}`"));
-                FrontendExpr::UnitLit
-            }
+            CoreLit::Floating(x) => FrontendExpr::FloatLit(x.to_f64()),
             CoreLit::Char(c) => FrontendExpr::IntLit(i64::from(*c as u32)),
             CoreLit::String(s) => FrontendExpr::StrLit(s.clone()),
             CoreLit::Symbol(s) => FrontendExpr::StrLit(format!(":{s}")),
@@ -2531,6 +2536,9 @@ impl<'a> LowerIrCtx<'a> {
                         is_tail: *is_tail,
                     };
                 }
+                if let Some(value) = float_lowering::call(&mut self.integers, func, &lowered_args) {
+                    return value;
+                }
                 let mut integers = std::mem::take(&mut self.integers);
                 let converted =
                     exact_int::builtin_call(&mut integers, func, lowered_args.clone(), |args| {
@@ -2553,6 +2561,11 @@ impl<'a> LowerIrCtx<'a> {
             }
             CoreExpr::Closure { func, captures } => {
                 let func = without_rat(func);
+                if !self.defined_funcs.contains(func)
+                    && let Some(value) = float_lowering::call(&mut self.integers, func, &[])
+                {
+                    return value;
+                }
                 let func = match builtin_arity(func) {
                     Some(arity) if !self.defined_funcs.contains(func) => {
                         self.builtin_value(func, arity)
@@ -2645,8 +2658,10 @@ impl<'a> LowerIrCtx<'a> {
                 return FrontendExpr::UnitLit;
             }
             OperandRepr::Float(width) => {
-                self.reject_floating(&format!("operator `{op}` on `{width}`"));
-                return FrontendExpr::UnitLit;
+                return float_lowering::operator(op, width, lowered_args).unwrap_or_else(|| {
+                    self.reject_floating(&format!("operator `{op}` on `{width}`"));
+                    FrontendExpr::UnitLit
+                });
             }
             OperandRepr::Exact if is_number => return self.integers.exact_op(op, lowered_args),
             OperandRepr::Fixed { ty, nat } if is_number => {
@@ -3124,6 +3139,7 @@ fn val_type_from_type_str(raw: &str, opaque_names: &BTreeSet<String>) -> Fronten
     match trimmed {
         "Int" | "Nat" | "Bool" | "Char" | "Unit" | "()" => FrontendValType::Scalar,
         name if FixedTy::from_name(name).is_some() => FrontendValType::Scalar,
+        "Float" | "Double" => FrontendValType::Float64,
         "String" | "Symbol" => FrontendValType::HeapPtr,
         s if s.contains("->") || (s.starts_with('(') && s.ends_with(')')) => {
             FrontendValType::HeapPtr

@@ -1,0 +1,490 @@
+-- The functions on `Float` and `Double` for the targets that have only the instructions of
+-- the processor (Emet ADR 0146). The evaluator and the mSSA VM have them in `floating.rs`.
+--
+-- A `Float` is a `Double` that binary32 has, so each function takes the number of bits of the
+-- significand, `p`: 24 or 53.
+
+import std::Double
+import std::Integral
+import std::List
+import std::String
+
+-- Instructions. The code generator takes the place of these definitions.
+
+toFloat :: Double -> Double
+toFloat x = x
+
+magnitude :: Double -> Double
+magnitude x = x
+
+squareRoot :: Double -> Double
+squareRoot x = x
+
+-- The integer part of a number between `-2^63` and `2^63`.
+toMachine :: Double -> Int
+toMachine _ = 0
+
+-- The number for an integer of at most 53 bits.
+fromMachine :: Int -> Double
+fromMachine _ = 0.0
+
+bitLength :: Int -> Int
+bitLength _ = 0
+
+-- `n * 2^count`.
+shiftLeft :: Int -> Int -> Int
+shiftLeft n _ = n
+
+-- The integer part of `n / 2^count`.
+shiftRight :: Int -> Int -> Int
+shiftRight n _ = n
+
+-- Stops the program.
+endless :: Int -> List Double
+endless _ = []
+
+-- The parts of a type.
+
+top :: Int -> Int
+top p = p == 24 ? 8388608 : 4503599627370496
+
+minExponent :: Int -> Int
+minExponent p = p == 24 ? -149 : -1074
+
+maxExponent :: Int -> Int
+maxExponent p = p == 24 ? 128 : 1024
+
+-- The result of an operator, rounded to the type.
+fit :: Int -> Double -> Double
+fit p x = p == 24 ? toFloat x : x
+
+-- Powers of two, whose sum is above every exponent.
+powers :: Int -> List (Int, Double)
+powers _ = [
+    (512, 1.3407807929942597e+154),
+    (512, 1.3407807929942597e+154),
+    (256, 1.157920892373162e+77),
+    (128, 3.402823669209385e+38),
+    (64, 1.8446744073709552e+19),
+    (32, 4294967296.0),
+    (16, 65536.0),
+    (8, 256.0),
+    (4, 16.0),
+    (2, 4.0),
+    (1, 2.0)
+]
+
+grow :: Double -> List (Int, Double) -> Double -> Int -> (Double, Int)
+grow _ [] x e = (x, e)
+grow limit ((k, power) : rest) x e
+  | x * power < limit = grow limit rest (x * power) (e - k)
+  | otherwise = grow limit rest x e
+
+shrink :: Double -> List (Int, Double) -> Double -> Int -> (Double, Int)
+shrink _ [] x e = (x, e)
+shrink limit ((k, power) : rest) x e
+  | x / power >= limit = shrink limit rest (x / power) (e + k)
+  | otherwise = shrink limit rest x e
+
+whole :: (Double, Int) -> (Int, Int)
+whole (m, e) = (toMachine m, e)
+
+-- The integers `m` and `e` of a positive finite number `m * 2^e`. `m` has `p` bits.
+significand :: Int -> Double -> (Int, Int)
+significand p x
+  | x < fromMachine (top p) = whole (grow (fromMachine (2 * top p)) (powers 0) x 0)
+  | otherwise = whole (shrink (fromMachine (top p)) (powers 0) x 0)
+
+opposite :: (Int, Int) -> (Int, Int)
+opposite (m, e) = (0 - m, e)
+
+pub decode :: Int -> Double -> (Int, Int)
+decode p x
+  | x == 0.0 = (0, 0)
+  | x /= x = (top p + Integral.div (top p) 2, maxExponent p - p + 1)
+  | x < 0.0 = opposite (decode p (-x))
+  | x == Double.infinity = (top p, maxExponent p - p + 1)
+  | otherwise = significand p x
+
+raise :: List (Int, Double) -> Double -> Int -> Double
+raise [] x _ = x
+raise ((k, power) : rest) x e
+  | e >= k = raise rest (x * power) (e - k)
+  | otherwise = raise rest x e
+
+lower :: List (Int, Double) -> Double -> Int -> Double
+lower [] x _ = x
+lower ((k, power) : rest) x e
+  | e >= k = lower rest (x / power) (e - k)
+  | otherwise = lower rest x e
+
+-- `q * 2^e`, which the type has or which is above its finite numbers. Each step is exact.
+scale :: Int -> Int -> Int -> Double
+scale p q e
+  | e < 0 = lower (powers 0) (fromMachine q) (0 - e)
+  | otherwise = fit p (raise (powers 0) (fromMachine q) e)
+
+-- The number that is the nearest to `num / den`, or the one with an even significand when two
+-- are. Both are positive.
+nearest :: Int -> Int -> Int -> Double
+nearest p num den = nearestOf p num den (bitLength num - bitLength den)
+
+-- The quotient is between `2^(size - 1)` and `2^(size + 1)`.
+nearestOf :: Int -> Int -> Int -> Int -> Double
+nearestOf p num den size
+  | size > maxExponent p = Double.infinity
+  | size + 1 < minExponent p = 0.0
+  | size - p < minExponent p = quotient p num den (minExponent p)
+  | otherwise = quotient p num den (size - p)
+
+-- `last` is the exponent of the last bit of the result.
+quotient :: Int -> Int -> Int -> Int -> Double
+quotient p num den last
+  | last < 0 = rounded p num den last (shiftLeft num (0 - last)) den
+  | otherwise = rounded p num den last num (shiftLeft den last)
+
+rounded :: Int -> Int -> Int -> Int -> Int -> Int -> Double
+rounded p num den last n d = roundedTo p num den last d (Integral.div n d) (Integral.mod n d)
+
+roundedTo :: Int -> Int -> Int -> Int -> Int -> Int -> Int -> Double
+roundedTo p num den last d q rest
+  | bitLength q > p = quotient p num den (last + 1)
+  | 2 * rest > d = scale p (q + 1) last
+  | 2 * rest == d && q % 2 == 1 = scale p (q + 1) last
+  | otherwise = scale p q last
+
+-- The integer `m * 2^e`, rounded once.
+pub encode :: Int -> Int -> Int -> Double
+encode p m e
+  | m == 0 = 0.0
+  | m < 0 = -(encode p (0 - m) e)
+  | bitLength m + e < minExponent p = 0.0
+  | bitLength m + e > maxExponent p = Double.infinity
+  | e < 0 = nearest p m (shiftLeft 1 (0 - e))
+  | otherwise = nearest p (shiftLeft m e) 1
+
+pub convert :: Int -> Int -> Double
+convert p n
+  | n > -9007199254740992 && n < 9007199254740992 = fit p (fromMachine n)
+  | n < 0 = -(nearest p (0 - n) 1)
+  | otherwise = nearest p n 1
+
+pub narrow :: Int -> Double -> Double
+narrow p x = fit p x
+
+pub isNaN :: Int -> Double -> Bool
+isNaN _ x = x /= x
+
+pub isInfinite :: Int -> Double -> Bool
+isInfinite _ x = magnitude x == Double.infinity
+
+pub isNegativeZero :: Int -> Double -> Bool
+isNegativeZero _ x = x == 0.0 && 1.0 / x < 0.0
+
+pub sqrt :: Int -> Double -> Double
+sqrt p x = fit p (squareRoot x)
+
+pub abs :: Int -> Double -> Double
+abs _ x = magnitude x
+
+pub negate :: Int -> Double -> Double
+negate _ x = -x
+
+pub signum :: Int -> Double -> Double
+signum _ x
+  | x > 0.0 = 1.0
+  | x < 0.0 = -1.0
+  | otherwise = x
+
+pub recip :: Int -> Double -> Double
+recip p x = fit p (1.0 / x)
+
+pub subtract :: Int -> Double -> Double -> Double
+subtract p x y = fit p (y - x)
+
+pub succ :: Int -> Double -> Double
+succ p x = fit p (x + 1.0)
+
+pub pred :: Int -> Double -> Double
+pred p x = fit p (x - 1.0)
+
+-- Whether `toMachine` has the integer part. The other numbers are integers or not finite.
+isSmall :: Double -> Bool
+isSmall x = magnitude x < 9007199254740992.0
+
+large :: Int -> Double -> Int
+large p x = shift (decode p x)
+
+shift :: (Int, Int) -> Int
+shift (m, e) = shiftLeft m e
+
+pub truncate :: Int -> Double -> Int
+truncate p x = isSmall x ? toMachine x : large p x
+
+pub floor :: Int -> Double -> Int
+floor p x = isSmall x ? floorFrom x (toMachine x) : large p x
+
+floorFrom :: Double -> Int -> Int
+floorFrom x n = fromMachine n > x ? n - 1 : n
+
+pub ceiling :: Int -> Double -> Int
+ceiling p x = isSmall x ? ceilingFrom x (toMachine x) : large p x
+
+ceilingFrom :: Double -> Int -> Int
+ceilingFrom x n = fromMachine n < x ? n + 1 : n
+
+pub round :: Int -> Double -> Int
+round p x = isSmall x ? roundFrom (toMachine x) (x - fromMachine (toMachine x)) : large p x
+
+roundFrom :: Int -> Double -> Int
+roundFrom n rest
+  | rest > 0.5 = n + 1
+  | rest < -0.5 = n - 1
+  | rest == 0.5 && n % 2 /= 0 = n + 1
+  | rest == -0.5 && n % 2 /= 0 = n - 1
+  | otherwise = n
+
+pub properFraction :: Int -> Double -> (Int, Double)
+properFraction p x
+  | isSmall x = (toMachine x, fraction (x - fromMachine (toMachine x)))
+  | otherwise = (large p x, 0.0)
+
+fraction :: Double -> Double
+fraction rest = rest == 0.0 ? 0.0 : rest
+
+-- Lists.
+
+isInside :: Bool -> Double -> Double -> Bool
+isInside isUp x last = isUp ? x <= last : x >= last
+
+element :: Int -> Double -> Double -> Double -> Double
+element p first step k = fit p (first + fit p (k * step))
+
+elements :: Int -> Double -> Double -> Double -> Bool -> Double -> List Double -> List Double
+elements p first step last isUp k found
+  | isInside isUp (element p first step k) last =
+  elements p first step last isUp (fit p (k + 1.0)) (element p first step k : found)
+  | otherwise = List.reverse found
+
+range :: Int -> Double -> Double -> Double -> Bool -> List Double
+range p first step last isUp
+  | isInside isUp (element p first step 0.0) last
+  && isInside isUp (element p first step (fromMachine (2 * top p))) last = endless 0
+  | otherwise = elements p first step last isUp 0.0 []
+
+upTo :: Int -> Double -> Double -> Double
+upTo p last step = fit p (last + fit p (step * 0.5))
+
+pub enumFromTo :: Int -> Double -> Double -> List Double
+enumFromTo p first last = range p first 1.0 (upTo p last 1.0) True
+
+pub enumFromThenTo :: Int -> Double -> Double -> Double -> List Double
+enumFromThenTo p first next last =
+  range p first (fit p (next - first)) (upTo p last (fit p (next - first))) (next >= first)
+
+-- Text.
+
+tenTo :: Int -> Int
+tenTo n = n == 0 ? 1 : tenToFrom n (tenTo (Integral.div n 2))
+
+tenToFrom :: Int -> Int -> Int
+tenToFrom n half = n % 2 == 0 ? half * half : 10 * half * half
+
+-- `value * 10^(-last) / den` as a dividend and a divisor.
+dividend :: Int -> Int -> Int
+dividend value last = last < 0 ? value * tenTo (0 - last) : value
+
+divisor :: Int -> Int -> Int
+divisor den last = last < 0 ? den : den * tenTo last
+
+-- The exponent of the first decimal digit of `value / den`, starting with a guess.
+firstExponent :: Int -> Int -> Int -> Int
+firstExponent value den guess
+  | dividend value guess < divisor den guess = firstExponent value den (guess - 1)
+  | dividend value (guess + 1) >= divisor den (guess + 1) = firstExponent value den (guess + 1)
+  | otherwise = guess
+
+-- The digits of the shortest decimal number between `low / den` and `high / den`, which is the
+-- nearest to `value / den` of these, and the exponent of the last digit.
+shortest :: Int -> Int -> Int -> Int -> Int -> (Int, Int)
+shortest value low high den last =
+  shortestFrom value low high den last (Integral.div (dividend value last) (divisor den last))
+
+shortestFrom :: Int -> Int -> Int -> Int -> Int -> Int -> (Int, Int)
+shortestFrom value low high den last below =
+  choose value low high den last below (
+      dividend value last - below * divisor den last,
+      below * divisor den last > dividend low last,
+      (below + 1) * divisor den last < dividend high last
+  )
+
+-- `below` is the integer part, and `rest` is what it leaves.
+choose :: Int -> Int -> Int -> Int -> Int -> Int -> (Int, Bool, Bool) -> (Int, Int)
+choose value low high den last below (rest, fitsBelow, fitsAbove)
+  | rest > 0 && fitsAbove && not fitsBelow = (below + 1, last)
+  | rest > 0 && fitsAbove && 2 * rest >= divisor den last = (below + 1, last)
+  | fitsBelow = (below, last)
+  | otherwise = shortest value low high den (last - 1)
+
+withoutZeros :: Int -> Int
+withoutZeros n = n % 10 == 0 ? withoutZeros (Integral.div n 10) : n
+
+zeros :: Int -> String
+zeros n = n <= 0 ? "" : "0" ++ zeros (n - 1)
+
+afterPoint :: String -> String
+afterPoint text = String.null text ? "0" : text
+
+-- The number with the digits `text`, of which the first has the exponent `first`.
+format :: String -> Int -> String
+format text first
+  | first >= 0 && first < 7 =
+  split (first + 1) (text ++ zeros (first + 1 - String.length text))
+  | first == -1 = "0." ++ text
+  | otherwise = split 1 text ++ "e" ++ String.fromInt first
+
+split :: Int -> String -> String
+split n text = String.take n text ++ "." ++ afterPoint (String.drop n text)
+
+-- The integers for a number with the exponent of the last bit that it has in its type.
+stored :: Int -> (Int, Int) -> (Int, Int)
+stored p (m, e)
+  | e < minExponent p = (shiftRight m (minExponent p - e), minExponent p)
+  | otherwise = (m, e)
+
+-- The text of `m * 2^e`. `low` and `high` are the points halfway to its neighbors, in quarters
+-- of the last bit.
+positive :: Int -> (Int, Int) -> String
+positive p (m, e)
+  | m == top p && e > minExponent p = inQuarters m e (4 * m - 1)
+  | otherwise = inQuarters m e (4 * m - 2)
+
+inQuarters :: Int -> Int -> Int -> String
+inQuarters m e low
+  | e < 2 = positiveText (guess m e) (4 * m, low, 4 * m + 2) (shiftLeft 1 (2 - e))
+  | otherwise = positiveText (guess m e) (
+      shiftLeft m e,
+      shiftLeft low (e - 2),
+      shiftLeft (4 * m + 2) (e - 2)
+  ) 1
+
+guess :: Int -> Int -> Int
+guess m e = Integral.div ((bitLength m + e - 1) * 30103) 100000
+
+positiveText :: Int -> (Int, Int, Int) -> Int -> String
+positiveText first (value, low, high) den =
+  decimalText (shortest value low high den (firstExponent value den first))
+
+decimalText :: (Int, Int) -> String
+decimalText (n, last) =
+  format (String.fromInt (withoutZeros n)) (last + String.length (String.fromInt n) - 1)
+
+pub show :: Int -> Double -> String
+show p x
+  | x /= x = "NaN"
+  | x == 0.0 = 1.0 / x < 0.0 ? "-0.0" : "0.0"
+  | x < 0.0 = "-" ++ show p (-x)
+  | x == Double.infinity = "Infinity"
+  | otherwise = positive p (stored p (significand p x))
+
+digit :: Char -> Int
+digit '0' = 0
+digit '1' = 1
+digit '2' = 2
+digit '3' = 3
+digit '4' = 4
+digit '5' = 5
+digit '6' = 6
+digit '7' = 7
+digit '8' = 8
+digit '9' = 9
+digit 'a' = 10
+digit 'A' = 10
+digit 'b' = 11
+digit 'B' = 11
+digit 'c' = 12
+digit 'C' = 12
+digit 'd' = 13
+digit 'D' = 13
+digit 'e' = 14
+digit 'E' = 14
+digit 'f' = 15
+digit 'F' = 15
+digit _ = 99
+
+-- The integer of the digits at the start with `n` before it, their number, and the rest.
+digits :: Int -> Int -> Int -> List Char -> (Int, Int, List Char)
+digits _ n count [] = (n, count, [])
+digits base n count (c : rest)
+  | digit c < base = digits base (n * base + digit c) (count + 1) rest
+  | otherwise = (n, count, c : rest)
+
+withBase :: Int -> (Int, Int, List Char) -> Maybe Double
+withBase _ (_, 0, _) = Nothing
+withBase p (n, _, []) = Just (convert p n)
+withBase _ _ = Nothing
+
+-- The number `n * 10^e`, rounded once. `n` has at most `count` digits.
+decimal :: Int -> Int -> Int -> Int -> Double
+decimal p n count e
+  | n == 0 = 0.0
+  | count + e < -400 = 0.0
+  | e > 400 = Double.infinity
+  | e < 0 = nearest p n (tenTo (0 - e))
+  | otherwise = nearest p (n * tenTo e) 1
+
+-- What follows the digits of the number `n * 10^e`.
+afterDigits :: Int -> Int -> Int -> Int -> List Char -> Maybe Double
+afterDigits p n count e [] = Just (decimal p n count e)
+afterDigits p n count e ('e' : rest) = exponent p n count e rest
+afterDigits p n count e ('E' : rest) = exponent p n count e rest
+afterDigits _ _ _ _ _ = Nothing
+
+exponent :: Int -> Int -> Int -> Int -> List Char -> Maybe Double
+exponent p n count e ('-' : rest) = shifted p n count e (-1) (digits 10 0 0 rest)
+exponent p n count e ('+' : rest) = shifted p n count e 1 (digits 10 0 0 rest)
+exponent p n count e rest = shifted p n count e 1 (digits 10 0 0 rest)
+
+shifted :: Int -> Int -> Int -> Int -> Int -> (Int, Int, List Char) -> Maybe Double
+shifted _ _ _ _ _ (_, 0, _) = Nothing
+shifted p n count e sign (size, _, []) = Just (decimal p n count (e + sign * size))
+shifted _ _ _ _ _ _ = Nothing
+
+number :: Int -> (Int, Int, List Char) -> Maybe Double
+number _ (_, 0, _) = Nothing
+number p (n, count, '.' : rest) = withFraction p count (digits 10 n 0 rest)
+number p (n, count, rest) = afterDigits p n count 0 rest
+
+withFraction :: Int -> Int -> (Int, Int, List Char) -> Maybe Double
+withFraction _ _ (_, 0, _) = Nothing
+withFraction p count (n, size, rest) = afterDigits p n (count + size) (0 - size) rest
+
+unsigned :: Int -> List Char -> Maybe Double
+unsigned _ ['N', 'a', 'N'] = Just Double.nan
+unsigned _ ['I', 'n', 'f', 'i', 'n', 'i', 't', 'y'] = Just Double.infinity
+unsigned p ('0' : 'x' : rest) = withBase p (digits 16 0 0 rest)
+unsigned p ('0' : 'X' : rest) = withBase p (digits 16 0 0 rest)
+unsigned p ('0' : 'o' : rest) = withBase p (digits 8 0 0 rest)
+unsigned p ('0' : 'O' : rest) = withBase p (digits 8 0 0 rest)
+unsigned p ('0' : 'b' : rest) = withBase p (digits 2 0 0 rest)
+unsigned p ('0' : 'B' : rest) = withBase p (digits 2 0 0 rest)
+unsigned p text = number p (digits 10 0 0 text)
+
+negated :: Maybe Double -> Maybe Double
+negated Nothing = Nothing
+negated (Just x) = Just (-x)
+
+pub read :: Int -> String -> Maybe Double
+read p text = readTrimmed p (String.trim text)
+
+readTrimmed :: Int -> String -> Maybe Double
+readTrimmed p text
+  | String.startsWith "(" text = readInside p text
+  | String.startsWith "-" text = negated (unsigned p (String.chars (String.trim (String.drop 1 text))))
+  | otherwise = unsigned p (String.chars text)
+
+readInside :: Int -> String -> Maybe Double
+readInside p text
+  | String.length text > 1 && String.endsWith ")" text =
+  read p (String.take (String.length text - 2) (String.drop 1 text))
+  | otherwise = Nothing

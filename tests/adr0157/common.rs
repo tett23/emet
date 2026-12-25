@@ -34,9 +34,15 @@ pub struct Row {
 }
 
 impl Row {
-    /// The name that `E09008` shows for a row that no compiled program can run.
+    /// The code of the diagnostic for a row that no compiled program can run.
+    fn rejected_code(&self) -> Option<&str> {
+        let code = self.expected.get(..6)?;
+        matches!(code, "E09002" | "E09008").then_some(code)
+    }
+
+    /// The name that the diagnostic shows for such a row.
     pub fn rejected_name(&self) -> Option<&str> {
-        let rest = self.expected.strip_prefix("E09008")?;
+        let rest = self.expected.strip_prefix(self.rejected_code()?)?;
         Some(if rest.is_empty() {
             &self.function
         } else {
@@ -301,21 +307,36 @@ pub fn rejected_program(rows: &[Row]) -> (String, Vec<usize>) {
 /// The names and the lines of the `E09008` diagnostics in `stderr`, in order. Any other
 /// error fails the test.
 pub fn unsupported(stderr: &str) -> Vec<(String, usize)> {
+    unsupported_with_codes(stderr)
+        .into_iter()
+        .map(|(code, name, line)| {
+            assert_eq!(code, "E09008", "{name}");
+            (name, line)
+        })
+        .collect()
+}
+
+/// The codes, the names, and the lines of the diagnostics for unsupported functions.
+fn unsupported_with_codes(stderr: &str) -> Vec<(String, String, usize)> {
     let mut found = Vec::new();
     let mut lines = stderr.lines();
     while let Some(line) = lines.next() {
         let Some(message) = line.strip_prefix("error") else {
             continue;
         };
-        let name = message
-            .strip_prefix("[E09008]: `")
-            .and_then(|m| m.strip_suffix("` is not supported on this target"))
+        let (code, name) = message
+            .strip_prefix('[')
+            .and_then(|m| m.split_once("]: `"))
+            .filter(|(code, _)| ["E09002", "E09008"].contains(code))
+            .and_then(|(code, m)| {
+                Some((code, m.strip_suffix("` is not supported on this target")?))
+            })
             .unwrap_or_else(|| panic!("another error: {line}"));
         let position = lines.next().expect("position line");
         let mut parts = position.rsplit(':');
         let _column = parts.next();
         let at = parts.next().and_then(|l| l.parse().ok()).expect("line");
-        found.push((name.to_owned(), at));
+        found.push((code.to_owned(), name.to_owned(), at));
     }
     found
 }
@@ -327,12 +348,16 @@ pub fn check_rejected_rows(target: Target) {
     let stderr = build(target, &source, &[])
         .expect_err("the build must stop")
         .stderr;
-    let want: Vec<(String, usize)> = rows
+    let want: Vec<(String, String, usize)> = rows
         .iter()
         .zip(lines)
-        .map(|(row, line)| (row.rejected_name().expect("rejected row").to_owned(), line))
+        .map(|(row, line)| {
+            let code = row.rejected_code().expect("rejected row");
+            let name = row.rejected_name().expect("rejected row");
+            (code.to_owned(), name.to_owned(), line)
+        })
         .collect();
-    assert_eq!(unsupported(&stderr), want);
+    assert_eq!(unsupported_with_codes(&stderr), want);
 }
 
 /// A 64-bit generator (SplitMix64) with a fixed seed.
