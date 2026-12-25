@@ -10,5 +10,7 @@ pub pureMaybe :: a -> Maybe a
 pureMaybe x = Just x
 
 pub when :: Applicative f => Bool -> f Unit -> f Unit
+when condition action = condition ? action : pure ()
 
 pub unless :: Applicative f => Bool -> f Unit -> f Unit
+unless condition action = condition ? pure () : action

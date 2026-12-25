@@ -7,16 +7,16 @@
 
 use std::collections::BTreeMap;
 
-use crate::compiler::backend_support::WRITTEN;
+use crate::compiler::backend_support::{WRITTEN, is_supported};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan};
 use crate::instances::{Constraint, Evidence};
 use crate::standard_classes::{self, CheckedModule, shown_types};
 use crate::stdlib;
-use crate::syntax::{Decl, Expr, FunEq, ImportTarget};
+use crate::syntax::{Decl, Expr, FunEq, ImportTarget, Spanned};
 use crate::type_table::TypeId;
 
 use super::super::{
-    FnLowerScope, LowerCtx, PackageModuleInput, PendingTopFn, StdReference,
+    FnLowerScope, LowerCtx, PackageModuleInput, PendingTopFn, StdReference, class_method_target,
     extract_type_constraints, standard_name, std_module_ctors,
 };
 use super::{BodyOrigin, Copies, Target};
@@ -28,6 +28,8 @@ type Site = (String, Option<ByteRange>);
 
 #[derive(Default)]
 pub(super) struct StandardUses {
+    /// Whether the bodies of the standard library were added.
+    is_loaded: bool,
     /// The position, the method, and the type of the last builtin method that was referred to.
     used: Option<(Site, (String, String))>,
     /// The types of the copy that is being lowered, and the call that gave them.
@@ -76,14 +78,47 @@ fn body_name(canonical: &str) -> String {
 }
 
 impl LowerCtx {
-    /// Adds the default methods and the constrained functions of the standard library, which
-    /// are copied for the written instances that need them.
+    /// Adds the bodies of the standard library when the program writes an instance of a
+    /// standard class.
     pub(in super::super) fn add_standard_bodies(&mut self) {
         if self.copies.instances.has_written_standard() {
-            for checked in standard_classes::checked_modules() {
-                self.add_standard_module(checked);
-            }
+            self.load_standard_bodies();
         }
+    }
+
+    /// Adds the default methods, the constrained functions, and the builtin instances of the
+    /// standard library, which are copied for the references that need them.
+    fn load_standard_bodies(&mut self) {
+        if std::mem::replace(&mut self.copies.standard.is_loaded, true) {
+            return;
+        }
+        let Copies {
+            types, instances, ..
+        } = &mut self.copies;
+        instances.load_builtin(types);
+        for checked in standard_classes::checked_modules() {
+            self.add_standard_module(checked);
+        }
+        if let Some(checked) = standard_classes::checked_instances() {
+            self.add_standard_module(checked);
+        }
+    }
+
+    /// Whether the target of the reference `expr` to `name` has an implementation without
+    /// the bodies of [`Self::load_standard_bodies`].
+    fn is_implemented(
+        &mut self,
+        (name, arity): (&str, usize),
+        expr: &Expr,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> bool {
+        let target = class_method_target(self, expr, span, scope);
+        let (target, arity) = target
+            .as_ref()
+            .map_or((name, arity), |(target, arity)| (target.as_str(), *arity));
+        is_supported(target, arity)
+            || (!standard_classes::has_body(target) && stdlib::has_definition(target))
     }
 
     fn add_standard_module(&mut self, checked: &CheckedModule) {
@@ -101,6 +136,7 @@ impl LowerCtx {
         let mut renames = BTreeMap::new();
         let mut functions: BTreeMap<&str, Vec<FunEq>> = BTreeMap::new();
         let mut exports = stdlib::prelude_exports();
+        exports.extend(standard_classes::imported_exports(module));
         for decl in &module.decls {
             match &decl.node {
                 Decl::Import {
@@ -108,9 +144,7 @@ impl LowerCtx {
                     empty: false,
                     ..
                 } if segments.len() > 1 => {
-                    let imported = segments[1..].join(".");
-                    exports.extend(stdlib::module_exports(&imported));
-                    for meta in std_module_ctors(&imported) {
+                    for meta in std_module_ctors(&segments[1..].join(".")) {
                         self.std_ctors.entry(meta.ctor_name.clone()).or_insert(meta);
                     }
                 }
@@ -142,10 +176,13 @@ impl LowerCtx {
                     defaults,
                     ..
                 } => self.add_default_bodies(decl.span, params, methods, defaults, &origin),
+                Decl::Instance { methods, .. } => {
+                    self.add_builtin_bodies(decl.span, methods, &origin);
+                }
                 Decl::TypeSig {
                     name: function, ty, ..
                 } => {
-                    let Some(export) = stdlib::lookup_qualified(name, function) else {
+                    let Some(export) = standard_classes::body_export(name, function) else {
                         continue;
                     };
                     let Some(eqs) = functions.get(function.as_str()) else {
@@ -170,6 +207,33 @@ impl LowerCtx {
                 }
                 _ => {}
             }
+        }
+    }
+
+    /// Adds the methods of the builtin instance at `declaration`.
+    fn add_builtin_bodies(
+        &mut self,
+        declaration: ByteRange,
+        methods: &[Spanned<FunEq>],
+        origin: &BodyOrigin,
+    ) {
+        let instances = &self.copies.instances;
+        let Some(id) = instances
+            .bodies()
+            .find(|decl| decl.declaration == declaration)
+            .map(|decl| decl.id.clone())
+        else {
+            return;
+        };
+        let mut groups: BTreeMap<&str, Vec<FunEq>> = BTreeMap::new();
+        for method in methods {
+            let eqs = groups.entry(&method.node.name).or_default();
+            eqs.push(method.node.clone());
+        }
+        for (method, eqs) in groups {
+            let core_name = format!("__std_{}_{method}", id.class);
+            self.copies
+                .add_method(id.clone(), &core_name, method, &eqs, origin);
         }
     }
 
@@ -261,16 +325,24 @@ impl LowerCtx {
             }
         }
         // The functions of `Test` compare by ADR 0152 and show values without an instance.
-        if !is_written || name.starts_with("Test.") {
+        if name.starts_with("Test.") {
             return None;
         }
-        if method.is_none()
+        if is_written
+            && method.is_none()
             && let Some(goal) = self.open_written_goal(range, scope)
         {
             return Some((
                 self.use_target(Target::Open(goal), &name, span, scope, bag)?,
                 arity,
             ));
+        }
+        let types = &self.copies.types;
+        if goals
+            .iter()
+            .any(|(_, args)| args.iter().any(|&arg| types.is_open(arg)))
+        {
+            return None;
         }
         let reached = goals.iter().find(|&goal| {
             let Copies {
@@ -279,13 +351,28 @@ impl LowerCtx {
                 plans,
                 ..
             } = &mut self.copies;
-            instances.reaches_written(types, plans, vec![goal.clone()])
-        })?;
-        if method.is_none() && standard_classes::has_body(&name) {
-            let function = self.constrained_call(&body_name(&name), span, scope, bag)?;
-            self.refer(&function, range, scope, None);
+            is_written && instances.reaches_written(types, plans, vec![goal.clone()])
+        });
+        if reached.is_none() && self.is_implemented((&name, arity), expr, span, scope) {
+            return None;
+        }
+        let function = if let Some(((class, _), method)) = method {
+            self.load_standard_bodies();
+            let target = self.instance_target((class, method), true, range, scope);
+            target.and_then(|target| self.use_target(target, method, span, scope, bag))
+        } else if standard_classes::has_body(&name) {
+            self.load_standard_bodies();
+            self.constrained_call(&body_name(&name), span, scope, bag)
+        } else {
+            None
+        };
+        if let Some(function) = function {
+            let method = self.copies.used_method(&scope.module_id, span);
+            self.refer(&function, range, scope, method);
+            let arity = self.fn_arities.get(&function).copied().unwrap_or(arity);
             return Some((function, arity));
         }
+        let reached = reached?;
         let shown_name = name.rsplit('.').next().unwrap_or(&name).to_owned();
         let shown_type = shown_types(&self.copies.types, &reached.1);
         let function = format!("{name}{WRITTEN}");

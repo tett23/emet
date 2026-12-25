@@ -7903,6 +7903,19 @@ pub fn parsed_stdlib_modules() -> Result<&'static BTreeMap<&'static str, Module>
     Ok(PARSED_STDLIB.get_or_init(|| map))
 }
 
+/// Whether the function with the canonical name `canonical` has a definition in Emet.
+pub(crate) fn has_definition(canonical: &str) -> bool {
+    use crate::syntax::Decl;
+    canonical.rsplit_once('.').is_some_and(|(module, name)| {
+        parsed_stdlib_module(module).is_some_and(|module| {
+            module
+                .decls
+                .iter()
+                .any(|decl| matches!(&decl.node, Decl::FunEq(eq) if eq.name == name))
+        })
+    })
+}
+
 /// Returns the statically cached parsed AST for a standard library module.
 #[must_use]
 pub fn parsed_stdlib_module(module: &str) -> Option<&'static Module> {

@@ -20,7 +20,16 @@ impl ClassRuntime {
                     .insert((key.clone(), at), Declared::Class(class.clone()));
             }
         }
-        for checked in modules {
+        let instances = standard_classes::checked_instances();
+        if let Some(CheckedModule { key, .. }) = instances {
+            for decl in self.instances.bodies() {
+                self.declared.insert(
+                    (key.clone(), decl.declaration),
+                    Declared::Instance(decl.id.clone()),
+                );
+            }
+        }
+        for checked in modules.iter().chain(instances) {
             self.define_standard(checked);
         }
         self
@@ -35,17 +44,7 @@ impl ClassRuntime {
         } = checked;
         let mut names = BTreeMap::new();
         let mut exports = crate::stdlib::prelude_exports();
-        for decl in &module.decls {
-            if let Decl::Import {
-                target: ImportTarget::ModulePath(segments),
-                empty: false,
-                ..
-            } = &decl.node
-                && segments.len() > 1
-            {
-                exports.extend(crate::stdlib::module_exports(&segments[1..].join(".")));
-            }
-        }
+        exports.extend(standard_classes::imported_exports(module));
         // The names of the module hide those that it imports.
         exports.extend(crate::stdlib::module_exports(name));
         for export in exports {
@@ -67,7 +66,7 @@ impl ClassRuntime {
         let env = Env::module_scope(BTreeMap::new(), key.clone());
         self.define(key, &module.decls, &ctx, Some(&env));
         for function in standard_classes::constrained_functions(module) {
-            let Some(export) = crate::stdlib::lookup_qualified(name, function) else {
+            let Some(export) = standard_classes::body_export(name, function) else {
                 continue;
             };
             if !standard_classes::has_body(export.canonical) {
@@ -90,7 +89,7 @@ impl ClassRuntime {
     }
 
     /// The constraints of the standard classes at `span`.
-    fn standard_goals(
+    pub(super) fn standard_goals(
         &self,
         sites: &ResolvedClassSites,
         span: ByteRange,
@@ -118,13 +117,10 @@ impl ClassRuntime {
         span: ByteRange,
     ) -> Option<MethodRef> {
         let goals = self.standard_goals(sites, span);
+        let all = goals.clone();
         let (name, subject) = match standard_classes::method_of(canonical) {
             Some((class, method)) => {
                 let (class, args) = goals.into_iter().find(|goal| goal.0 == class)?;
-                // The builtins implement a class without a written instance.
-                if self.instances.of_class(&class).is_empty() {
-                    return None;
-                }
                 (method.to_owned(), Subject::Method { class, args })
             }
             None if standard_classes::has_body(canonical) && !goals.is_empty() => {
@@ -139,6 +135,7 @@ impl ClassRuntime {
             vars: vars.into_iter().collect(),
             cache: RefCell::new(None),
             fallback: None,
+            goals: all,
             builtin: None,
             site: Site::new(sites, span),
         })
@@ -154,7 +151,13 @@ impl ClassRuntime {
         span: ByteRange,
         fallback: EvalExprRef,
     ) -> EvalExprRef {
-        let builtin = self.builtin_expr(sites, canonical, span, &fallback);
+        // Without a written instance of its class, a method keeps its present path.
+        let builtin = match &reference.subject {
+            Subject::Method { class, .. } if self.instances.of_class(class).is_empty() => {
+                fallback.clone()
+            }
+            _ => self.builtin_expr(sites, canonical, span, &fallback),
+        };
         let is_closed = {
             let types = self.types.borrow();
             let is_closed = |args: &[TypeId]| !args.iter().any(|&arg| types.is_open(arg));
@@ -166,6 +169,8 @@ impl ClassRuntime {
         if is_closed && matches!(self.select(&reference, None), Selected::Builtin) {
             return builtin;
         }
+        // The methods that the program writes may not be there yet.
+        reference.cache.take();
         reference.builtin = Some(builtin);
         EvalExprRef::new(EvalExpr::DeclaredMethod(Rc::new(
             reference.or_else(fallback),
@@ -209,15 +214,7 @@ impl ClassRuntime {
         outer: Option<&Rc<Evidence>>,
     ) -> Selected {
         let mut types = self.types.borrow_mut();
-        let goals: Vec<Constraint<TypeId>> = goals
-            .iter()
-            .map(|(class, args)| {
-                let args = args
-                    .iter()
-                    .map(|&ty| outer.map_or(ty, |outer| types.substitute(ty, outer)));
-                (class.clone(), args.collect())
-            })
-            .collect();
+        let goals = close(goals, outer, &mut types);
         let is_open = goals
             .iter()
             .flat_map(|(_, args)| args)

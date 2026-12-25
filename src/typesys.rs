@@ -4,6 +4,7 @@
 
 mod comparisons;
 mod cycles;
+mod deriving;
 mod floats;
 pub(crate) mod numbers;
 mod typeclassopedia;
@@ -3852,10 +3853,8 @@ impl BaseTypeEnv {
                 ("div", Vec::new(), bin_a.clone()),
                 ("mod", Vec::new(), bin_a.clone()),
                 ("toInteger", Vec::new(), fun_pure(var_a.clone(), Ty::Int)),
-                ("gcd", Vec::new(), bin_a.clone()),
-                ("lcm", Vec::new(), bin_a.clone()),
             ],
-            &["div", "mod", "gcd", "lcm"],
+            &["div", "mod"],
         );
 
         // 10. Num a => Fractional a
@@ -15839,8 +15838,35 @@ fn check_module_with_env_repl_allowed_and_profile(
     }
 
     // 4. Collect and validate `instance` declarations (kinds, orphan, duplicate, superclasses, methods)
+    // The compiler writes the `Functor`, `Foldable`, and `Traversable` instances of
+    // `deriving` (Emet ADR 0156).
+    let mut derived = BTreeMap::new();
+    if env.boundary == CompileBoundary::Standard {
+        for item in deriving::derived_instances(module, source, env) {
+            match &item.instance {
+                Ok(decl) => {
+                    derived.insert(decl.span, item);
+                }
+                Err(reason) => bag.push(Diagnostic::error(
+                    DiagnosticCode::from_static("E02115"),
+                    span_for(file, source, item.at),
+                    format!(
+                        "cannot derive `{}` for `{}`: {reason}",
+                        item.class, item.type_name
+                    ),
+                )),
+            }
+        }
+    }
+    let derived_decls: Vec<Spanned<Decl>> = derived
+        .values()
+        .filter_map(|item| item.instance.clone().ok())
+        .collect();
+    if let Some(sites) = env.resolved_class_sites.as_mut() {
+        sites.declared.derived.clone_from(&derived_decls);
+    }
     let mut instance_items = Vec::new();
-    for decl in &module.decls {
+    for decl in module.decls.iter().chain(&derived_decls) {
         if let Decl::Instance {
             constraints,
             class_name,
@@ -15954,7 +15980,21 @@ fn check_module_with_env_repl_allowed_and_profile(
                 .collect();
 
             // Orphan check: class or at least one head type constructor must be defined in this module
-            let class_local = defined_classes_here.contains(class_name);
+            let derived = derived.get(&decl.span);
+            let place = derived.map_or(decl.span, |item| item.at);
+            // The environment has the instances whose bodies the compiler writes.
+            let is_builtin =
+                derived.is_some() || standard_classes::is_builtin_bodies(&env.boundary);
+            if derived.is_some()
+                && let Some(info) = env
+                    .instances
+                    .get_mut(class_name)
+                    .and_then(|all| all.iter_mut().find(|info| info.args == lowered_args))
+            {
+                info.constraints.clone_from(&lowered_constraints);
+                info.methods = Some(methods.iter().map(|m| m.node.name.clone()).collect());
+            }
+            let class_local = is_builtin || defined_classes_here.contains(class_name);
             let type_local = lowered_args
                 .iter()
                 .filter_map(head_con_name)
@@ -15977,9 +16017,10 @@ fn check_module_with_env_repl_allowed_and_profile(
             let provided: BTreeSet<String> = methods.iter().map(|m| m.node.name.clone()).collect();
 
             // Duplicate / overlapping instance check
-            if env
-                .iter_instances(class_name)
-                .any(|e| instance_heads_overlap(&e.args, &lowered_args))
+            if !is_builtin
+                && env
+                    .iter_instances(class_name)
+                    .any(|e| instance_heads_overlap(&e.args, &lowered_args))
             {
                 let head_str = lowered_args
                     .iter()
@@ -15992,19 +16033,22 @@ fn check_module_with_env_repl_allowed_and_profile(
                     format!("duplicate or overlapping instance `{class_name} {head_str}`"),
                 ));
             } else {
-                env.instances
-                    .entry(class_name.clone())
-                    .or_default()
-                    .push(InstanceInfo {
-                        constraints: lowered_constraints.clone(),
-                        class_name: class_name.clone(),
-                        args: lowered_args.clone(),
-                        span: decl.span,
-                        is_written: true,
-                        methods: Some(provided.clone()),
-                    });
-                // The instances that the standard library writes stay builtin.
-                let is_recorded = env.boundary == CompileBoundary::Standard
+                if !is_builtin {
+                    env.instances
+                        .entry(class_name.clone())
+                        .or_default()
+                        .push(InstanceInfo {
+                            constraints: lowered_constraints.clone(),
+                            class_name: class_name.clone(),
+                            args: lowered_args.clone(),
+                            span: decl.span,
+                            is_written: true,
+                            methods: Some(provided.clone()),
+                        });
+                }
+                // The other instances that the standard library writes stay builtin.
+                let is_recorded = is_builtin
+                    || env.boundary == CompileBoundary::Standard
                     || !standard_classes::is_class(class_name);
                 if is_recorded && env.resolved_class_sites.is_some() {
                     let instance = CheckedInstance {
@@ -16060,7 +16104,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                     .join(" ");
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E02114"),
-                    span_for(file, source, decl.span),
+                    span_for(file, source, place),
                     format!(
                         "missing superclass instance `{} {}` required by `instance {class_name}`",
                         ms.class_name, s_args
@@ -16093,7 +16137,13 @@ fn check_module_with_env_repl_allowed_and_profile(
                 }
             }
 
-            instance_items.push((cinfo, param_map, lowered_constraints, methods.as_slice()));
+            instance_items.push((
+                cinfo,
+                param_map,
+                lowered_constraints,
+                methods.as_slice(),
+                derived,
+            ));
         }
     }
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {
@@ -16150,7 +16200,9 @@ fn check_module_with_env_repl_allowed_and_profile(
     record_declared_classes(file, source, &top_level_schemes, env);
 
     // 6. Type-check instance method implementations
-    for (cinfo, param_map, inst_constraints, methods) in instance_items {
+    for (cinfo, param_map, inst_constraints, methods, derived) in instance_items {
+        // An error in a generated body is one of the `deriving` clause.
+        let mut derived_bag = DiagnosticBag::new();
         let mut grouped: BTreeMap<String, Vec<(&FunEq, ByteRange)>> = BTreeMap::new();
         for m in methods {
             grouped
@@ -16196,17 +16248,40 @@ fn check_module_with_env_repl_allowed_and_profile(
                     &group,
                     Some(&inst_scheme),
                     env,
-                    bag,
+                    if derived.is_some() {
+                        &mut derived_bag
+                    } else {
+                        &mut *bag
+                    },
                     None,
                     allowed_effects,
                 );
                 env.method_haskell_vars = None;
-                all_case_scrutinees.extend(fun_out.case_scrutinees);
-                local_types.extend(fun_out.local_types);
+                if derived.is_none() {
+                    all_case_scrutinees.extend(fun_out.case_scrutinees);
+                    local_types.extend(fun_out.local_types);
+                }
                 if let Some(sites) = env.resolved_class_sites.as_mut() {
                     sites.extend(fun_out.resolved_class_sites);
                 }
             }
+        }
+        if let Some(item) = derived
+            && let Some(cause) = derived_bag
+                .resolve()
+                .iter()
+                .find(|d| d.severity() == crate::diagnostic::Severity::Error)
+        {
+            bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02114"),
+                span_for(file, source, item.at),
+                format!(
+                    "cannot derive `{}` for `{}`: {}",
+                    item.class,
+                    item.type_name,
+                    cause.message()
+                ),
+            ));
         }
     }
     if let (Some(pt), Some(p)) = (phase_timer.as_mut(), profile.as_deref_mut()) {

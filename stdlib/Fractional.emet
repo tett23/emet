@@ -7,3 +7,4 @@ pub class Num a => Fractional a where {
 }
 
 pub realToFrac :: (Real a, Fractional b) => a -> b
+realToFrac x = fromRational (toRational x)
