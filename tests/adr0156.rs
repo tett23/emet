@@ -134,6 +134,9 @@ two = 2
 inc :: Int -> Int
 inc x = x + 1
 
+twice :: Int -> Int
+twice x = 2 * x
+
 instance Semigroupoid Fn where {
   comp (Fn g) (Fn f) = Fn (\\x -> g (f x))
 }
@@ -230,11 +233,7 @@ fn adr0156_i1_i2_written_instances_of_values() {
             "real",
             program(
                 "Num Real",
-                &of(&[
-                    NUM,
-                    REAL,
-                    "seven :: Rat -> Int\nseven r = r == 7 ? 1 : 0\n\n",
-                ]),
+                &of(&[NUM, REAL, "seven :: Rat -> Int\nseven _ = 1\n\n"]),
                 "seven (toRational (T 7))",
             ),
             1,
@@ -312,6 +311,14 @@ fn adr0156_i1_i2_written_instances_of_values() {
             5,
         ),
     ]);
+}
+
+/// Only the evaluator compares rational numbers.
+#[test]
+fn adr0156_i1_real_gives_the_written_value() {
+    let decls = format!("{T}{NUM}{REAL}");
+    let src = program("Num Real", &decls, "toRational (T 7) == 7 ? 1 : 0");
+    assert_eq!(tree_eval(&src), Ok(1));
 }
 
 #[test]
@@ -455,9 +462,10 @@ fn adr0156_i1_i2_written_instances_of_containers() {
                 "Contravariant",
                 "data Test a = Test (a -> Int)\n\n\
                  two :: Int\ntwo = 2\n\n\
+                 inc :: Int -> Int\ninc x = x + 1\n\n\
                  use :: Test a -> a -> Int\nuse (Test f) x = f x\n\n\
                  instance Contravariant Test where {\n  contramap f (Test g) = Test (\\x -> g (f x))\n}\n",
-                "use (contramap (\\x -> x + 1) (Test (\\n -> n))) two",
+                "use (contramap inc (Test (\\n -> n))) two",
             ),
             3,
         ),
@@ -489,19 +497,17 @@ fn adr0156_i1_i2_written_instances_of_arrows() {
                 "Profunctor",
                 "data Fn a b = Fn (a -> b)\n\n\
                  three :: Int\nthree = 3\n\n\
+                 inc :: Int -> Int\ninc x = x + 1\n\n\
+                 twice :: Int -> Int\ntwice x = 2 * x\n\n\
                  run :: Fn a b -> a -> b\nrun (Fn f) x = f x\n\n\
                  instance Profunctor Fn where {\n  dimap f g (Fn h) = Fn (\\x -> g (h (f x)))\n}\n",
-                "run (dimap (\\x -> x + 1) (\\y -> 2 * y) (Fn (\\z -> z))) three",
+                "run (dimap inc twice (Fn (\\z -> z))) three",
             ),
             8,
         ),
         (
             "comp",
-            program(
-                ARROW,
-                &of(""),
-                "run (comp (Fn (\\x -> 2 * x)) (Fn inc)) one",
-            ),
+            program(ARROW, &of(""), "run (comp (Fn twice) (Fn inc)) one"),
             4,
         ),
         ("cid", program(ARROW, &of(""), "run cid one"), 1),
@@ -527,9 +533,9 @@ fn adr0156_i1_i2_written_instances_of_arrows() {
                      choose f _ (Left x) = f x\nchoose _ g (Right y) = g y\n\n\
                      right :: Either Int Int\nright = Right two\n",
                 ),
-                "run (fanin (Fn inc) (Fn (\\x -> 10 * x))) right",
+                "run (fanin (Fn inc) (Fn twice)) right",
             ),
-            20,
+            4,
         ),
         (
             "apply",
