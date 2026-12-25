@@ -617,6 +617,13 @@ pub enum Pattern {
     },
 }
 
+/// The width of a binary floating-point number (Emet ADR 0146): `Float` or `Double`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FloatWidth {
+    F32,
+    F64,
+}
+
 /// Binary operators in Emet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BinOp {

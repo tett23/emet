@@ -4,6 +4,7 @@
 
 mod comparisons;
 mod cycles;
+mod floats;
 pub(crate) mod numbers;
 mod typeclassopedia;
 
@@ -29,9 +30,9 @@ use crate::pattern::{
 };
 use crate::profiler::TypeCheckProfile;
 use crate::syntax::{
-    BinOp, CtorKind, DataCtor, Decl, EffectRowExpr, EqBody, Expr, FunEq, GuardCond, ImportTarget,
-    KindExpr, Module, Multiplicity, Pattern, Spanned, TypeArithOp, TypeConstraint, TypeExpr,
-    TypeLit, TypeParam, VisibilitySpec, WhereItem, is_effect_literal_arg, parse_module,
+    BinOp, CtorKind, DataCtor, Decl, EffectRowExpr, EqBody, Expr, FloatWidth, FunEq, GuardCond,
+    ImportTarget, KindExpr, Module, Multiplicity, Pattern, Spanned, TypeArithOp, TypeConstraint,
+    TypeExpr, TypeLit, TypeParam, VisibilitySpec, WhereItem, is_effect_literal_arg, parse_module,
 };
 use crate::type_table::{TypeId, TypeTable};
 use crate::vfs::{OsSourceProvider, SourceProvider};
@@ -1036,6 +1037,9 @@ pub enum Ty {
     Nat,
     Int,
     Rat,
+    /// `Float` or `Double` (Emet ADR 0146). A type of the user with one of these names is a
+    /// [`Self::Con`].
+    Floating(FloatWidth),
     Bool,
     Unit,
     Char,
@@ -1206,6 +1210,7 @@ impl Ty {
             Self::Nat
             | Self::Int
             | Self::Rat
+            | Self::Floating(_)
             | Self::Bool
             | Self::Unit
             | Self::Char
@@ -1272,6 +1277,7 @@ pub(crate) fn head_con_name(ty: &Ty) -> Option<String> {
         Ty::Nat => Some("Nat".to_owned()),
         Ty::Int => Some("Int".to_owned()),
         Ty::Rat => Some("Rat".to_owned()),
+        Ty::Floating(width) => Some(width.name().to_owned()),
         Ty::Bool => Some("Bool".to_owned()),
         Ty::Unit => Some("Unit".to_owned()),
         Ty::Char => Some("Char".to_owned()),
@@ -1348,6 +1354,7 @@ impl fmt::Display for Ty {
             Self::Nat => f.write_str("Nat"),
             Self::Int => f.write_str("Int"),
             Self::Rat => f.write_str("Rat"),
+            Self::Floating(width) => f.write_str(width.name()),
             Self::Bool => f.write_str("Bool"),
             Self::Unit => f.write_str("Unit"),
             Self::Char => f.write_str("Char"),
@@ -1800,6 +1807,8 @@ fn concretize_head(class: &str, head: &str, arg: Option<&str>) -> Vec<(String, &
         ("Read" | "Show", "Nat") => "Nat",
         ("Read" | "Show", "Int") => "Int",
         ("Show", "Rat") => "Rat",
+        ("Read" | "Show", "Float") => "Float",
+        ("Read" | "Show", "Double") => "Double",
         ("Arrow" | "ArrowApply", "__Fun") => "__Fun",
         ("Arrow" | "ArrowApply" | "ArrowZero" | "Category", "Kleisli") => "Kleisli",
         ("Category", "Op") => "Op",
@@ -4347,6 +4356,14 @@ impl BaseTypeEnv {
             add_inst(self, "Integral", Vec::new(), w.clone());
         }
 
+        // The instances of `Eq` and `Ord`, and those of the classes that need them, come with
+        // the comparison of floating-point numbers (Emet ADR 0146).
+        for cls in ["Show", "Read", "Num", "Fractional"] {
+            for width in [FloatWidth::F32, FloatWidth::F64] {
+                add_inst(self, cls, Vec::new(), Ty::Floating(width));
+            }
+        }
+
         // Fractional & RealFrac
         for cls in ["Fractional", "RealFrac"] {
             add_inst(self, cls, Vec::new(), Ty::Rat);
@@ -4870,7 +4887,9 @@ impl KindChecker {
                 self.instantiate(&info.kind)
             });
         }
-        let syn = env.type_synonyms.get(name)?;
+        let Some(syn) = env.type_synonyms.get(name) else {
+            return floats::builtin_type(name, Some(env)).map(|_| Kind::Star);
+        };
         Some(if self.mono.contains(name) {
             syn.kind.clone()
         } else {
@@ -5088,7 +5107,19 @@ impl KindChecker {
                 Some(Kind::Star)
             }
             TypeExpr::Refined { base, .. } => {
-                self.infer_type_expr_kind(file, source, &base.node, base.span, env, var_kinds, bag)
+                let kind = self
+                    .infer_type_expr_kind(file, source, &base.node, base.span, env, var_kinds, bag);
+                if let Some(width) = floats::width_of(&lower_type_expr(&base.node, env)) {
+                    bag.push(
+                        Diagnostic::error(
+                            DiagnosticCode::from_static("E02127"),
+                            span_for(file, source, base.span),
+                            format!("a refinement type cannot be based on `{width}`"),
+                        )
+                        .with_help("refine `Int` or `Nat`"),
+                    );
+                }
+                kind
             }
             TypeExpr::Constrained { constraints, ty } => {
                 for c in constraints {
@@ -5872,10 +5903,13 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                     name: name.clone(),
                     args: Vec::new(),
                 },
-                None => Ty::Con(cx.env.map_or_else(
-                    || name.clone(),
-                    |e| e.resolve_con_canonical(name).to_owned(),
-                )),
+                None => match floats::builtin_type(name, cx.env) {
+                    Some(width) => Ty::Floating(width),
+                    None => Ty::Con(cx.env.map_or_else(
+                        || name.clone(),
+                        |e| e.resolve_con_canonical(name).to_owned(),
+                    )),
+                },
             },
         },
         TypeExpr::Forall { binders, ty } => {
@@ -7204,6 +7238,8 @@ struct TypeEngine<'a> {
     resolved_class_sites: ResolvedClassSites,
     /// The types of the numbers (Emet ADR 0144).
     numbers: PendingNumbers,
+    /// The type that the application being checked should have (Emet ADR 0146).
+    expected_result: Option<floats::ExpectedResult>,
     /// The types that have to be types of Haskell, from the references to names whose type
     /// variables stand for them (Emet ADR 0153).
     pending_haskell_args: Vec<PendingHaskellArg>,
@@ -7367,6 +7403,7 @@ impl<'a> TypeEngine<'a> {
             generalized_vars: BTreeMap::new(),
             pending_calls: Vec::new(),
             pending_appends: Vec::new(),
+            expected_result: None,
             pending_locals: Vec::new(),
             generalized_locals: BTreeMap::new(),
             named_metas: BTreeMap::new(),
@@ -8076,6 +8113,7 @@ impl<'a> TypeEngine<'a> {
             Ty::Nat
             | Ty::Int
             | Ty::Rat
+            | Ty::Floating(_)
             | Ty::Bool
             | Ty::Unit
             | Ty::Char
@@ -9553,7 +9591,10 @@ impl<'a> TypeEngine<'a> {
                     self.resolve(&expected).strip_refined(),
                     self.resolve(&found).strip_refined(),
                     self.env.haskell_types.names(),
-                );
+                )
+                .or_else(|| {
+                    floats::conversion_help(&self.resolve(&expected), &self.resolve(&found))
+                });
                 self.bag.push(with_optional_help(
                     Diagnostic::error(
                         DiagnosticCode::from_static("E02101"),
@@ -9912,6 +9953,15 @@ impl<'a> TypeEngine<'a> {
                 local_eqs,
                 refs,
             );
+        }
+        let place = floats::Place {
+            scope,
+            assumptions,
+            local_eqs,
+            ambient,
+        };
+        if let Some(ty) = self.check_floating(expr, span, &exp, &place, refs) {
+            return ty;
         }
         match expr {
             Expr::Lambda { params, body } => self.check_lambda(
@@ -10592,6 +10642,7 @@ impl<'a> TypeEngine<'a> {
                 match resolved.numeric_tier() {
                     Some(NumericTier::Nat | NumericTier::Int) => Ty::Int,
                     Some(NumericTier::Rat) => Ty::Rat,
+                    None if floats::width_of(&resolved).is_some() => resolved,
                     None if matches!(
                         resolved.strip_refined(),
                         Ty::Con(w)
@@ -10663,6 +10714,10 @@ impl<'a> TypeEngine<'a> {
                         refs,
                         ambient,
                     );
+                    if !matches!(fun_e.node, Expr::App(..)) {
+                        self.use_expected_result(fun_e.span, &fty, assumptions, local_eqs);
+                        self.note_rounded_literal(span, fun_e.span, arg_e);
+                    }
                     return self.apply_arg(
                         &fty,
                         fun_e.span,
@@ -10685,6 +10740,7 @@ impl<'a> TypeEngine<'a> {
                     refs,
                     ambient,
                 );
+                self.use_expected_result(head.span, &fty, assumptions, local_eqs);
                 let mut fun_span = head.span;
                 let mut pending = Vec::new();
                 let mut deferred_effs = Vec::new();
@@ -10726,24 +10782,13 @@ impl<'a> TypeEngine<'a> {
                 self.resolve(&fty)
             }
             Expr::BinOp { op, lhs, rhs } => {
-                let lt = self.infer_expr(
-                    &lhs.node,
-                    lhs.span,
+                let place = floats::Place {
                     scope,
                     assumptions,
                     local_eqs,
-                    refs,
                     ambient,
-                );
-                let rt = self.infer_expr(
-                    &rhs.node,
-                    rhs.span,
-                    scope,
-                    assumptions,
-                    local_eqs,
-                    refs,
-                    ambient,
-                );
+                };
+                let (lt, rt) = self.infer_operands(*op, lhs, rhs, &place, refs);
                 let ty = self.check_binop(*op, &lt, &rt, span, assumptions, local_eqs);
                 if let (BinOp::Cons | BinOp::Concat, Ty::List(elem)) = (op, &ty) {
                     let left = if *op == BinOp::Cons { elem } else { &ty };
@@ -11880,6 +11925,11 @@ impl<'a> TypeEngine<'a> {
                 Ty::Bool
             }
             BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod | BinOp::Pow => {
+                if let Some(ty) =
+                    self.check_floating_arithmetic(op, &l, &r, span, assumptions, local_eqs)
+                {
+                    return ty;
+                }
                 match (l.numeric_tier(), r.numeric_tier()) {
                     (Some(lt), Some(rt)) => {
                         let tier = join_numeric_tier(lt, rt);
@@ -12108,6 +12158,9 @@ impl<'a> TypeEngine<'a> {
                     Ty::Int
                 };
                 self.note_operands(span, &exp, None);
+                if floats::width_of(&exp).is_some() {
+                    return !self.reject_floating_comparison(span, "Eq", &exp);
+                }
                 if numbers::fixed_ty(&exp).is_some_and(|ty| ty.signed || pty == Ty::Nat) {
                     return true;
                 }
@@ -12118,6 +12171,9 @@ impl<'a> TypeEngine<'a> {
                 true
             }
             Pattern::Rat(_) | Pattern::NegRat(_) => {
+                if floats::width_of(&exp).is_some() {
+                    return !self.reject_floating_comparison(span, "Eq", &exp);
+                }
                 if let Err(err) = self.unify_sub(&Ty::Rat, &exp, assumptions, local_eqs) {
                     self.emit_type_err(span, err);
                     return false;
@@ -13408,6 +13464,7 @@ fn match_instance_arg(pat: &Ty, arg: &Ty, subst: &mut BTreeMap<String, Ty>) -> b
         | (Ty::Char, Ty::Char)
         | (Ty::String, Ty::String)
         | (Ty::Symbol, Ty::Symbol) => true,
+        (Ty::Floating(x), Ty::Floating(y)) => x == y,
         (Ty::Con(x), Ty::Con(y)) => x == y,
         (Ty::List(x), Ty::List(y)) | (Ty::Maybe(x), Ty::Maybe(y)) => {
             match_instance_arg(x, y, subst)
@@ -13470,6 +13527,7 @@ fn unify_instance_heads(
         | (Ty::Char, Ty::Char)
         | (Ty::String, Ty::String)
         | (Ty::Symbol, Ty::Symbol) => true,
+        (Ty::Floating(x), Ty::Floating(y)) => x == y,
         (Ty::Con(x), Ty::Con(y)) => x == y,
         (Ty::List(x), Ty::List(y)) | (Ty::Maybe(x), Ty::Maybe(y)) => {
             unify_instance_heads(x, y, sa, sb)
@@ -13494,6 +13552,7 @@ fn ty_to_type_expr(ty: &Ty) -> Option<TypeExpr> {
         Ty::Nat => Some(TypeExpr::Con("Nat".to_owned())),
         Ty::Int => Some(TypeExpr::Con("Int".to_owned())),
         Ty::Rat => Some(TypeExpr::Con("Rat".to_owned())),
+        Ty::Floating(width) => Some(TypeExpr::Con(width.name().to_owned())),
         Ty::Bool => Some(TypeExpr::Con("Bool".to_owned())),
         Ty::Unit => Some(TypeExpr::Unit),
         Ty::Char => Some(TypeExpr::Con("Char".to_owned())),
@@ -15057,10 +15116,15 @@ fn check_module_with_env_repl_allowed_and_profile(
     let mut seen_local_types = BTreeSet::new();
     for decl in &module.decls {
         if let Decl::TypeAlias { name, .. } | Decl::Data { name, .. } = &decl.node {
+            // The name of a builtin type always carries the module (Emet ADR 0146).
+            let hides_builtin = FloatWidth::from_name(name).is_some();
             if matches!(decl.node, Decl::Data { .. })
-                && let Some(module) = &env.current_module
+                && let Some(module) = env
+                    .current_module
+                    .clone()
+                    .or_else(|| hides_builtin.then(String::new))
             {
-                env.type_modules.insert(name.clone(), module.clone());
+                env.type_modules.insert(name.clone(), module);
             }
             if !seen_local_types.insert(name.clone()) {
                 bag.push(Diagnostic::error(

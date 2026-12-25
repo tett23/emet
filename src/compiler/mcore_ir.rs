@@ -2245,6 +2245,16 @@ impl<'a> LowerIrCtx<'a> {
             });
     }
 
+    /// Reports a use of `Float` or `Double`, which `mcore-ir` does not have yet (Emet ADR
+    /// 0146).
+    fn reject_floating(&mut self, what: &str) {
+        self.bag.push(Diagnostic::error(
+            CODE_UNSUPPORTED_RAT,
+            mcore_ir_span(),
+            format!("{what} is not supported in mcore-ir"),
+        ));
+    }
+
     fn lower_lit(&mut self, lit: &CoreLit) -> FrontendExpr {
         match lit {
             CoreLit::Unit => FrontendExpr::UnitLit,
@@ -2258,6 +2268,10 @@ impl<'a> LowerIrCtx<'a> {
                     mcore_ir_span(),
                     format!("exact rational literal `{r}` cannot be represented in mcore-ir v1"),
                 ));
+                FrontendExpr::UnitLit
+            }
+            CoreLit::Floating(x) => {
+                self.reject_floating(&format!("the literal `{x}`"));
                 FrontendExpr::UnitLit
             }
             CoreLit::Char(c) => FrontendExpr::IntLit(i64::from(*c as u32)),
@@ -2622,6 +2636,10 @@ impl<'a> LowerIrCtx<'a> {
                     mcore_ir_span(),
                     format!("operator `{op}` on rational numbers is not supported in mcore-ir"),
                 ));
+                return FrontendExpr::UnitLit;
+            }
+            OperandRepr::Float(width) => {
+                self.reject_floating(&format!("operator `{op}` on `{width}`"));
                 return FrontendExpr::UnitLit;
             }
             OperandRepr::Exact if is_number => return self.integers.exact_op(op, lowered_args),

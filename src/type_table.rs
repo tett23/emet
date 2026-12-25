@@ -151,6 +151,7 @@ impl TypeTable {
             Ty::Nat => self.con("Nat"),
             Ty::Int => self.con("Int"),
             Ty::Rat => self.con("Rat"),
+            Ty::Floating(width) => self.con(width.name()),
             Ty::Bool => self.con("Bool"),
             Ty::Unit => self.con("Unit"),
             Ty::Char => self.con("Char"),

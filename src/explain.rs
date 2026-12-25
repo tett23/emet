@@ -506,6 +506,13 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
         example: "xs = 1 : xs",
     },
     DiagnosticEntry {
+        code: DiagnosticCode::from_static("E02127"),
+        title: "Refinement of a floating-point type",
+        cause: "A refinement type is based on `Float` or `Double`",
+        explanation: "The proofs of refinement types use linear integer arithmetic, which does not hold for numbers that are rounded or NaN. Refine `Int` or `Nat` (Emet ADR 0146).",
+        example: "small :: {n :: Int | n < 10}\nsmall = 1",
+    },
+    DiagnosticEntry {
         code: DiagnosticCode::from_static("E02128"),
         title: "Constant outside the range of a fixed-width integer",
         cause: "An expression whose value is known at compile time does not fit in its fixed-width integer type",

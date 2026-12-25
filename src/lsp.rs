@@ -2896,8 +2896,8 @@ fn compute_completions(
         }
     }
     for t in [
-        "Int", "Nat", "Rat", "Bool", "Unit", "Char", "String", "Symbol", "List", "Maybe",
-        "Ordering", "Either",
+        "Int", "Nat", "Rat", "Float", "Double", "Bool", "Unit", "Char", "String", "Symbol", "List",
+        "Maybe", "Ordering", "Either",
     ] {
         if t.starts_with(partial) {
             push_item(t.to_owned(), 7, None);
@@ -4433,6 +4433,8 @@ fn collect_builtin_hover(name: &str, hover_lines: &mut Vec<String>) {
         "Nat"
             | "Int"
             | "Rat"
+            | "Float"
+            | "Double"
             | "Bool"
             | "Unit"
             | "Char"
@@ -6233,6 +6235,8 @@ fn is_any_builtin_ident(name: &str) -> bool {
             "Nat"
                 | "Int"
                 | "Rat"
+                | "Float"
+                | "Double"
                 | "Bool"
                 | "Unit"
                 | "Char"
