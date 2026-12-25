@@ -928,8 +928,11 @@ main = (
         "Foldable.mapM_",
         "Foldable.sequence_",
     ] {
+        // A function with a constraint has a copy for each type (Emet ADR 0156).
+        let copy = format!("__std_{}__ev_", canonical.replace('.', "_"));
         assert!(
-            lowered_names.contains(canonical),
+            lowered_names.contains(canonical)
+                || lowered_names.iter().any(|name| name.starts_with(&copy)),
             "MCOR builtins or lowered funcs must declare `{canonical}`, got: {lowered_names:?}"
         );
     }

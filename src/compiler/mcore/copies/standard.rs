@@ -356,6 +356,11 @@ impl LowerCtx {
         if reached.is_none() && self.is_implemented((&name, arity), expr, span, scope) {
             return None;
         }
+        // The body goes through `Rat`, which the targets lack and which has no NaN, infinity, or
+        // negative zero. Emet ADR 0146 keeps these in the conversion of the builtin types.
+        if reached.is_none() && name == "Fractional.realToFrac" {
+            return None;
+        }
         let function = if let Some(((class, _), method)) = method {
             self.load_standard_bodies();
             let target = self.instance_target((class, method), true, range, scope);
