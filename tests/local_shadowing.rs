@@ -1,11 +1,12 @@
 //! A name bound by a parameter, a pattern, a lambda, a handler clause, or `where` hides a
 //! function of the same name on every backend: the evaluator, the mSSA VM, native, and wasm.
+//! The VM does not run handlers.
 
 mod backends;
 #[path = "support/wasmtime.rs"]
 mod wasmtime;
 
-use backends::assert_rows;
+use backends::{assert_rows, failures, results};
 
 /// `g` is a function that the rows below hide, and `k3` one that they do not.
 const TOP: &str = "\
@@ -174,15 +175,26 @@ fn lambdas_and_clauses_hide_top_level_functions() {
             ),
             1008,
         ),
-        (
-            "handler clause and return clause",
-            top(
-                "effect Ask { ask :: Int -> Int }\nrun :: Int -> Int\nrun x = handle (perform ask x) with { return g -> g + 1; ask k3 -> resume (k3 * 2) }\n",
-                "run 5",
-            ),
-            11,
-        ),
     ]);
+}
+
+/// The mSSA VM rejects effect handlers, which mimoid lowers (Emet ADR 0161).
+#[test]
+fn handler_clauses_hide_top_level_functions() {
+    let name = "handler clause and return clause";
+    let src = top(
+        "effect Ask { ask :: Int -> Int }\nrun :: Int -> Int\nrun x = handle (perform ask x) with { return g -> g + 1; ask k3 -> resume (k3 * 2) }\n",
+        "run 5",
+    );
+    let (vm, others): (Vec<_>, Vec<_>) = results(name, &src)
+        .into_iter()
+        .partition(|(backend, _)| *backend == "vm");
+    let failed = failures(name, 11, others);
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    for (_, res) in vm {
+        let error = res.expect_err("the VM must reject the handler");
+        assert!(error.contains("E04001"), "{error}");
+    }
 }
 
 #[test]

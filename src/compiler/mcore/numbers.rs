@@ -67,14 +67,6 @@ impl OperandRepr {
     }
 }
 
-/// The literal of a 64-bit integer that the compiler itself uses.
-pub(super) fn raw_lit(n: i64) -> CoreExpr {
-    CoreExpr::Lit(CoreLit::Fixed {
-        ty: FixedTy::INT64,
-        value: BigInt::from_i64(n),
-    })
-}
-
 /// The builtin that converts an exact integer to `ty`, and stops when it does not fit.
 const TO_FIXED: &str = "__to_fixed::";
 

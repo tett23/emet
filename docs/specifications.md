@@ -698,7 +698,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 モデルについて証明が成立すると、抽出した定義と命題を返す。
 証明が成立しない場合は、穴の位置を並べた未解決、最初の規則違反と位置を示す無効、またはソース位置を示す対象外を返す。
 検査結果の有効範囲はモデル内に限り、通常のコンパイル、最適化、言語のテスト判定からは独立している。
-- **エフェクトの Evidence Passing と Perceus 再利用最適化**：`mcore` 降下へ行多相エフェクトに対する Generalized Evidence Passing（`__EvVec` 引数と `__ev_lookup`、および tail-resumptive 直接呼び出し最適化）を導入し、`mssa` パイプラインへ Perceus 参照カウント、drop-reuse 再利用（`DropReuse` / `AllocConReuse`）、および非脱出局所割当（`AllocLocal`）を備える（[ADR 0088](adr/0088-evidence-passing-effects-and-perceus-reuse.md)）。
+- **エフェクトの下げかたと Perceus 再利用最適化**：`handle`、`perform`、`resume` は `mCore` の最適化で変えずに `mcore-ir` へ出し、mimoid が下げる。`mcore-ir` の操作の名前は `<エフェクト>.<操作>` とし、ホストのエフェクトの操作だけは宣言どおりの名前にする。二つのホストのエフェクトが同じ名前の操作を持つときは、ホストの操作にもエフェクトの名前を付ける。mSSA VM は `handle` と `perform` を `E04001` で拒む。`--emit mcore-ir` に `--dump-mssa` を付けたとき、`handle` か `perform` を含むプログラムでは mSSA を表示せず、標準エラーに案内を一行出し、`.mcor` と終了コードは変えない（[ADR 0161](adr/0161-leave-effect-handlers-to-mimoid.md)）。`mssa` パイプラインは、Perceus 参照カウント、drop-reuse 再利用（`DropReuse` / `AllocConReuse`）、および非脱出局所割当（`AllocLocal`）を備える（[ADR 0088](adr/0088-evidence-passing-effects-and-perceus-reuse.md)）。
 
 ## 診断コードと CLI
 
@@ -1211,7 +1211,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0085: `containers` 平衡木化、`Array` / `Ix`、エフェクトベース可変配列、依存型コレクションの拡充](adr/0085-containers-arrays-and-effectful-mutable-collections.md)（`accepted`）
 - [ADR 0086: 行多相レコードと `DerivingVia` および構造的 `deriving` 機構の導入](adr/0086-row-polymorphic-records-and-deriving-via.md)（`accepted`）
 - [ADR 0087: 数量型（QTT `0` / `1` / `ω`）と依存パターン照合拡張（`with` 抽象、`absurd`、`OrPatterns`）](adr/0087-qtt-multiplicities-and-dependent-pattern-extensions.md)（`accepted`）
-- [ADR 0088: 代数的エフェクトの Evidence Passing 変換と Perceus 再利用最適化](adr/0088-evidence-passing-effects-and-perceus-reuse.md)（`accepted`）
+- [ADR 0088: 代数的エフェクトの Evidence Passing 変換と Perceus 再利用最適化](adr/0088-evidence-passing-effects-and-perceus-reuse.md)（`superseded`）
 - [ADR 0089: peg-hs を上流の現在 HEAD（cd37a7c）へ更新する](adr/0089-sync-peg-hs-head.md)（`accepted`）
 - [ADR 0091: Haskell 標準ライブラリ互換の拡充と Emet 型システムへの最適化](adr/0091-haskell-base-stdlib-parity-for-emet.md)（`accepted`）
 - [ADR 0092: 高階関数型における QTT 多重度（%1 ->）の保持と検査](adr/0092-higher-order-qtt-function-multiplicities.md)（`accepted`）
@@ -1243,4 +1243,5 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
 - [ADR 0158: 正確な数の `2^4096` の上限を無くす](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)（`superseded`）
 - [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`accepted-pending`）
+- [ADR 0161: エフェクトハンドラの変換を mimoid に任せ、操作をエフェクトの名前で見分ける](adr/0161-leave-effect-handlers-to-mimoid.md)（`accepted-pending`）
 - [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）

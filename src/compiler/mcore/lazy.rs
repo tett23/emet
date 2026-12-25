@@ -243,7 +243,7 @@ pub(crate) fn has_lazy_thunks(funcs: &[CoreFunc]) -> bool {
 }
 
 /// Calls `f` on `expr` and on every expression inside it.
-fn visit(expr: &CoreExpr, f: &mut impl FnMut(&CoreExpr)) {
+pub(crate) fn visit(expr: &CoreExpr, f: &mut impl FnMut(&CoreExpr)) {
     let mut stack = vec![expr];
     while let Some(expr) = stack.pop() {
         f(expr);
@@ -252,7 +252,7 @@ fn visit(expr: &CoreExpr, f: &mut impl FnMut(&CoreExpr)) {
 }
 
 /// Pushes the expressions directly inside `expr`.
-fn push_children<'e>(expr: &'e CoreExpr, out: &mut Vec<&'e CoreExpr>) {
+pub(crate) fn push_children<'e>(expr: &'e CoreExpr, out: &mut Vec<&'e CoreExpr>) {
     match expr {
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
@@ -712,6 +712,7 @@ fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Cor
             handlers: handlers
                 .into_iter()
                 .map(|h| CoreHandler {
+                    effect: h.effect.clone(),
                     op: h.op,
                     params: h.params,
                     kind: h.kind,

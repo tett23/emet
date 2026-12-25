@@ -3,7 +3,9 @@
 
 use emet::compiler::mcore::{lower_module_to_mcore, optimize_mcore};
 use emet::compiler::mssa::{exec_ssa_program, lower_mcore_to_mssa};
-use emet::compiler::{BuildConfig, compile_and_run_compiled, compile_module_to_artifacts};
+use emet::compiler::{
+    BuildConfig, EmitKind, TargetTriple, compile_and_run_compiled, compile_module_to_artifacts,
+};
 use emet::diagnostic::DiagnosticBag;
 use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
@@ -30,6 +32,48 @@ fn eval_compiled(src: &str) -> Value {
     )
     .expect("compiled mCore -> mSSA run should succeed")
     .value
+}
+
+/// Checks the number that the native program prints. mimoid lowers the handlers, and the mSSA
+/// VM does not run them (Emet ADR 0161).
+fn assert_native(name: &str, src: &str, expected: &Value) {
+    let target = if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        TargetTriple::Aarch64AppleDarwin
+    } else if cfg!(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_env = "gnu"
+    )) {
+        TargetTriple::X86_64UnknownLinuxGnu
+    } else {
+        return;
+    };
+    let config = BuildConfig {
+        target,
+        emit: EmitKind::Exe,
+        ..BuildConfig::default()
+    };
+    let module = parse_module("adr0088.emet", src, &mut DiagnosticBag::new()).expect("parse");
+    let artifacts = compile_module_to_artifacts("adr0088.emet", src, &module, &config)
+        .expect("compile the native program");
+    let path = std::env::temp_dir().join(format!("emet_adr0088_{name}_{}", std::process::id()));
+    std::fs::write(&path, &artifacts.wasm).expect("write the program");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
+    }
+    let output = std::process::Command::new(&path).output();
+    let _ = std::fs::remove_file(&path);
+    let output = output.expect("run the program");
+    let Value::Int(expected) = expected else {
+        panic!("`main` is no integer: {expected:?}");
+    };
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        expected.to_string()
+    );
 }
 
 #[test]
@@ -70,21 +114,7 @@ main = handle (runWithAsk 5) with {
 }
 ";
     let expected = eval_ref(src);
-    let actual = eval_compiled(src);
-    assert_eq!(actual, expected);
-
-    let mut bag = DiagnosticBag::new();
-    let module = parse_module("adr0088.emet", src, &mut bag).expect("parse");
-    let mut core = lower_module_to_mcore(&module).expect("lower to mcore");
-    let stats = optimize_mcore(&mut core);
-    assert!(
-        stats.evidence_passed_funcs > 0,
-        "expected evidence-passing transformation on effectful functions, got stats={stats:?}"
-    );
-    assert!(
-        stats.tail_resumptive_direct_calls > 0,
-        "expected tail-resumptive direct call optimization, got stats={stats:?}"
-    );
+    assert_native("i1", src, &expected);
 }
 
 #[test]
@@ -186,8 +216,7 @@ main = handle (loopSum 200 0) with {
 ";
     let expected = eval_ref(src);
     assert_eq!(expected, int(600));
-    let actual = eval_compiled(src);
-    assert_eq!(actual, expected);
+    assert_native("i3", src, &expected);
 
     let mut bag = DiagnosticBag::new();
     let module = parse_module("adr0088.emet", src, &mut bag).expect("parse");
@@ -197,9 +226,5 @@ main = handle (loopSum 200 0) with {
     assert!(
         !artifacts.wasm.is_empty(),
         "expected non-empty Wasm artifact"
-    );
-    assert!(
-        artifacts.stats.tail_resumptive_direct_calls > 0,
-        "expected tail-resumptive optimization in artifacts stats"
     );
 }

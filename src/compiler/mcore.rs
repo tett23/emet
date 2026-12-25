@@ -8,8 +8,7 @@
 pub(crate) mod appends;
 mod comparisons;
 mod copies;
-mod evidence;
-mod lazy;
+pub(crate) mod lazy;
 mod numbers;
 mod planned;
 mod typeclassopedia;
@@ -287,6 +286,7 @@ pub struct CoreAlt {
 /// One algebraic effect operation handler clause in `mCore`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreHandler {
+    pub effect: Option<String>,
     pub op: String,
     pub params: Vec<String>,
     pub kind: HandlerKind,
@@ -616,8 +616,6 @@ pub struct OptimizationStats {
     pub promoted_thunks: usize,
     pub folded_constants: usize,
     pub tail_calls_marked: usize,
-    pub evidence_passed_funcs: usize,
-    pub tail_resumptive_direct_calls: usize,
 }
 
 const MAX_OPT_PASSES: usize = 4;
@@ -1781,11 +1779,11 @@ fn lower_modules_to_mcore_internal(
     }
 }
 
-/// Adds the operations that a handler in `expr` handles.
-pub(crate) fn handled_ops(expr: &CoreExpr, out: &mut BTreeSet<String>) {
+/// Adds the operations that a handler in `expr` handles, with their effect when it is known.
+pub(crate) fn handled_ops(expr: &CoreExpr, out: &mut BTreeSet<(Option<String>, String)>) {
     visit_core_expr_mut(&mut expr.clone(), &mut |expr| {
         if let CoreExpr::Handle { handlers, .. } = expr {
-            out.extend(handlers.iter().map(|handler| handler.op.clone()));
+            out.extend((handlers.iter()).map(|h| (h.effect.clone(), h.op.clone())));
         }
     });
 }
@@ -4268,7 +4266,12 @@ fn lower_expr(
                 } else {
                     (raw_kind, compiled_body)
                 };
+                let effect = clause.node.effect.clone().or_else(|| {
+                    ctx.get_op_effects(&clause.node.op)
+                        .and_then(|cands| (cands.len() == 1).then(|| cands[0].clone()))
+                });
                 handlers.push(CoreHandler {
+                    effect,
                     op: clause.node.op.clone(),
                     params,
                     kind,
@@ -4938,7 +4941,6 @@ const fn map_binop(op: BinOp) -> PrimOp {
 /// preserving traps and non-termination in [`Purity::PartialPure`].
 pub fn optimize_mcore(program: &mut CoreProgram) -> OptimizationStats {
     let mut stats = OptimizationStats::default();
-    evidence::run_evidence_passing(program, &mut stats);
     let mut final_tail_calls = 0usize;
     for _pass in 0..MAX_OPT_PASSES {
         let mut changed = false;
@@ -5870,4 +5872,15 @@ fn dump_expr(out: &mut String, expr: &CoreExpr, indent: usize) {
             dump_expr(out, body, indent + 2);
         }
     }
+}
+
+/// Whether a function holds a `handle` or a `perform`, which only `mimoid` lowers (ADR 0161).
+pub(crate) fn has_effects(program: &CoreProgram) -> bool {
+    let mut found = false;
+    for f in &program.funcs {
+        lazy::visit(&f.body, &mut |e| {
+            found |= matches!(e, CoreExpr::Handle { .. } | CoreExpr::Perform { .. });
+        });
+    }
+    found
 }

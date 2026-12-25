@@ -1780,16 +1780,40 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             }
         }
     }
+    let is_host = |e: &String| {
+        crate::effects::is_protected_host_effect(e)
+            || host_modules
+                .iter()
+                .any(|m| m.effects.iter().any(|s| s.name == *e))
+    };
     let exported: BTreeMap<&str, &Signature> = program
         .funcs
         .iter()
         .filter_map(|func| {
             let signature = exports.signatures.get(&func.name)?;
-            (func.is_pub && signature.params.len() == func.params.len())
-                .then_some((func.name.as_str(), signature))
+            // The host cannot call a function that performs an effect of the program, and
+            // mimoid rejects such a function that nothing calls, so it has no function for
+            // the host (Emet ADR 0161).
+            (func.is_pub
+                && signature.params.len() == func.params.len()
+                && signature.effects.iter().all(is_host))
+            .then_some((func.name.as_str(), signature))
         })
         .collect();
+    // Host operations keep their declared names in the ABI unless two host effects share one.
+    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for f in &program.funcs {
+        collect_op_owners(&f.body, &mut owners);
+    }
+    let mut bare_ops = BTreeSet::new();
+    for (op, es) in owners {
+        let mut hosts = es.into_iter().filter(is_host);
+        if let (Some(e), None) = (hosts.next(), hosts.next()) {
+            bare_ops.insert((e, op));
+        }
+    }
     let mut ctx = LowerIrCtx {
+        bare_ops,
         program_ctors: &program.ctors,
         defined_funcs,
         ctors,
@@ -1954,7 +1978,10 @@ fn unhandled_host_ops<'a>(
         .iter()
         .flat_map(|module| &module.effects)
         .flat_map(|effect| effect.ops.iter().map(move |op| (&effect.name, op)))
-        .filter(|(_, op)| !handled.contains(&op.op))
+        .filter(|(effect, op)| {
+            !handled.contains(&(None, op.op.clone()))
+                && !handled.contains(&(Some((*effect).clone()), op.op.clone()))
+        })
         .map(|(effect, op)| ((effect.clone(), op.op.clone()), op))
         .collect()
 }
@@ -2074,6 +2101,7 @@ pub fn compile_source_to_mcore_ir(
 }
 
 struct LowerIrCtx<'a> {
+    bare_ops: BTreeSet<(String, String)>,
     program_ctors: &'a BTreeMap<String, CtorMeta>,
     defined_funcs: BTreeSet<String>,
     ctors: BTreeMap<String, FrontendCtor>,
@@ -2155,6 +2183,15 @@ impl<'a> LowerIrCtx<'a> {
             _ => return None,
         };
         Some(self.lower_expr(&expr))
+    }
+
+    fn op_name(&self, effect: Option<&str>, op: &str) -> String {
+        if let Some(e) = effect
+            && self.bare_ops.contains(&(e.to_owned(), op.to_owned()))
+        {
+            return op.to_owned();
+        }
+        qualified_op(effect, op)
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
@@ -2292,9 +2329,10 @@ impl<'a> LowerIrCtx<'a> {
         args: &[CoreExpr],
     ) -> FrontendExpr {
         let args = args.iter().map(|a| self.lower_expr(a)).collect();
+        let name = self.op_name(effect.map(String::as_str), op);
         let perform = |args| FrontendExpr::Perform {
             eff: effect.cloned(),
-            op: op.to_owned(),
+            op: name,
             args,
         };
         let spec = self
@@ -2525,7 +2563,7 @@ impl<'a> LowerIrCtx<'a> {
                 handlers: handlers
                     .iter()
                     .map(|h| FrontendHandler {
-                        op: h.op.clone(),
+                        op: self.op_name(h.effect.as_deref(), &h.op),
                         params: h.params.clone(),
                         kind: h.kind,
                         body: self.lower_expr(&h.body),
@@ -3203,6 +3241,31 @@ fn collect_uncaught_performs(root: &FrontendExpr, out: &mut BTreeSet<(Option<Str
     }
 }
 
+fn collect_op_owners(expr: &CoreExpr, out: &mut BTreeMap<String, BTreeSet<String>>) {
+    let mut add = |e: &Option<String>, op: &String| {
+        if let Some(e) = e {
+            out.entry(op.clone()).or_default().insert(e.clone());
+        }
+    };
+    if let CoreExpr::Perform { effect, op, .. } = expr {
+        add(effect, op);
+    }
+    if let CoreExpr::Handle { handlers, .. } = expr {
+        for h in handlers {
+            add(&h.effect, &h.op);
+        }
+    }
+    let mut children = Vec::new();
+    super::mcore::lazy::push_children(expr, &mut children);
+    for c in children {
+        collect_op_owners(c, out);
+    }
+}
+
+fn qualified_op(effect: Option<&str>, op: &str) -> String {
+    effect.map_or_else(|| op.to_owned(), |e| format!("{e}.{op}"))
+}
+
 fn collect_declared_host_effects(
     funcs: &[FrontendFunc],
     host_modules: &[HostModuleSpec],
@@ -3230,7 +3293,9 @@ fn collect_declared_host_effects(
                 {
                     continue;
                 }
-                if let Some(op_spec) = eff_spec.ops.iter().find(|o| o.op == op_name) {
+                if let Some(op_spec) = eff_spec.ops.iter().find(|o| {
+                    o.op == op_name || qualified_op(Some(&eff_spec.name), &o.op) == op_name
+                }) {
                     matched = Some((mod_spec, eff_spec, op_spec));
                     break;
                 }
@@ -3244,7 +3309,7 @@ fn collect_declared_host_effects(
         {
             out.push(FrontendHostEffect {
                 eff: Some(eff_spec.name.clone()),
-                op: op_spec.op.clone(),
+                op: op_name.clone(),
                 params: op_spec
                     .args
                     .iter()
