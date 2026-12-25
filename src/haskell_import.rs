@@ -32,6 +32,25 @@ pub struct HaskellDepSources {
     pub files: Vec<HaskellSourceFile>,
     /// Verified extension names extracted from `.cabal` `default-extensions` and `default-language`.
     pub default_extensions: Vec<String>,
+    /// The package that the `.cabal` file of the dependency names (ADR 0167).
+    pub package: Option<HaskellPackageId>,
+}
+
+/// The name and the version of a Haskell package, from which mimoid makes its `Paths_`
+/// module (ADR 0167).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HaskellPackageId {
+    pub name: String,
+    pub version: Vec<u32>,
+    /// The `.cabal` file, for the diagnostics.
+    pub cabal_path: String,
+}
+
+impl HaskellPackageId {
+    fn version_text(&self) -> String {
+        let numbers: Vec<String> = self.version.iter().map(u32::to_string).collect();
+        numbers.join(".")
+    }
 }
 
 /// Normalized module metadata passed into Haskell compile error attribution and
@@ -1178,15 +1197,14 @@ pub fn collect_haskell_dep_sources(
         return Err(bag);
     }
 
-    let default_extensions = if is_single_hs_file {
+    let cabal_config = if is_single_hs_file {
         collect_and_validate_cabal_config(&target, true, dep_name, provider, overlay)?
-            .map(|(_, cfg)| cfg.default_extensions)
-            .unwrap_or_default()
     } else {
         cabal_config_opt
-            .map(|(_, cfg)| cfg.default_extensions)
-            .unwrap_or_default()
     };
+    let (default_extensions, package) = cabal_config.map_or_else(Default::default, |(_, cfg)| {
+        (cfg.default_extensions, cfg.package)
+    });
 
     let norm_root_dir = crate::vfs::normalize_fs_path(root_dir);
     let mut files = Vec::with_capacity(hs_paths.len());
@@ -1228,6 +1246,7 @@ pub fn collect_haskell_dep_sources(
         dep_name: dep_name.to_owned(),
         files,
         default_extensions,
+        package,
     })
 }
 
@@ -1268,6 +1287,48 @@ struct CabalConfig {
     /// `.cabal` に無名メイン `library` スタンザが存在する場合のみ `Some`。
     /// 要素はパッケージルートからの相対パス（`hs-source-dirs` 省略時は `["."]`）。
     library_source_dirs: Option<Vec<String>>,
+    /// `None` when there is no `name` or no `version`, or when mimoid does not take the name.
+    package: Option<HaskellPackageId>,
+}
+
+/// The package that the top-level fields `name` and `version` of a `.cabal` file give
+/// (ADR 0167).
+fn cabal_package(
+    name: Option<String>,
+    version: Option<String>,
+    cabal_label: &str,
+) -> Result<Option<HaskellPackageId>, Box<Diagnostic>> {
+    let is_part = |part: &str| {
+        part.bytes().all(|b| b.is_ascii_alphanumeric())
+            && part.bytes().any(|b| b.is_ascii_alphabetic())
+    };
+    let (Some(name), Some(version)) = (name, version) else {
+        return Ok(None);
+    };
+    if !name.split('-').all(is_part) {
+        return Ok(None);
+    }
+    let number = |n: &str| {
+        let canonical = matches!(n.len(), 1..=9)
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && (n == "0" || !n.starts_with('0'));
+        n.parse().ok().filter(|_| canonical)
+    };
+    let Some(numbers) = version.split('.').map(number).collect() else {
+        return Err(Box::new(
+            Diagnostic::error(
+                CODE_HASKELL_IMPORT,
+                Span::new(cabal_label, 1, 1, ByteRange::new(0, 0)),
+                format!("invalid `version` `{version}` in `{cabal_label}`"),
+            )
+            .with_help("write numbers of 1 to 9 digits without leading zeros, joined by `.`"),
+        ));
+    };
+    Ok(Some(HaskellPackageId {
+        name,
+        version: numbers,
+        cabal_path: cabal_label.to_owned(),
+    }))
 }
 
 fn collect_and_validate_cabal_config(
@@ -1357,6 +1418,8 @@ enum CabalField {
     DefaultExtensions,
     DefaultLanguage,
     HsSourceDirs,
+    Name,
+    Version,
 }
 
 fn validate_cabal_source_dir(token: &str, cabal_label: &str) -> Result<(), Box<Diagnostic>> {
@@ -1400,6 +1463,8 @@ fn parse_cabal_config(cabal_text: &str, cabal_label: &str) -> Result<CabalConfig
     let mut in_main_library = false;
     let mut has_main_library = false;
     let mut hs_source_dirs = Vec::new();
+    let mut name = None;
+    let mut version = None;
 
     for raw_line in cabal_text.lines() {
         let without_comment = strip_cabal_line_comment(raw_line);
@@ -1414,6 +1479,19 @@ fn parse_cabal_config(cabal_text: &str, cabal_label: &str) -> Result<CabalConfig
 
         if let Some((field, field_indent)) = active {
             if indent > field_indent {
+                if let CabalField::Name | CabalField::Version = field {
+                    let value = if field == CabalField::Name {
+                        &mut name
+                    } else {
+                        &mut version
+                    };
+                    let value: &mut String = value.get_or_insert_default();
+                    if !value.is_empty() {
+                        value.push(' ');
+                    }
+                    value.push_str(trimmed);
+                    continue;
+                }
                 apply_cabal_field_value(
                     field,
                     trimmed,
@@ -1438,7 +1516,14 @@ fn parse_cabal_config(cabal_text: &str, cabal_label: &str) -> Result<CabalConfig
 
         if let Some((key, val)) = trimmed.split_once(':') {
             let key_trimmed = key.trim();
-            if key_trimmed.eq_ignore_ascii_case("default-extensions") {
+            // The last of several fields counts, as in Cabal.
+            if indent == 0 && key_trimmed.eq_ignore_ascii_case("name") {
+                active = Some((CabalField::Name, indent));
+                name = Some(val.trim().to_owned());
+            } else if indent == 0 && key_trimmed.eq_ignore_ascii_case("version") {
+                active = Some((CabalField::Version, indent));
+                version = Some(val.trim().to_owned());
+            } else if key_trimmed.eq_ignore_ascii_case("default-extensions") {
                 active = Some((CabalField::DefaultExtensions, indent));
                 apply_cabal_field_value(
                     CabalField::DefaultExtensions,
@@ -1491,6 +1576,7 @@ fn parse_cabal_config(cabal_text: &str, cabal_label: &str) -> Result<CabalConfig
     Ok(CabalConfig {
         default_extensions: extensions,
         library_source_dirs,
+        package: cabal_package(name, version, cabal_label)?,
     })
 }
 
@@ -1546,6 +1632,8 @@ fn apply_cabal_field_value(
                     hs_source_dirs.push(token.to_owned());
                 }
             }
+            // `parse_cabal_config` reads these whole.
+            CabalField::Name | CabalField::Version => {}
         }
     }
     Ok(())
@@ -1669,7 +1757,7 @@ mod imp {
     use mimoid_hs::types as hty;
     use mimoid_hs::{
         HASKELL_GRAMMAR, HaskellCompileOptions, HaskellExternalSymbol, HaskellInterface,
-        HaskellSubsetPolicy, compile_base_library_module_with_parser_and_options,
+        HaskellPackage, HaskellSubsetPolicy, compile_base_library_module_with_parser_and_options,
         compile_program_with_parser_and_options,
     };
 
@@ -1744,6 +1832,59 @@ mod imp {
         }
     }
 
+    /// The packages of the dependencies, in the order of their names (ADR 0167).
+    fn packages_of(
+        deps: &BTreeMap<String, HaskellDepSources>,
+    ) -> Result<Vec<HaskellPackage>, DiagnosticBag> {
+        let mut packages: BTreeMap<&str, &HaskellPackageId> = BTreeMap::new();
+        for package in deps.values().filter_map(|dep| dep.package.as_ref()) {
+            let first = *packages.entry(&package.name).or_insert(package);
+            if first.version != package.version {
+                return Err(DiagnosticBag::new().with(Diagnostic::error(
+                    CODE_HASKELL_IMPORT,
+                    Span::new(package.cabal_path.as_str(), 1, 1, ByteRange::new(0, 0)),
+                    format!(
+                        "Haskell package `{}` has version {} in `{}` and version {} in `{}`",
+                        package.name,
+                        first.version_text(),
+                        first.cabal_path,
+                        package.version_text(),
+                        package.cabal_path,
+                    ),
+                )));
+            }
+        }
+        Ok(packages
+            .into_values()
+            .map(|package| HaskellPackage {
+                name: package.name.clone(),
+                version: package.version.clone(),
+            })
+            .collect())
+    }
+
+    /// Whether `msg` says that a `Paths_` module is missing, which cabal generates.
+    fn misses_paths_module(msg: &str) -> bool {
+        msg.contains("unknown module 'Paths_")
+    }
+
+    /// The error of mimoid for `file`.
+    fn compile_error(file: &str, msg: String) -> DiagnosticBag {
+        let misses_paths = misses_paths_module(&msg);
+        let diag = Diagnostic::error(
+            CODE_HASKELL_IMPORT,
+            Span::new(file, 1, 1, ByteRange::new(0, 0)),
+            msg,
+        );
+        DiagnosticBag::new().with(if misses_paths {
+            diag.with_help(
+                "this module is generated from the `name` and `version` of a `.cabal` file; no Haskell dependency has a `.cabal` file that names this package",
+            )
+        } else {
+            diag
+        })
+    }
+
     pub fn compile_bundle(
         deps: &BTreeMap<String, HaskellDepSources>,
         hs_std_modules: &BTreeSet<String>,
@@ -1765,6 +1906,7 @@ mod imp {
         let opts = HaskellCompileOptions {
             policy: HaskellSubsetPolicy::Standard,
             external_symbols: hs_externals,
+            packages: packages_of(deps)?,
             ..Default::default()
         };
         let std_opts = HaskellCompileOptions {
@@ -1789,37 +1931,42 @@ mod imp {
             Ok(bytes)
         };
 
+        // The note of mimoid on a missing `Paths_` module names an option of its command.
+        let compile = |files: &[(PathBuf, String)]| {
+            compile_program_with_parser_and_options(files, &opts, &parser).map_err(|msg| {
+                if !misses_paths_module(&msg) {
+                    return msg;
+                }
+                let lines: Vec<&str> = msg.lines().filter(|l| !l.starts_with("note:")).collect();
+                lines.join("\n")
+            })
+        };
+
         if !combined.modules.is_empty() {
             let files: Vec<(PathBuf, String)> = combined
                 .modules
                 .iter()
                 .map(|m| (m.path.clone(), m.source.clone()))
                 .collect();
-            let compiled = compile_program_with_parser_and_options(&files, &opts, &parser)
-                .map_err(|msg| {
-                    if let Some(name) = extract_quoted_after(&msg, "unknown function '")
-                        .or_else(|| extract_quoted_after(&msg, "does not export '"))
-                        && let Some(diag) = combined.modules.iter().find_map(|m| {
-                            Some(rejected_import(&rejected, m, Some(name))?.diagnostic(m))
-                        })
-                    {
-                        return DiagnosticBag::new().with(diag);
-                    }
-                    let (attr_file, attr_msg) =
-                        super::attribute_hs_compile_error(&combined.modules, &msg, |cand| {
-                            let cand_files: Vec<(PathBuf, String)> = cand
-                                .iter()
-                                .map(|m| (m.path.clone(), m.source.clone()))
-                                .collect();
-                            compile_program_with_parser_and_options(&cand_files, &opts, &parser)
-                                .map(|_| ())
-                        });
-                    DiagnosticBag::new().with(Diagnostic::error(
-                        CODE_HASKELL_IMPORT,
-                        Span::new(attr_file, 1, 1, ByteRange::new(0, 0)),
-                        attr_msg,
-                    ))
-                })?;
+            let compiled = compile(&files).map_err(|msg| {
+                if let Some(name) = extract_quoted_after(&msg, "unknown function '")
+                    .or_else(|| extract_quoted_after(&msg, "does not export '"))
+                    && let Some(diag) = combined.modules.iter().find_map(|m| {
+                        Some(rejected_import(&rejected, m, Some(name))?.diagnostic(m))
+                    })
+                {
+                    return DiagnosticBag::new().with(diag);
+                }
+                let (attr_file, attr_msg) =
+                    super::attribute_hs_compile_error(&combined.modules, &msg, |cand| {
+                        let cand_files: Vec<(PathBuf, String)> = cand
+                            .iter()
+                            .map(|m| (m.path.clone(), m.source.clone()))
+                            .collect();
+                        compile(&cand_files).map(|_| ())
+                    });
+                compile_error(attr_file, attr_msg)
+            })?;
 
             let hs_prefix = if deps.len() == 1 {
                 let only_dep = deps.keys().next().map_or("", String::as_str);
@@ -1839,35 +1986,21 @@ mod imp {
                     let closure = super::module_import_closure(&combined.modules, idx);
                     let subset_files: Vec<(PathBuf, String)> =
                         closure.iter().map(|&i| files[i].clone()).collect();
-                    let sub_compiled =
-                        compile_program_with_parser_and_options(&subset_files, &opts, &parser)
-                            .map_err(|msg| {
-                                let subset_inputs: Vec<HsModuleInput<'_>> = closure
+                    let sub_compiled = compile(&subset_files).map_err(|msg| {
+                        let subset_inputs: Vec<HsModuleInput<'_>> = closure
+                            .iter()
+                            .map(|&i| combined.modules[i].clone())
+                            .collect();
+                        let (attr_file, attr_msg) =
+                            super::attribute_hs_compile_error(&subset_inputs, &msg, |cand| {
+                                let cand_files: Vec<(PathBuf, String)> = cand
                                     .iter()
-                                    .map(|&i| combined.modules[i].clone())
+                                    .map(|m| (m.path.clone(), m.source.clone()))
                                     .collect();
-                                let (attr_file, attr_msg) = super::attribute_hs_compile_error(
-                                    &subset_inputs,
-                                    &msg,
-                                    |cand| {
-                                        let cand_files: Vec<(PathBuf, String)> = cand
-                                            .iter()
-                                            .map(|m| (m.path.clone(), m.source.clone()))
-                                            .collect();
-                                        compile_program_with_parser_and_options(
-                                            &cand_files,
-                                            &opts,
-                                            &parser,
-                                        )
-                                        .map(|_| ())
-                                    },
-                                );
-                                DiagnosticBag::new().with(Diagnostic::error(
-                                    CODE_HASKELL_IMPORT,
-                                    Span::new(attr_file, 1, 1, ByteRange::new(0, 0)),
-                                    attr_msg,
-                                ))
-                            })?;
+                                compile(&cand_files).map(|_| ())
+                            });
+                        compile_error(attr_file, attr_msg)
+                    })?;
                     if seen_mods.insert(sub_compiled.interface.module_name.clone()) {
                         entry_outputs
                             .push((combined.modules[idx].dep_name, sub_compiled.interface));
@@ -3244,6 +3377,50 @@ fn merge_cores<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn adr0167_cabal_name_and_version() {
+        let read = |text: &str| {
+            parse_cabal_config(text, "p.cabal").map(|cfg| {
+                cfg.package
+                    .map(|p| format!("{} {} {}", p.name, p.version_text(), p.cabal_path))
+            })
+        };
+        let package = |text: &str| read(text).expect("a valid file");
+        let my_pkg = |version: &str| Some(format!("my-pkg {version} p.cabal"));
+        for (text, version) in [
+            ("name: my-pkg\nversion: 0.1.0.0\n", "0.1.0.0"),
+            ("Name:   my-pkg\nVERSION:\n  1.2\n", "1.2"),
+            ("name:\n    my-pkg\nversion: 1.2 -- old\n", "1.2"),
+            ("name: my-pkg\nversion: 1.2\nversion: 1.3\n", "1.3"),
+            ("version: 1.2\ncabal-version: 2.4\nname: my-pkg\n", "1.2"),
+            (
+                "name: my-pkg\nversion: 1.2\nlibrary\n  name: other\n  version: 9\n  hs-source-dirs: src\n",
+                "1.2",
+            ),
+            ("name: my-pkg\nversion: 0.999999999\n", "0.999999999"),
+        ] {
+            assert_eq!(package(text), my_pkg(version), "{text}");
+        }
+        for text in [
+            "",
+            "name: my-pkg\n",
+            "version: 1\n",
+            "cabal-version: 2.4\nname: my-pkg\n",
+            "name: my-pkg\nlibrary\n  version: 1\n",
+            "name: \u{e9}\nversion: 1\n",
+            "name: my-1\nversion: 1\n",
+            "name: my pkg\nversion: 1\n",
+        ] {
+            assert_eq!(package(text), None, "{text}");
+        }
+        for version in ["abc", "01", "1234567890", "1..2", "1.", "-1", "", "1 2"] {
+            let text = format!("name: my-pkg\nversion: {version}\n");
+            let diag = read(&text).expect_err(version);
+            assert_eq!(diag.code(), CODE_HASKELL_IMPORT);
+            assert!(diag.message().contains("`p.cabal`"), "{diag:?}");
+        }
+    }
 
     #[test]
     fn import_lists_of_haskell_sources() {

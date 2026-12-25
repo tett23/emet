@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -81,6 +81,20 @@ impl Project {
     pub fn with_module(self, name: &str, source: &str) -> Self {
         fs::write(self.0.join("src").join(format!("{name}.emet")), source).expect("write module");
         self
+    }
+
+    /// Writes files at paths from the root of the project.
+    pub fn with_files(self, files: &[(&str, &str)]) -> Self {
+        for (path, text) in files {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().expect("a file")).expect("create the directory");
+            fs::write(path, text).expect("write the file");
+        }
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.0
     }
 
     pub fn diagnostics(&self) -> Vec<emet::diagnostic::Diagnostic> {

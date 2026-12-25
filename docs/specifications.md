@@ -41,6 +41,9 @@
 - **安全な構文糖衣付き Haskell モジュールの直接 `import`（`lang = "haskell"`）**：`emet.toml` の `[dependencies]` で `lang = "haskell"` を指定したパス依存は、`default-features = false` の `mimoid-hs`（既定有効 feature `haskell-import`）と Emet 自身の CBOR CST パーサー（`peg_json::parse_grammar_cbor_bytes`）によって `StrictHaskell2010SafeSugar` 検証付きでコンパイルし、許可リスト外の GHC 言語拡張と外部 C FFI（`foreign import` および `foreign export`）および `hs_init`（GHC RTS）の混入を診断コード `E03006` で拒否しつつ取り込む（[ADR 0103](adr/0103-import-haskell-modules-via-mimoid.md)、[ADR 0111](adr/0111-haskell-import-safe-sugar-and-cabal-config.md)、[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)、[ADR 0116](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)）。
   許可リストに含める構文糖衣は `OverloadedStrings`、`LambdaCase`、`BangPatterns`、`ScopedTypeVariables`、`MultiWayIf`、`TupleSections`、`PatternSynonyms`、`ViewPatterns`、`MagicHash`、`UnboxedTuples`、`UnboxedSums`、`RankNTypes`、ならびに `NoImplicitPrelude` 等の無害な否定プラグマおよび `Haskell2010` とする。
   依存パスは空文字列、バックスラッシュ、`NUL` 文字、および絶対パスを拒否したうえで `..` を含む `/` 区切りの相対パスをプロジェクトルート基準で解決し（不正な `path` 値に対して `must specify path` の重複エラーを出さない）、依存パスがディレクトリならその直下と 1 階層上、単一の `.hs` ファイルならその親ディレクトリとさらに 1 階層上にある単一の `.cabal` ファイルから `default-extensions` と `default-language: GHC2021`（許可リストに含まれる `BangPatterns` と `TupleSections` のみ有効化）を読み取って検証と伝播を行う。
+  同じ `.cabal` の字下げの無い欄 `name` と `version` も読み、依存の Haskell のモジュールは、cabal が作る `Paths_<名前>` モジュールを import できる（[ADR 0167](adr/0167-pass-cabal-package-versions-to-mimoid.md)）。
+  `version` が 9 桁までの数を `.` でつないだ形でないときと、同じ名前のパッケージが二つの版を持つときは、`.cabal` のパスを示して `E03006` で拒む。
+  `name` か `version` が無いか、`name` が ASCII の英数字の並び（どれにも英字がある）を `-` でつないだ形でなければ、`Paths_<名前>` は使えない。
   1 パス目で Emet 側の公開関数シグネチャを `HaskellExternalSymbol` として `mimoid-hs` へ注入し、2 パス目で得られた多相 `HaskellInterface` の関数および ADT を、Haskell の型のまま Emet の型環境へ登録する。型の扱いと評価は「Haskell の型と値」の節で定める。
   非ボックス化型およびアンリフテッド型（`Int#`、`State#`、`_UTuple*`、`_USum*` 等）、ランク 2 多相消去型 `GHC.Exts.Any`、エフェクトモナドおよび低レベル I/O 抽象型（`IO`、`ST`、`Handle`、`IORef`、`STRef`、`MutableArray`、`SmallMutableArray`、`Ptr`、`ForeignPtr`）、ならびに低レベル不透明型（`Data.Array.Byte.ByteArray` 等）を含む関数とデータ型と、型クラスの制約を持つ関数は、Emet 境界のラッパー生成と公開対象から除外し、同一バンドル内の Haskell モジュール間での参照を許容しつつ、Emet 側からの名前指定 `import` または修飾参照時のみ診断コード `E03006` で拒否する（[ADR 0115](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)）。
 - **Haskell 標準ライブラリ名前空間 `hs::`**：`PackageOrigin::HsStd` により先頭セグメント `hs` を `mimoid_hs::program::BASE_LIBRARY` に対する最長一致で解決し、`emet.toml` への依存宣言なしに `hs::Data::List` や `hs::Data::Map::Strict` 等を取り込める（[ADR 0112](adr/0112-haskell-stdlib-namespace.md)）。
@@ -1328,5 +1331,6 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0159: import した Haskell の一番上の値を、一度だけ評価する](adr/0159-evaluate-imported-haskell-values-once.md)（`superseded-pending`）
 - [ADR 0160: Haskell の `ByteString` を、位置と長さを持つ値として変換する](adr/0160-convert-haskell-bytestring-with-offset.md)（`accepted`）
 - [ADR 0161: エフェクトハンドラの変換を mimoid に任せ、操作をエフェクトの名前で見分ける](adr/0161-leave-effect-handlers-to-mimoid.md)（`accepted`）
+- [ADR 0167: Haskell の依存の名前と版を `.cabal` から読み、mimoid に渡す](adr/0167-pass-cabal-package-versions-to-mimoid.md)（`accepted`）
 - [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）
 - [ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える](adr/0170-record-the-size-of-shared-haskell-values.md)（`accepted`）
