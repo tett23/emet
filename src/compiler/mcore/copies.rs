@@ -128,7 +128,7 @@ impl MethodBody {
 /// An instance that a module declares, for a class of the package.
 pub(super) struct DeclaredInstance {
     pub(super) id: InstanceId,
-    pub(super) has_context: bool,
+    pub(super) is_copied: bool,
     /// The methods with constraints of their own, which are copied for each use too (Emet ADR
     /// 0156).
     pub(super) with_own_vars: BTreeSet<String>,
@@ -593,7 +593,9 @@ impl LowerCtx {
             .declared_at(module_id, class, declaration)?;
         Some(DeclaredInstance {
             id: instance.id.clone(),
-            has_context: !instance.context.is_empty(),
+            is_copied: !instance.context.is_empty()
+                || instance.is_builtin()
+                || self.is_generated(module_id, declaration),
             with_own_vars: declared
                 .instances
                 .get(&declaration)?
@@ -822,6 +824,7 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<Target> {
         let sites = self.class_sites.get(&scope.module_id)?;
+        let is_generated = self.is_generated_instance(instance);
         let Copies {
             types,
             instances,
@@ -839,8 +842,9 @@ impl LowerCtx {
             others.retain(|var, _| sites.numbers.depends_on(name, var));
             context.extend(reduced(types, &others));
         }
-        // The bodies of the standard library are lowered only for a reference.
-        if context.is_empty() && !declared.is_builtin() {
+        // The bodies that the standard library or `deriving` writes are lowered only for a
+        // reference.
+        if context.is_empty() && !declared.is_builtin() && !is_generated {
             return Some(Target::Function(body.core_name.clone()));
         }
         let source = CopySource::Method {

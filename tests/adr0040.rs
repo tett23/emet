@@ -523,8 +523,8 @@ f x = x + 1
     let json = parse_json(last_json.trim()).expect("valid fmt profile json");
     assert_eq!(
         json.get("files_count").and_then(JsonValue::as_u64),
-        // `Instances` is not a module that a program can name (Emet ADR 0156).
-        Some(emet::stdlib::all_module_names().len() as u64 + 1)
+        // `Instances` and `builtin` are not modules that a program can name (Emet ADR 0156).
+        Some(emet::stdlib::all_module_names().len() as u64 + 2)
     );
 }
 

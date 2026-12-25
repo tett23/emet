@@ -9,17 +9,22 @@ use std::collections::BTreeMap;
 
 use crate::compiler::backend_support::{WRITTEN, is_supported};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan};
-use crate::instances::{Constraint, Evidence};
+use crate::instances::{Constraint, Evidence, InstanceId};
 use crate::standard_classes::{self, CheckedModule, shown_types};
 use crate::stdlib;
 use crate::syntax::{Decl, Expr, FunEq, ImportTarget, Spanned};
 use crate::type_table::TypeId;
+use crate::typesys::bare_name;
 
 use super::super::{
-    FnLowerScope, LowerCtx, PackageModuleInput, PendingTopFn, StdReference, class_method_target,
+    CoreAlt, CoreAltTag, CoreExpr, CoreFunc, CoreLit, CtorMeta, FnLowerScope, LowerCtx,
+    OperandRepr, PackageModuleInput, PendingTopFn, PrimOp, StdReference, class_method_target,
     extract_type_constraints, standard_name, std_module_ctors,
 };
 use super::{BodyOrigin, Copies, Target};
+
+/// The function that the compiler implements for each type.
+const ENCLOSE: &str = "builtin.enclose";
 
 const CODE_NO_INSTANCE: DiagnosticCode = DiagnosticCode::from_static("E02114");
 
@@ -28,6 +33,8 @@ type Site = (String, Option<ByteRange>);
 
 #[derive(Default)]
 pub(super) struct StandardUses {
+    /// For each type constructor, the function that [`LowerCtx::enclose`] made.
+    enclosing: BTreeMap<String, String>,
     /// Whether the bodies of the standard library were added.
     is_loaded: bool,
     /// The position, the method, and the type of the last builtin method that was referred to.
@@ -220,7 +227,9 @@ impl LowerCtx {
         let instances = &self.copies.instances;
         let Some(id) = instances
             .bodies()
-            .find(|decl| decl.declaration == declaration)
+            .find(|decl| {
+                decl.declaration == declaration && standard_classes::is_module_key(&decl.id.module)
+            })
             .map(|decl| decl.id.clone())
         else {
             return;
@@ -300,19 +309,31 @@ impl LowerCtx {
         let arity = stdlib::lookup_by_canonical(&name)?.arity;
         let method = standard_classes::method_of(&name)
             .and_then(|(class, method)| Some((goals.iter().find(|goal| goal.0 == class)?, method)));
+        if name == ENCLOSE {
+            let [ty] = goals[0].1[..] else { return None };
+            return Some((self.enclose(ty)?, arity));
+        }
         let is_written = self.copies.instances.has_written_standard();
         if let Some((goal, method)) = method {
             if is_written && let Some(target) = self.written_method(goal, method, range, scope) {
-                let is_default = matches!(
-                    &target,
+                // A target that lacks what a generated body uses reports this reference.
+                let used = match &target {
                     Target::Copy {
                         source: super::CopySource::Default { .. },
                         ..
+                    } => Some(None),
+                    Target::Copy {
+                        source: super::CopySource::Method { instance, .. },
+                        ..
+                    } if self.is_generated_instance(instance) => {
+                        let ty = shown_types(&self.copies.types, &goal.1);
+                        Some(Some((method.to_owned(), ty)))
                     }
-                );
+                    _ => None,
+                };
                 let function = self.use_target(target, method, span, scope, bag)?;
-                if is_default {
-                    self.refer(&function, range, scope, None);
+                if let Some(method) = used {
+                    self.refer(&function, range, scope, method);
                 }
                 let arity = self.fn_arities.get(&function).copied().unwrap_or(arity);
                 return Some((function, arity));
@@ -385,6 +406,108 @@ impl LowerCtx {
         Some((function, arity))
     }
 
+    /// Whether `range` is in the code that `deriving` writes, which is after the end of the
+    /// source of `module`.
+    pub(in super::super) fn is_generated(&self, module: &str, range: ByteRange) -> bool {
+        let sites = self.class_sites.get(module);
+        let source = sites.and_then(|sites| sites.declared.source.as_ref());
+        source.is_some_and(|(_, text)| range.start > text.len())
+    }
+
+    pub(super) fn is_generated_instance(&self, id: &InstanceId) -> bool {
+        let declared = self.copies.instances.declaration(id);
+        declared.is_some_and(|decl| self.is_generated(&id.module, decl.declaration))
+    }
+
+    /// The function that puts the text of a value of type `ty` in parentheses when the value has
+    /// a constructor with fields. `None` when the constructors are not known.
+    fn enclose(&mut self, ty: TypeId) -> Option<String> {
+        let (name, _) = self.copies.types.parts(ty)?;
+        let name = name.to_owned();
+        if let Some(function) = self.copies.standard.enclosing.get(&name) {
+            return Some(function.clone());
+        }
+        let ctors = self.shown_ctors(&name)?;
+        let var = |name: &str| CoreExpr::Var(name.to_owned());
+        let text = |text: &str| CoreExpr::Lit(CoreLit::String(text.to_owned()));
+        let concat = |x, y| CoreExpr::Prim {
+            op: PrimOp::Concat,
+            repr: OperandRepr::Other,
+            args: vec![x, y],
+        };
+        let enclosed = concat(text("("), concat(var("shown"), text(")")));
+        let body = if matches!(name.as_str(), "Bytes" | "ByteString") {
+            enclosed
+        } else {
+            let alts: Vec<CoreAlt> = ctors
+                .iter()
+                .filter(|ctor| ctor.arity > 0)
+                .map(|ctor| CoreAlt {
+                    pat: CoreAltTag::Ctor {
+                        ctor_name: ctor.ctor_name.clone(),
+                        tag: ctor.tag,
+                    },
+                    bindings: (0..ctor.arity).map(|i| format!("field{i}")).collect(),
+                    body: enclosed.clone(),
+                })
+                .collect();
+            if alts.is_empty() {
+                var("shown")
+            } else {
+                let is_total = alts.len() == ctors.len();
+                CoreExpr::Case {
+                    scrutinee: Box::new(var("value")),
+                    alts,
+                    default: (!is_total).then(|| Box::new(var("shown"))),
+                }
+            }
+        };
+        let function = self.fresh("enclose");
+        self.fn_arities.insert(function.clone(), 2);
+        self.extra_funcs.push(CoreFunc {
+            name: function.clone(),
+            is_pub: false,
+            params: vec!["value".to_owned(), "shown".to_owned()],
+            return_type: None,
+            purity: body.purity(),
+            body,
+        });
+        let enclosing = &mut self.copies.standard.enclosing;
+        enclosing.insert(name, function.clone());
+        Some(function)
+    }
+
+    /// The constructors of the type `name`, none for a type that has no constructor in Emet.
+    fn shown_ctors(&self, name: &str) -> Option<Vec<CtorMeta>> {
+        for (module, sites) in &self.class_sites {
+            let Some(data) = sites.declared.data.get(name) else {
+                continue;
+            };
+            if data.module.as_ref().is_some_and(|of| of != module) {
+                continue;
+            }
+            let ctors = data.ctors.iter().map(|ctor| {
+                self.module_ctors
+                    .get(&(module.clone(), ctor.name.clone()))
+                    .or_else(|| self.base_ctors.get(&ctor.name))
+                    .or_else(|| self.std_ctors.get(&ctor.name))
+                    .filter(|meta| meta.type_name == bare_name(name))
+                    .cloned()
+            });
+            return ctors.collect();
+        }
+        if name != bare_name(name) {
+            return None;
+        }
+        let mut found = BTreeMap::new();
+        for meta in self.base_ctors.values().chain(self.std_ctors.values()) {
+            if meta.type_name == name {
+                found.entry(meta.order).or_insert_with(|| meta.clone());
+            }
+        }
+        Some(found.into_values().collect())
+    }
+
     /// The method that the program writes for `goal`, or the one that the standard library
     /// writes for its instance.
     fn written_method(
@@ -411,7 +534,9 @@ impl LowerCtx {
         scope: &FnLowerScope,
         method: Option<(String, String)>,
     ) {
-        if standard_classes::is_module_key(&scope.module_id) {
+        if standard_classes::is_module_key(&scope.module_id)
+            || self.is_generated(&scope.module_id, range)
+        {
             return;
         }
         self.references.push(StdReference {

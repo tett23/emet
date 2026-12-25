@@ -4,6 +4,9 @@ use super::*;
 use crate::diagnostic::RelatedSpan;
 use crate::standard_classes::{self, CheckedModule};
 
+/// A function that has only the body of the standard library.
+const SHOW_FIELD: &str = "builtin.showField";
+
 impl ClassRuntime {
     /// Whether the program writes an instance of a standard class other than `Eq` and `Ord`.
     pub(in super::super) const fn has_written_standard(&self) -> bool {
@@ -21,13 +24,11 @@ impl ClassRuntime {
             }
         }
         let instances = standard_classes::checked_instances();
-        if let Some(CheckedModule { key, .. }) = instances {
-            for decl in self.instances.bodies() {
-                self.declared.insert(
-                    (key.clone(), decl.declaration),
-                    Declared::Instance(decl.id.clone()),
-                );
-            }
+        for decl in self.instances.bodies() {
+            self.declared.insert(
+                (decl.id.module.clone(), decl.declaration),
+                Declared::Instance(decl.id.clone()),
+            );
         }
         for checked in modules.iter().chain(instances) {
             self.define_standard(checked);
@@ -224,7 +225,8 @@ impl ClassRuntime {
             .instances
             .reaches_written(&mut types, &self.plans.borrow(), goals);
         drop(types);
-        if !is_written {
+        // The evaluator implements the other functions too.
+        if !is_written && function.name != SHOW_FIELD {
             return if is_open {
                 Selected::Open
             } else {

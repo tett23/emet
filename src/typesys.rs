@@ -5,6 +5,7 @@
 mod comparisons;
 mod cycles;
 mod deriving;
+mod deriving_via;
 mod floats;
 mod joins;
 pub(crate) mod numbers;
@@ -15332,7 +15333,9 @@ fn check_module_with_env_repl_allowed_and_profile(
         } = &decl.node
             && segs.first().is_some_and(|s| s == "std")
         {
-            if segs.len() < 2 || !crate::stdlib::is_std_module(&segs[1..]) {
+            let is_hidden = matches!(env.boundary, CompileBoundary::StdlibSelf { .. })
+                && segs[1..] == [crate::stdlib::BUILTIN_MODULE];
+            if !is_hidden && (segs.len() < 2 || !crate::stdlib::is_std_module(&segs[1..])) {
                 bag.push(Diagnostic::error(
                     DiagnosticCode::from_static("E03006"),
                     span_for(file, source, decl.span),
@@ -16186,6 +16189,9 @@ fn check_module_with_env_repl_allowed_and_profile(
                             .filter(|(_, vars)| !vars.is_empty())
                             .collect(),
                         methods: provided.clone(),
+                        // The compiler also shows a value without the generated body.
+                        is_implemented: class_name == "Show"
+                            && derived.is_some_and(|item| !item.is_via),
                     };
                     if let Some(sites) = env.resolved_class_sites.as_mut() {
                         sites.declared.instances.insert(decl.span, instance);

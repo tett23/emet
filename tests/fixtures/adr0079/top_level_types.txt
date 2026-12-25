@@ -2351,3 +2351,15 @@ stdlib/Word.emet	wrappingSub16	Word16 -> Word16 -> Word16
 stdlib/Word.emet	wrappingSub32	Word32 -> Word32 -> Word32
 stdlib/Word.emet	wrappingSub64	Word64 -> Word64 -> Word64
 stdlib/Word.emet	wrappingSub8	Word8 -> Word8 -> Word8
+stdlib/builtin.emet	enclose	Show a => a -> String -> String
+stdlib/builtin.emet	escape	Char -> Int -> String
+stdlib/builtin.emet	gaps	String
+stdlib/builtin.emet	hex	Int -> Int -> Bool -> List Int -> String
+stdlib/builtin.emet	hexDigit	Int -> String
+stdlib/builtin.emet	inString	Char -> String
+stdlib/builtin.emet	isPrinted	Int -> Bool
+stdlib/builtin.emet	isPrintedAfter	Int -> Int -> Bool -> Int -> List Char -> Bool
+stdlib/builtin.emet	isPrintedNext	Int -> Int -> Bool -> Int -> Int -> List Char -> Bool
+stdlib/builtin.emet	quoteChar	Char -> String
+stdlib/builtin.emet	quoteString	String -> String
+stdlib/builtin.emet	showField	Show a => a -> String

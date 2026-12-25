@@ -7700,6 +7700,49 @@ const STD_EXPORTS: &[StdExportSig] = &[
     ),
 ];
 
+/// The module with the functions that the bodies of the other modules use. Its name is none that a
+/// program can write as a module (Emet ADR 0156).
+pub(crate) const BUILTIN_MODULE: &str = "builtin";
+
+const BUILTIN_EXPORTS: &[StdExportSig] = &[
+    pure_fn(
+        BUILTIN_MODULE,
+        "showField",
+        "builtin.showField",
+        "Show a => a -> String",
+        1,
+        false,
+    ),
+    pure_fn(
+        BUILTIN_MODULE,
+        "enclose",
+        "builtin.enclose",
+        "Show a => a -> String -> String",
+        2,
+        false,
+    ),
+    pure_fn(
+        BUILTIN_MODULE,
+        "quoteString",
+        "builtin.quoteString",
+        "String -> String",
+        1,
+        false,
+    ),
+    pure_fn(
+        BUILTIN_MODULE,
+        "quoteChar",
+        "builtin.quoteChar",
+        "Char -> String",
+        1,
+        false,
+    ),
+];
+
+fn std_exports() -> impl Iterator<Item = &'static StdExportSig> {
+    STD_EXPORTS.iter().chain(BUILTIN_EXPORTS)
+}
+
 /// Returns all exported function signatures across all standard library modules.
 #[must_use]
 pub fn all_exported_signatures() -> Vec<StdExportSig> {
@@ -7727,8 +7770,7 @@ fn export_belongs_to(export: &StdExportSig, module: &str) -> bool {
 #[must_use]
 pub fn module_exports(module: &str) -> Vec<StdExportSig> {
     let norm = normalize_module_name(module);
-    STD_EXPORTS
-        .iter()
+    std_exports()
         .copied()
         .filter(|e| export_belongs_to(e, norm))
         .collect()
@@ -7748,8 +7790,7 @@ pub fn prelude_exports() -> Vec<StdExportSig> {
 #[must_use]
 pub fn lookup_qualified(module: &str, name: &str) -> Option<StdExportSig> {
     let norm = normalize_module_name(module);
-    STD_EXPORTS
-        .iter()
+    std_exports()
         .copied()
         .find(|e| export_belongs_to(e, norm) && e.name == name)
 }
@@ -7776,13 +7817,11 @@ pub fn lookup_qualified_segs(segs: &[String]) -> Option<StdExportSig> {
 /// Looks up a standard library export by its canonical name (e.g. `"Maybe.bind"`).
 #[must_use]
 pub fn lookup_by_canonical(canonical: &str) -> Option<StdExportSig> {
-    STD_EXPORTS
-        .iter()
-        .copied()
-        .find(|e| e.canonical == canonical)
+    std_exports().copied().find(|e| e.canonical == canonical)
 }
 
 const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[
+    (BUILTIN_MODULE, include_str!("../stdlib/builtin.emet")),
     ("Prelude", include_str!("../stdlib/Prelude.emet")),
     ("Alternative", include_str!("../stdlib/Alternative.emet")),
     ("MonadPlus", include_str!("../stdlib/MonadPlus.emet")),

@@ -300,6 +300,33 @@ mod tests {
     use super::*;
     use crate::typesys::{prelude_constraints, signature_constraints};
 
+    /// The table of `builtin.emet` escapes the characters that the evaluator, with the
+    /// formatting of Rust, escapes. Another version of Rust can change them.
+    #[test]
+    fn adr0156_i4_escaped_characters_agree_with_rust() {
+        let source = include_str!("../stdlib/builtin.emet");
+        let start = source.find("\ngaps = \"").expect("the table") + "\ngaps = \"".len();
+        let table = &source[start..];
+        let table = &table[..table.find('"').expect("the end of the table")];
+        let mut changes = Vec::new();
+        let (mut at, mut high) = (127, 0);
+        for byte in table.bytes() {
+            let digit = u32::from(byte) - 35;
+            if digit > 27 {
+                high = 28 * high + digit - 28;
+            } else {
+                at += 28 * high + digit;
+                changes.push(at);
+                high = 0;
+            }
+        }
+        for c in '\u{7f}'..=char::MAX {
+            let is_printed = changes.partition_point(|&at| at <= u32::from(c)) % 2 == 0;
+            let is_escaped = format!("{:?}", c.to_string()).contains("\\u{");
+            assert_ne!(is_printed, is_escaped, "{:x}", u32::from(c));
+        }
+    }
+
     /// The names of the type variables decide the evidence of a copy, so the signature that
     /// a reference uses and the one that the body has must agree.
     #[test]
@@ -384,7 +411,8 @@ mod tests {
             if let Some(found) = found {
                 assert_eq!(found.context, instance.context, "{shown}");
             } else {
-                assert!(shown.ends_with("Identity"), "{shown}");
+                let imported = ["Array", "Down", "Identity", "NonEmpty", "Tree"];
+                assert!(imported.iter().any(|name| shown.contains(name)), "{shown}");
             }
         }
         assert!(checked.sites.declared.instances.len() > 40);

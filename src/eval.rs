@@ -13792,6 +13792,14 @@ impl<'a> Machine<'a> {
                 .map(RuntimeVal::String)
                 .map_err(map_num_err),
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
+            ("builtin.enclose", [value, RuntimeVal::String(shown)]) => {
+                let shown = if is_compound(value) {
+                    format!("({shown})")
+                } else {
+                    shown.to_string()
+                };
+                Ok(RuntimeVal::String(shown))
+            }
             ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
                 let op = CompareOp::method(name).expect("a method that compares");
                 self.order.choose(op, a.clone(), b.clone())
@@ -18040,6 +18048,15 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
 }
 
 /// The text of `val`. The digits of a large number count as steps.
+/// Whether `show` puts `val` in parentheses as a field of a constructor.
+fn is_compound(val: &RuntimeVal) -> bool {
+    match val {
+        RuntimeVal::Data { fields, .. } => !fields.is_empty(),
+        RuntimeVal::Bytes(_) | RuntimeVal::ByteString(_) => true,
+        _ => false,
+    }
+}
+
 fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, NumericError> {
     Ok(match val {
         RuntimeVal::Unit => "()".to_owned(),
@@ -18101,14 +18118,13 @@ fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, 
             } else {
                 let parts: Vec<String> = fields
                     .iter()
-                    .map(|f| match f {
-                        RuntimeVal::Data { fields: fs, .. } if !fs.is_empty() => {
-                            Ok(format!("({})", show_metered(f, meter)?))
-                        }
-                        RuntimeVal::Bytes(_) | RuntimeVal::ByteString(_) => {
-                            Ok(format!("({})", show_metered(f, meter)?))
-                        }
-                        _ => show_metered(f, meter),
+                    .map(|f| {
+                        let shown = show_metered(f, meter)?;
+                        Ok(if is_compound(f) {
+                            format!("({shown})")
+                        } else {
+                            shown
+                        })
                     })
                     .collect::<Result<_, _>>()?;
                 format!("{ctor_name} {}", parts.join(" "))

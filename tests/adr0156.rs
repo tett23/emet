@@ -752,12 +752,13 @@ fn adr0156_i2_functions_with_written_instances() {
                 &format!(
                     "{T}{NUM}{REAL}{ENUM}instance Integral T where {{\n  \
                      quot (T a) (T b) = T (a + b)\n  rem (T a) (T b) = T (b - 1)\n  \
+                     div (T a) (T b) = T (a + b + 1)\n  mod _ (T b) = T b\n  \
                      toInteger (T a) = a\n}}\n\n\
                      both :: (T, T) -> Int\nboth (a, b) = 100 * un a + un b\n"
                 ),
-                "1000 * un (gcd (T 5) (T 2)) + both (quotRem (T 3) (T 4))",
+                "1000 * un (gcd (T 5) (T 2)) + both (quotRem (T 3) (T 4)) + both (divMod (T 1) (T 2))",
             ),
-            101_703,
+            102_105,
         ),
         (
             "real_to_frac",
@@ -1082,7 +1083,7 @@ fn assert_rejected(name: &str, src: &str, want: i64, vm: Result<i64, &str>, meth
             (_, Err(e)) => {
                 assert!(e.contains("E09008"), "{name} on {backend}: {e}");
                 assert!(
-                    e.contains(&format!("`{method}` for `")),
+                    method.is_empty() || e.contains(&format!("`{method}` for `")),
                     "{name} on {backend}: {e}"
                 );
                 assert!(e.contains("main.emet:"), "{name} on {backend}: {e}");
@@ -1110,11 +1111,262 @@ fn adr0156_i4_unsupported_is_rejected() {
     assert_rejected("index", &index, 2, Err("E02102"), "index");
 }
 
-/// The evaluator keeps its value until stage 2, but no other backend may give a wrong one.
+/// `show` of the builtin types and of a derived type uses the instances of the elements.
 #[test]
-fn adr0156_i4_written_instance_inside_a_builtin_is_rejected() {
-    let src = program("Show", SHOW_T, "show [T 1] == \"\" ? 1 : 0");
-    assert_rejected("show_list", &src, 0, Err("E02102"), "show");
+fn adr0156_i4_show_uses_the_instances_inside() {
+    let decls = "\
+data T = T Int
+
+instance Show T where {
+  show _ = \"T!\"
+}
+
+data K = K Int
+
+instance Show K where {
+  show (K _) = \"k\"
+}
+
+data E = E
+
+instance Show E where {
+  show E = \"e\"
+}
+
+data W = W T deriving (Show)
+
+data B a = B { size :: Int, value :: a } | N deriving (Show)
+
+data L a = End | More a (L a) deriving (Show)
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+int :: Int
+int = -3
+
+none :: Maybe Int
+none = Nothing
+
+left :: Either Int String
+left = Left int
+
+right :: Either Int String
+right = Right \"a\\\"b\"
+
+b :: B (Maybe T)
+b = B one (Just (T one))
+
+n :: B Int
+n = N
+
+l :: L Int
+l = More one (More two End)
+";
+    let rows: Vec<(&str, String, i64)> = [
+        ("list", "show [T one, T two]", "[T!, T!]"),
+        ("maybe", "show (Just (T one))", "Just (T!)"),
+        ("maybe_enclosed", "show (Just (K one))", "Just (k)"),
+        ("maybe_plain", "show (Just E)", "Just e"),
+        ("derived", "show (W (T one))", "W (T!)"),
+        ("derived_param", "show b", "B 1 (Just (T!))"),
+        ("derived_nullary", "show n", "N"),
+        ("derived_recursive", "show l", "More 1 (More 2 End)"),
+        ("tuple", "show (T one, int, True)", "(T!, -3, True)"),
+        ("nested", "show (Just int, none, ())", "(Just -3, Nothing, ())"),
+        ("either_left", "show left", "Left -3"),
+        ("either_right", "show right", r#"Right \"a\\\"b\""#),
+        ("ordering", "show [LT, EQ, GT]", "[LT, EQ, GT]"),
+        (
+            "chars",
+            r#"show ['a', '\'', '"', '\n', '\\']"#,
+            r#"['a', '\\'', '\"', '\\n', '\\\\']"#,
+        ),
+        (
+            "string",
+            r#"show "a'\t\\日é" ++ show (String.fromChars (List.concatMap chr [0, 127, 768, 160, 917760]))"#,
+            r#"\"a'\\t\\\\日é\"\"\\0\\u{7f}\\u{300}\\u{a0}\\u{e0100}\""#,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, main, want)| {
+        let decls = format!(
+            "{decls}\nchr :: Int -> List Char\nchr i = Maybe.maybe [] (\\c -> [c]) (Char.chr i)\n"
+        );
+        (name, program("Show", &decls, &format!("{main} == \"{want}\" ? 1 : 0")), 1)
+    })
+    .collect();
+    assert_rows(&rows);
+}
+
+/// `Array` shows its bounds, and only the evaluator has it.
+#[test]
+fn adr0156_i4_show_uses_the_instance_of_an_index() {
+    let decls = format!("{SHOW_T}one :: Int\none = 1\n\ntwo :: Int\ntwo = 2\n");
+    let main =
+        "show (Array.listArray (one, two) [T one, T two]) == \"Just Array (1, 2) 2\" ? 1 : 0";
+    let src = program("Show Array", &decls, main);
+    assert_rejected("show_array", &src, 1, Err("E02102"), "show");
+}
+
+/// A type whose elements a target cannot show is still rejected with its position.
+#[test]
+fn adr0156_i4_show_without_an_implementation_is_rejected() {
+    let decls =
+        format!("{SHOW_T}m :: Map Int T\nm = Map.fromList [(one, T one)]\n\none :: Int\none = 1\n");
+    let src = program("Show Map", &decls, "show m == \"Map 1\" ? 1 : 0");
+    assert_rejected("show_map", &src, 1, Err("E02102"), "show");
+}
+
+/// `deriving ... via` puts the constructors on and takes them off along the types of the
+/// methods.
+#[test]
+fn adr0156_i5_deriving_via() {
+    let decls = format!(
+        "{T}{MONOID}\
+newtype A = A Int deriving (Semigroup, Monoid) via (Sum Int)
+
+newtype P = P Int deriving (Semigroup, Monoid) via (Product Int)
+
+newtype N = N Int
+
+newtype Ns = Ns (List N) deriving (Semigroup, Monoid) via (List Int)
+
+newtype M = M (Maybe (List N)) deriving (Semigroup, Monoid) via (Maybe (List Int))
+
+newtype O = O Ordering deriving (Semigroup, Monoid) via Ordering
+
+newtype S = S A deriving (Show) via Int
+
+newtype B = B Bool deriving (Bounded) via Bool
+
+data G a = G T a deriving (Generic) deriving (Semigroup, Monoid) via (Generically (G a))
+
+a :: A -> Int
+a (A x) = x
+
+p :: P -> Int
+p (P x) = x
+
+ns :: List N -> Int
+ns xs = List.foldl' next 0 xs
+
+next :: Int -> N -> Int
+next n (N x) = 100 * n + x
+
+list :: Ns -> Int
+list (Ns xs) = ns xs
+
+m :: M -> Int
+m (M (Just xs)) = ns xs
+m (M Nothing) = 0
+
+o :: O -> Int
+o (O LT) = 1
+o (O EQ) = 2
+o (O GT) = 3
+
+b :: B -> Int
+b (B x) = x ? 1 : 2
+
+g :: G T -> Int
+g (G x y) = 100 * un x + un y
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+four :: Int
+four = 4
+"
+    );
+    let rows: Vec<_> = [
+        ("sum", "a (append (A one) (A two))", 3),
+        ("sum_mempty", "a (append mempty (A two))", 2),
+        ("sum_mconcat", "a (mconcat [A one, A two, A four])", 7),
+        ("product", "p (append (P two) (P four)) + p mempty", 9),
+        (
+            "list",
+            "list (append (Ns [N one]) (Ns [N two, N four]))",
+            10204,
+        ),
+        ("list_mempty", "list mempty", 0),
+        (
+            "list_mconcat",
+            "list (mconcat [Ns [N one], Ns [], Ns [N two]])",
+            102,
+        ),
+        (
+            "maybe",
+            "m (append (M (Just [N one])) (M (Just [N two])))",
+            102,
+        ),
+        ("maybe_mempty", "m mempty", 0),
+        ("ordering", "10 * o (append (O EQ) (O GT)) + o mempty", 32),
+        ("show", "show (S (A one)) == \"1\" ? 1 : 0", 1),
+        (
+            "generically",
+            "g (append (G (T one) (T two)) (G (T two) (T four)))",
+            1224,
+        ),
+        ("generically_mempty", "g mempty", 505),
+    ]
+    .into_iter()
+    .map(|(name, main, want)| {
+        (
+            name,
+            program("Semigroup Monoid Show Bounded", &decls, main),
+            want,
+        )
+    })
+    .collect();
+    assert_rows(&rows);
+    // The targets lack `Bounded Bool`, and say so where the program uses the instance.
+    let src = program(
+        "Semigroup Monoid Show Bounded",
+        &decls,
+        "10 * b maxBound + b minBound",
+    );
+    assert_rejected("bounded", &src, 12, Err("E02102"), "maxBound");
+}
+
+#[test]
+fn adr0156_i5_deriving_via_without_a_body_is_rejected() {
+    let decl = "data G = G Int | N deriving (Generic) deriving (Semigroup) via (Generically G)";
+    let message = check_error(&format!("{decl}\n\npub main :: Int\nmain = 1\n"));
+    assert!(message.contains("E02115"), "{message}");
+    assert!(
+        message.contains("`G` does not have one constructor"),
+        "{message}"
+    );
+    let decl = "data G = G Bool deriving (Generic) deriving (Semigroup) via (Generically G)";
+    let message = check_error(&format!("{decl}\n\npub main :: Int\nmain = 1\n"));
+    assert!(message.contains("E02114"), "{message}");
+}
+
+/// The functions that the bodies share are not for programs.
+#[test]
+fn adr0156_i4_hidden_functions_are_rejected() {
+    let import = "import std::builtin\n\npub main :: Int\nmain = 1\n";
+    assert!(check_error(import).contains("E03006"));
+    let value = "pub main :: String\nmain = builtin.quoteString \"x\"\n";
+    assert!(check_error(value).contains("E02102"));
+}
+
+#[test]
+fn adr0156_i5_show_needs_an_instance_for_each_field() {
+    let message =
+        check_error("data W = W (Int -> Int) deriving (Show)\n\npub main :: Int\nmain = 1\n");
+    assert!(message.contains("E02114"), "{message}");
+    assert!(
+        message.contains("cannot derive `Show` for `W`: no instance for `Show (Int -> Int)`"),
+        "{message}"
+    );
 }
 
 #[test]

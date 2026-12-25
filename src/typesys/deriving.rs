@@ -1,19 +1,20 @@
-//! The instances of `Functor`, `Foldable`, and `Traversable` that `deriving` writes (Emet ADR
-//! 0156).
+//! The instances of `Show`, `Functor`, `Foldable`, and `Traversable` that `deriving` writes
+//! (Emet ADR 0156).
 //!
 //! The type of each field gives the body, as an `instance` declaration that is checked and
 //! lowered like one of the program. Its positions are after the end of the source, so each
 //! expression has its own and none is the position of an expression of the program.
 
-use super::{CtorDef, DataInfo, Ty, TypeEnv, collect_free_vars};
+use super::{CtorDef, DataInfo, Kind, Ty, TypeEnv, collect_free_vars};
 use crate::diagnostic::ByteRange;
+use crate::stdlib::BUILTIN_MODULE;
 use crate::syntax::{
-    CaseBranch, Decl, EqBody, Expr, FunEq, Module, Pattern, Spanned, TypeConstraint, TypeExpr,
-    TypeParam,
+    BinOp, CaseBranch, Decl, EqBody, Expr, FunEq, Module, Pattern, Spanned, TypeConstraint,
+    TypeExpr, TypeParam,
 };
 use std::collections::BTreeSet;
 
-pub(super) const CLASSES: [&str; 3] = ["Functor", "Foldable", "Traversable"];
+const CLASSES: [&str; 4] = ["Show", "Functor", "Foldable", "Traversable"];
 
 /// An instance that `deriving` writes, or the reason why there is none.
 pub(super) struct Derived {
@@ -21,6 +22,8 @@ pub(super) struct Derived {
     pub(super) type_name: String,
     /// The position of the class in the `deriving` clause.
     pub(super) at: ByteRange,
+    /// The instance is the one of another type.
+    pub(super) is_via: bool,
     pub(super) instance: Result<Spanned<Decl>, String>,
 }
 
@@ -37,12 +40,10 @@ pub(super) fn derived_instances(module: &Module, source: &str, env: &TypeEnv) ->
             params,
             ctors,
             deriving,
+            deriving_via,
             ..
         } = &decl.node
         else {
-            continue;
-        };
-        let Some((last, params)) = params.split_last() else {
             continue;
         };
         for class in deriving {
@@ -60,26 +61,48 @@ pub(super) fn derived_instances(module: &Module, source: &str, env: &TypeEnv) ->
                 .iter()
                 .map(|ctor| {
                     let def = env.get_ctor(&ctor.node.name)?;
-                    is_plain(def, info).then_some((ctor.node.name.as_str(), def))
+                    let is_known = class == "Show" || is_plain(def, info);
+                    is_known.then_some((ctor.node.name.as_str(), def))
                 })
                 .collect();
             // The result types of the other constructors say more than the fields do.
             let Some(defs) = defs else {
                 continue;
             };
+            let instance = if class == "Show" {
+                Ok(writer.show_instance(name, info, &defs))
+            } else if let Some((last, params)) = params.split_last() {
+                writer.instance(class, name, params, &last.name, &defs)
+            } else {
+                continue;
+            };
             out.push(Derived {
                 class: class.clone(),
                 type_name: name.clone(),
                 at: class_position(source, decl.span, class),
-                instance: writer.instance(class, name, params, &last.name, &defs),
+                is_via: false,
+                instance,
             });
+        }
+        for clause in deriving_via {
+            for class in &clause.classes {
+                if let Some(instance) = writer.via_instance(env, class, name, clause) {
+                    out.push(Derived {
+                        class: class.clone(),
+                        type_name: name.clone(),
+                        at: clause.via.span,
+                        is_via: true,
+                        instance,
+                    });
+                }
+            }
         }
     }
     out
 }
 
 /// Whether the result of `ctor` is its type with its own parameters.
-fn is_plain(ctor: &CtorDef, info: &DataInfo) -> bool {
+pub(super) fn is_plain(ctor: &CtorDef, info: &DataInfo) -> bool {
     let mut ty = &ctor.ret_type;
     for (param, _) in info.params.iter().rev() {
         let Ty::App(head, arg) = ty else {
@@ -154,15 +177,15 @@ fn shape<'t>(ty: &'t Ty, var: &str) -> Result<Shape<'t>, String> {
 }
 
 /// Makes the names and the positions of the generated code.
-struct Writer {
+pub(super) struct Writer {
     next: usize,
     names: usize,
 }
 
-type Body = Result<Spanned<Expr>, String>;
+pub(super) type Body = Result<Spanned<Expr>, String>;
 
 impl Writer {
-    fn at<T>(&mut self, node: T) -> Spanned<T> {
+    pub(super) fn at<T>(&mut self, node: T) -> Spanned<T> {
         self.next += 1;
         Spanned {
             node,
@@ -171,29 +194,33 @@ impl Writer {
     }
 
     /// A name that no program can write.
-    fn name(&mut self) -> String {
+    pub(super) fn name(&mut self) -> String {
         self.names += 1;
         format!("derived#{}", self.names)
     }
 
-    fn var(&mut self, name: &str) -> Spanned<Expr> {
+    pub(super) fn var(&mut self, name: &str) -> Spanned<Expr> {
         self.at(Expr::Var(name.to_owned()))
     }
 
-    fn apply(&mut self, function: Spanned<Expr>, args: Vec<Spanned<Expr>>) -> Spanned<Expr> {
+    pub(super) fn apply(
+        &mut self,
+        function: Spanned<Expr>,
+        args: Vec<Spanned<Expr>>,
+    ) -> Spanned<Expr> {
         args.into_iter().fold(function, |function, arg| {
             self.at(Expr::App(Box::new(function), Box::new(arg)))
         })
     }
 
     /// The method `name` of the standard library for `args`.
-    fn method(&mut self, name: [&str; 2], args: Vec<Spanned<Expr>>) -> Spanned<Expr> {
+    pub(super) fn method(&mut self, name: [&str; 2], args: Vec<Spanned<Expr>>) -> Spanned<Expr> {
         let method = Expr::Qualified(name.map(str::to_owned).to_vec());
         let method = self.at(method);
         self.apply(method, args)
     }
 
-    fn lambda(&mut self, params: &[&str], body: Spanned<Expr>) -> Spanned<Expr> {
+    pub(super) fn lambda(&mut self, params: &[&str], body: Spanned<Expr>) -> Spanned<Expr> {
         let params = params
             .iter()
             .map(|name| self.at(Pattern::Var((*name).to_owned())))
@@ -205,7 +232,7 @@ impl Writer {
     }
 
     /// `case value of { (names) -> body }`.
-    fn open_tuple(
+    pub(super) fn open_tuple(
         &mut self,
         value: Spanned<Expr>,
         names: &[String],
@@ -223,6 +250,125 @@ impl Writer {
         self.at(Expr::Case {
             scrutinee: Box::new(value),
             branches: vec![branch],
+        })
+    }
+
+    /// `show` gives the constructor and its fields.
+    fn show_instance(
+        &mut self,
+        type_name: &str,
+        info: &DataInfo,
+        ctors: &[(&str, &CtorDef)],
+    ) -> Spanned<Decl> {
+        let mut equations = Vec::new();
+        for (ctor, def) in ctors {
+            let fields: Vec<String> = def.field_types.iter().map(|_| self.name()).collect();
+            let mut shown = self.at(Expr::String((*ctor).to_owned()));
+            for field in &fields {
+                let space = self.at(Expr::String(" ".to_owned()));
+                let value = self.var(field);
+                let field = self.method([BUILTIN_MODULE, "showField"], vec![value]);
+                shown = self.concat(shown, space);
+                shown = self.concat(shown, field);
+            }
+            equations.push(self.equation("show", &[], (*ctor, &fields), shown));
+        }
+        if ctors.is_empty() {
+            equations.push(self.absurd("show", 0));
+        }
+        // A parameter of another kind has no `Show` of its own.
+        let shown = info.params.iter().filter(|(_, kind)| *kind == Kind::Star);
+        let shown: Vec<&str> = shown.map(|(name, _)| name.as_str()).collect();
+        let params: Vec<&str> = info.params.iter().map(|(name, _)| name.as_str()).collect();
+        self.declaration("Show", type_name, &params, &shown, equations)
+    }
+
+    fn concat(&mut self, lhs: Spanned<Expr>, rhs: Spanned<Expr>) -> Spanned<Expr> {
+        self.at(Expr::BinOp {
+            op: BinOp::Concat,
+            lhs: Box::new(lhs),
+            rhs: Box::new(rhs),
+        })
+    }
+
+    /// `method args (ctor fields) = body`.
+    fn equation(
+        &mut self,
+        method: &str,
+        args: &[String],
+        (ctor, fields): (&str, &[String]),
+        body: Spanned<Expr>,
+    ) -> Spanned<FunEq> {
+        let mut params: Vec<_> = args
+            .iter()
+            .map(|name| self.at(Pattern::Var(name.clone())))
+            .collect();
+        let field_patterns = fields
+            .iter()
+            .map(|name| self.at(Pattern::Var(name.clone())))
+            .collect();
+        params.push(self.at(Pattern::Con {
+            name: ctor.to_owned(),
+            args: field_patterns,
+        }));
+        self.at(FunEq {
+            annotations: Vec::new(),
+            name: method.to_owned(),
+            is_lazy: false,
+            params,
+            body: EqBody::Simple(body),
+            where_clauses: Vec::new(),
+        })
+    }
+
+    /// The equation of `method` for a type without constructors, after `before` parameters.
+    fn absurd(&mut self, method: &str, before: usize) -> Spanned<FunEq> {
+        let mut params: Vec<_> = (0..before).map(|_| self.at(Pattern::Wildcard)).collect();
+        let value = self.name();
+        params.push(self.at(Pattern::Var(value.clone())));
+        let scrutinee = Box::new(self.var(&value));
+        let body = self.at(Expr::Case {
+            scrutinee,
+            branches: Vec::new(),
+        });
+        self.at(FunEq {
+            annotations: Vec::new(),
+            name: method.to_owned(),
+            is_lazy: false,
+            params,
+            body: EqBody::Simple(body),
+            where_clauses: Vec::new(),
+        })
+    }
+
+    /// `instance (class c, ...) => class (type_name params)` for each `c` of `constrained`.
+    pub(super) fn declaration(
+        &mut self,
+        class: &str,
+        type_name: &str,
+        params: &[&str],
+        constrained: &[&str],
+        methods: Vec<Spanned<FunEq>>,
+    ) -> Spanned<Decl> {
+        let mut head = self.at(TypeExpr::Con(type_name.to_owned()));
+        for param in params {
+            let param = self.at(TypeExpr::Var((*param).to_owned()));
+            head = self.at(TypeExpr::App(Box::new(head), Box::new(param)));
+        }
+        let mut constraints = Vec::new();
+        for var in constrained {
+            let arg = self.at(TypeExpr::Var((*var).to_owned()));
+            constraints.push(self.at(TypeConstraint {
+                class_name: class.to_owned(),
+                args: vec![arg],
+            }));
+        }
+        self.at(Decl::Instance {
+            annotations: Vec::new(),
+            constraints,
+            class_name: class.to_owned(),
+            args: vec![head],
+            methods,
         })
     }
 
@@ -256,51 +402,19 @@ impl Writer {
                     "foldMap" => self.fold_map_fields(&typed, var, &args[0]),
                     _ => self.traverse_fields(con, &typed, var, &args[0]),
                 }?;
-                let mut patterns: Vec<_> = args
-                    .iter()
-                    .map(|name| self.at(Pattern::Var(name.clone())))
-                    .collect();
-                let field_patterns = fields
-                    .iter()
-                    .map(|name| self.at(Pattern::Var(name.clone())))
-                    .collect();
-                patterns.push(self.at(Pattern::Con {
-                    name: (*ctor).to_owned(),
-                    args: field_patterns,
-                }));
-                equations.push(self.at(FunEq {
-                    annotations: Vec::new(),
-                    name: method.to_owned(),
-                    is_lazy: false,
-                    params: patterns,
-                    body: EqBody::Simple(body),
-                    where_clauses: Vec::new(),
-                }));
+                equations.push(self.equation(method, &args, (*ctor, &fields), body));
+            }
+            if ctors.is_empty() {
+                equations.push(self.absurd(method, arity));
             }
         }
         if class == "Traversable" {
             equations.push(self.sequence());
         }
-        let mut head = self.at(TypeExpr::Con(type_name.to_owned()));
-        for param in params {
-            let param = self.at(TypeExpr::Var(param.name.clone()));
-            head = self.at(TypeExpr::App(Box::new(head), Box::new(param)));
-        }
-        let mut constraints = Vec::new();
-        for function in applied_params(ctors, var) {
-            let arg = self.at(TypeExpr::Var(function));
-            constraints.push(self.at(TypeConstraint {
-                class_name: class.to_owned(),
-                args: vec![arg],
-            }));
-        }
-        Ok(self.at(Decl::Instance {
-            annotations: Vec::new(),
-            constraints,
-            class_name: class.to_owned(),
-            args: vec![head],
-            methods: equations,
-        }))
+        let params: Vec<&str> = params.iter().map(|param| param.name.as_str()).collect();
+        let applied = applied_params(ctors, var);
+        let applied: Vec<&str> = applied.iter().map(String::as_str).collect();
+        Ok(self.declaration(class, type_name, &params, &applied, equations))
     }
 
     /// `sequenceA`, which has no default.

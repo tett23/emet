@@ -917,6 +917,7 @@ impl LowerCtx {
         if is_std
             && !crate::standard_classes::is_module_key(&scope.module_id)
             && let Some(range) = range
+            && !self.is_generated(&scope.module_id, range)
         {
             self.references.push(StdReference {
                 caller: self.current_fn.clone(),
@@ -1548,9 +1549,7 @@ fn lower_modules_with(
                 let declared = ctx.declared_instance(&m_in.module_id, decl.span);
                 // The methods of an instance with a context are copied where they are used
                 // (Emet ADR 0155).
-                let copied = declared
-                    .as_ref()
-                    .is_some_and(|instance| instance.has_context)
+                let copied = declared.as_ref().is_some_and(|instance| instance.is_copied)
                     || (declared.is_none()
                         && !ctx.class_sites.is_empty()
                         && !constraints.is_empty()
