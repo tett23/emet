@@ -19,7 +19,10 @@ use crate::compiler::mcore::{
 };
 use crate::containers::AvlSeqNode;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
-use crate::eval::{AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value};
+use crate::eval::{
+    AssumeMode, EvalConfig, EvalResult, EvalStats, Value, bytes_from_public_value,
+    widen_value_for_type,
+};
 use crate::fixed_int::{self, FixedError, FixedTy};
 use crate::floating::{self, FloatArg, FloatError, FloatOp, FloatResult, Floating};
 use crate::numeric::{
@@ -1434,7 +1437,9 @@ pub fn exec_ssa_program(
     let max_non_tail_depth = vm.max_depth;
     drop(vm);
     let val = vm_to_value(forced);
-    let widened = widen_value_for_type(val, entry.return_type.as_ref(), &program.ctors);
+    let widened = widen_value_for_type(val, entry.return_type.as_ref(), &|ctor| {
+        program.ctors.get(ctor).map(|meta| &meta.fields)
+    });
     Ok(EvalResult {
         value: widened,
         stats: EvalStats {
@@ -3126,57 +3131,6 @@ fn extract_alt_field(
             _ => Err(vm_err("E04105", "list cons field index out of bounds")),
         },
         _ => Err(vm_err("E04105", "invalid field load for pattern")),
-    }
-}
-
-fn widen_value_for_type(
-    val: Value,
-    ty: Option<&TypeExpr>,
-    ctors: &BTreeMap<String, CtorMeta>,
-) -> Value {
-    let Some(mut t) = ty else {
-        return val;
-    };
-    while let TypeExpr::Refined { base, .. } | TypeExpr::EffectAnnotated { ty: base, .. } = t {
-        t = &base.node;
-    }
-    match (val, t) {
-        (Value::Nat(n), TypeExpr::Con(c)) if c == "Int" => Value::Int(BigInt::from_nat(n)),
-        (Value::Nat(n), TypeExpr::Con(c)) if c == "Rat" => Value::Rat(BigRat::from_nat(n)),
-        (Value::Int(i), TypeExpr::Con(c)) if c == "Rat" => Value::Rat(BigRat::from_int(i)),
-        (Value::List(xs), TypeExpr::App(f, a)) if matches!(&f.node, TypeExpr::Con(c) if c == "List") => {
-            Value::List(
-                xs.into_iter()
-                    .map(|x| widen_value_for_type(x, Some(&a.node), ctors))
-                    .collect(),
-            )
-        }
-        (Value::Tuple(xs), TypeExpr::Tuple(ts)) if xs.len() == ts.len() => Value::Tuple(
-            xs.into_iter()
-                .zip(ts.iter())
-                .map(|(x, ty_el)| widen_value_for_type(x, Some(&ty_el.node), ctors))
-                .collect(),
-        ),
-        (
-            Value::Data {
-                type_name,
-                ctor_name,
-                type_module,
-                fields,
-                field_names,
-            },
-            app_ty,
-        ) => {
-            let _ = (ctors, app_ty);
-            Value::Data {
-                type_name,
-                ctor_name,
-                type_module,
-                fields,
-                field_names,
-            }
-        }
-        (other, _) => other,
     }
 }
 
