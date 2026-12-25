@@ -426,6 +426,13 @@ impl LowerCtx {
             let (_, op) = floating::function(&method)?;
             return Some((floating::method_name(canonical, width)?, op.arity()));
         }
+        if matches!(
+            canonical,
+            "Fractional.recip" | "Fractional.fromRational" | "Fractional.realToFrac"
+        ) && matches!(self.operand_repr(span, scope), OperandRepr::Rat)
+        {
+            return Some((typed_name(canonical, "Rat"), 1));
+        }
         let is_division = matches!(
             canonical,
             "Integral.div" | "Integral.mod" | "Integral.quot" | "Integral.rem"
