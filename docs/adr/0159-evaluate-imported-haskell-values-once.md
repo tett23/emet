@@ -1,6 +1,6 @@
 # ADR 0159: import した Haskell の一番上の値を、一度だけ評価する
 
-Status: accepted-pending
+Status: superseded-pending [{"part":"受けいれ条件 A3 のうち、大きさの増加を 64 KiB 以下とすること","by":["docs/adr/0170-record-the-size-of-shared-haskell-values.md"],"kind":"replace"}]
 
 ## 文脈
 
