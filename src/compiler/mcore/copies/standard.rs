@@ -6,6 +6,7 @@
 //! call that no target supports.
 
 use std::collections::BTreeMap;
+use std::rc::Rc;
 
 use crate::compiler::backend_support::WRITTEN;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan};
@@ -133,6 +134,7 @@ impl LowerCtx {
                 .or_insert(export.arity);
             renames.insert(export.name.to_owned(), export.canonical.to_owned());
         }
+        let renames = Rc::new(renames);
         let origin = BodyOrigin::new(&input, &renames);
         for decl in &module.decls {
             match &decl.node {
@@ -163,7 +165,7 @@ impl LowerCtx {
                         eqs: eqs.clone(),
                         constraints: extract_type_constraints(&ty.node),
                         module_id: key.clone(),
-                        module_renames: renames.clone(),
+                        module_renames: Rc::clone(&renames),
                         qualified_aliases: BTreeMap::new(),
                     };
                     self.constrained_fns.insert(core_name, pending);
