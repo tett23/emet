@@ -175,6 +175,25 @@ fn adr0154_i1_i2_a1_growing_classes_match_evaluator() {
             4,
         ),
         ("len", program(len, lens), 12),
+        // The version without evidence of a public function is in the output (`tett23/mimoid ADR
+        // 0294` checks the number of arguments of its calls).
+        (
+            "public",
+            program(&len.replace("len :: Eq", "pub len :: Eq"), lens),
+            12,
+        ),
+        (
+            "closure",
+            program(
+                &len.replace(
+                    "1 + len r",
+                    "1 + (\\y -> List.length (List.map len [y]) - 1 + len y) r",
+                ),
+                lens,
+            )
+            .replacen("data Nest", "import std::List\n\ndata Nest", 1),
+            12,
+        ),
         ("instance", through("Size", ("", "")), 5),
         ("upper_class", through("Big", big), 5),
         ("constant", program(constant, "f 2 (one - one)"), 3),

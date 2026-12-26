@@ -1885,6 +1885,7 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         return Err(ctx.bag);
     }
 
+    erase_missing_dictionaries(&mut funcs);
     demote_escaped_tail_resumptive_handlers(&mut funcs);
     let host_effects = collect_declared_host_effects(&funcs, host_modules, &opaque_names);
     // A CAF shows only at a reference, so a 0-arity function that no body
@@ -6220,6 +6221,80 @@ fn decode_expr(
         }
 
         return Ok(expr);
+    }
+}
+
+/// Gives `Erased` for the dictionaries that a call lacks, in the functions that no entry
+/// reaches. A function with constraints also has a version without evidence, which only such
+/// functions call, and mimoid checks the number of arguments of every call (`tett23/mimoid ADR
+/// 0294`). A call that an entry reaches stays wrong, so mimoid rejects it.
+fn erase_missing_dictionaries(funcs: &mut [FrontendFunc]) {
+    /// The parameters of the version of a function without evidence.
+    struct Open {
+        params: usize,
+        dictionaries: usize,
+    }
+    let is_dictionary = |name: &&String| name.starts_with("__dict_");
+    let open: BTreeMap<String, Open> = funcs
+        .iter()
+        .filter(|f| !f.constraints.is_empty())
+        .map(|f| {
+            let open = Open {
+                params: f.params.len(),
+                dictionaries: f.params.iter().take_while(is_dictionary).count(),
+            };
+            (f.name.clone(), open)
+        })
+        .filter(|(_, open)| open.dictionaries > 0)
+        .collect();
+    if open.is_empty() {
+        return;
+    }
+
+    let index: BTreeMap<&str, usize> = funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let mut is_reached = vec![false; funcs.len()];
+    let pending = std::cell::RefCell::new(Vec::new());
+    pending.borrow_mut().extend((0..funcs.len()).filter(|&i| {
+        let f = &funcs[i];
+        f.name == "main" || (f.is_pub && !open.contains_key(&f.name))
+    }));
+    loop {
+        let Some(i) = pending.borrow_mut().pop() else {
+            break;
+        };
+        if std::mem::replace(&mut is_reached[i], true) {
+            continue;
+        }
+        expr_any(&funcs[i].body, &|e| {
+            if let FrontendExpr::App { func, .. } | FrontendExpr::Closure { func, .. } = e {
+                pending.borrow_mut().extend(index.get(func.as_str()));
+            }
+            false
+        });
+    }
+
+    for (f, _) in funcs
+        .iter_mut()
+        .zip(is_reached)
+        .filter(|(_, reached)| !reached)
+    {
+        visit_frontend_expr_mut(&mut f.body, &mut |e| {
+            let (func, args, is_call) = match e {
+                FrontendExpr::App { func, args, .. } => (func, args, true),
+                FrontendExpr::Closure { func, captures } => (func, captures, false),
+                _ => return,
+            };
+            let Some(open) = open.get(func.as_str()) else {
+                return;
+            };
+            if !is_call || args.len() + open.dictionaries == open.params {
+                args.splice(0..0, vec![FrontendExpr::Erased; open.dictionaries]);
+            }
+        });
     }
 }
 
