@@ -92,6 +92,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
   文字列とリストのラッパーの例は、[仕様書](docs/specifications.md)に載せる。
   複数の `lang = "haskell"` 依存は `CombinedHaskellProgram` で単一のモジュール解決空間に統合され（モジュール名重複および `peg-clib`、`peg-hooks`、`peg-cli` は `E03006` で拒否）、無改造の `peg-runtime`、`peg-grammar`、`peg-codegen`、および `peg-lsp` 純粋部（`Interpret`、`Json`、`JsonParser`、`Rpc`）をネイティブと GHC RTS 非混入の `wasm32-wasip1` で実行できる（[ADR 0118](docs/adr/0118-peg-hs-core-packages-e2e-integration.md)、[ADR 0127](docs/adr/0127-mimoid-qualified-haskell-fn-symbols-sync.md)）。
+  スタンドアロンの `wasm32-wasip1` プログラムは、入口から届くホスト効果が WASI で扱える範囲に収まるとき、Haskell の標準入出力、引数、環境変数、待ちを WASI で実行する。ファイルなどの効果に届くプログラムは、従来どおり `golem_host` を読み込む（[ADR 0175](docs/adr/0175-write-haskell-output-through-wasi.md)）。
   Wasm のサンク強制ループ反復化、`Force(LetThunk)` 簡約、飽和 `Prelude.seq` 直接降下、ならびに `Data.Text` と `Prelude.lengthFrom` の正格反復化により、`Peg.Codegen.generateFromSource` と `Peg.Codegen.Rust.generateRustFromSource` の双方ともスタック上限を引き上げずネイティブ既定 `8 MiB` スタックおよび `wasmtime` 既定スタックで動作する（[ADR 0128](docs/adr/0128-mimoid-deep-thunk-force-stack-sync.md)）。
 - **決定的な一括診断（`tett23/golem` の設計原則）**：1 つの原因に 1 つのエラーコードを対応づけ、ワーカー数や実行環境によらない diagnostics の決定性を保証し、派生エラーで水増しすることなく一回の実行で独立した全エラーを報告する（もぐらの数がわからないもぐら叩きをさせない）。
 - **正格評価と `lazy` による明示的遅延評価**：関数の引数を既定で左から右へ正格に評価し、引数なしの `where` 束縛に加え、遅延評価したい箇所には明示的に `lazy` キーワードを付けて初回参照時評価およびメモ化（循環検出付き）を行う。
