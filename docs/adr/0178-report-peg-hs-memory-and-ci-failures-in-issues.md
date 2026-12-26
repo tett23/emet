@@ -1,6 +1,6 @@
 # ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
