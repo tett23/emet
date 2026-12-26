@@ -523,6 +523,7 @@ mSSA VM は、呼び出しを `E02102` にする。
 辞書は、上位のクラスの辞書と、メソッドのクロージャを持つ値である。
 増える型変数だけを辞書で渡し、同じ関数のほかの型変数は、具体的な型のまま複製する。
 `Ord` の辞書は、`>` と `>=` の関数と、等しい二つの値から `max` と `min` が後の値を返すかも持つ。
+型が決まらない演算を持ち、入口から使われず公開もされていない関数は、mcore-ir に出さない。除いた関数を直接または間接に呼ぶ非公開の未使用関数も出さない（[ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)）。
 NaN を含む浮動小数点数では `compare` が `1` を返し、`>` は `False` になるので、これらは `compare` から決まらない（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
 標準のクラスの辞書のメソッドは、組み込みが手書きのインスタンスに届くときと、組み込みの無いターゲットがあるときに、標準ライブラリか `deriving` の本体を使う（[ADR 0156](adr/0156-use-standard-class-instances-everywhere.md)）。
 `Show` の辞書は、フィールドの値を括弧で囲む関数も持つ。
@@ -1356,3 +1357,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0167: Haskell の依存の名前と版を `.cabal` から読み、mimoid に渡す](adr/0167-pass-cabal-package-versions-to-mimoid.md)（`accepted`）
 - [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）
 - [ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える](adr/0170-record-the-size-of-shared-haskell-values.md)（`accepted`）
+- [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted-pending`）
