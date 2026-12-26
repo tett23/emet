@@ -188,6 +188,8 @@ struct Builder {
     evidence: Evidence,
     /// The reference that needs it first.
     at: (String, Option<ByteRange>),
+    /// The types that this reference uses the class at, as a diagnostic shows them.
+    shown: String,
 }
 
 /// What an alias in the place of the name of a function stands for.
@@ -534,6 +536,7 @@ impl LowerCtx {
         args: &[TypeId],
         scope: &FnLowerScope,
     ) -> Option<CoreExpr> {
+        let shown = shown_types(self.copies.types(), args);
         let (types, instances) = self.copies.types_and_instances();
         let found = match instances.select(types, class, args) {
             Selection::Found(instance, bound) => {
@@ -589,7 +592,7 @@ impl LowerCtx {
             });
         }
         let arity = dicts.len();
-        let name = self.builder(source);
+        let name = self.builder(source, shown);
         Some(build_saturated_call(name, dicts, arity, false))
     }
 
@@ -628,7 +631,7 @@ impl LowerCtx {
     }
 
     /// The function that makes the dictionaries of `source`.
-    fn builder(&mut self, source: DictSource) -> String {
+    fn builder(&mut self, source: DictSource, shown: String) -> String {
         if let Some(builder) = self.dictionaries.builders.get(&source) {
             return builder.name.clone();
         }
@@ -687,6 +690,7 @@ impl LowerCtx {
             dicts,
             evidence,
             at: self.dictionaries.at.clone(),
+            shown,
         };
         self.dictionaries.builders.insert(source, builder);
         name
@@ -934,12 +938,9 @@ impl LowerCtx {
         let function = match source {
             _ if class == CompareKind::Ord.class() && !is_method => None,
             _ if method == ENCLOSE => self.enclose(*args.first()?),
-            DictSource::Standard(_, ty, is_written) => self.standard_field(
-                (class, shape_of),
-                (*ty, *is_written),
-                &args,
-                (&name, builder),
-            ),
+            DictSource::Standard(_, ty, is_written) => {
+                self.standard_field((class, shape_of), (*ty, *is_written), (&name, builder))
+            }
             DictSource::Instance(_, id) => {
                 let (_, instances) = self.copies.types_and_instances();
                 if instances.declaration(id).is_some_and(|i| i.lacks(method)) {
@@ -954,12 +955,7 @@ impl LowerCtx {
                 if written.is_none() && is_builtin {
                     let ty = *args.first()?;
                     let is_written = self.copies.reaches_written((class.to_owned(), vec![ty]));
-                    self.standard_field(
-                        (class, shape_of),
-                        (ty, is_written),
-                        &args,
-                        (&name, builder),
-                    )
+                    self.standard_field((class, shape_of), (ty, is_written), (&name, builder))
                 } else {
                     written
                 }
@@ -1053,7 +1049,6 @@ impl LowerCtx {
         &mut self,
         (class, shape): (&str, &MethodShape),
         (ty, is_written): (TypeId, bool),
-        args: &[TypeId],
         (caller, builder): (&str, &Builder),
     ) -> Option<String> {
         let (_, instances) = self.copies.types_and_instances();
@@ -1075,14 +1070,13 @@ impl LowerCtx {
             && let Some(function) = &function
             && !is_module_key(&builder.at.0)
         {
-            let shown = shown_types(self.copies.types(), args);
             self.references.push(StdReference {
                 caller: caller.to_owned(),
                 callee: function.clone(),
                 module_id: builder.at.0.clone(),
                 range,
                 span: None,
-                method: Some((shape.name.clone(), shown)),
+                method: Some((shape.name.clone(), builder.shown.clone())),
             });
         }
         function

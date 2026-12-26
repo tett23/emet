@@ -1,0 +1,71 @@
+-- Functions with class constraints and no type variable that grows (Emet ADR 0154, I4). Each
+-- one is compiled once for each type that `main` uses it at.
+
+data Color = Red | Green | Blue deriving (Eq, Ord)
+
+data Box a = Box a deriving (Eq, Ord)
+
+data Key = Key Int Int
+
+instance Eq Key where {
+  eq (Key a _) (Key b _) = a == b
+}
+
+class Size a where {
+  size :: a -> Int
+  twice :: a -> Int
+  twice x = size x + size x
+}
+
+instance Size Int where {
+  size n = n
+}
+
+instance Size a => Size (Box a) where {
+  size (Box x) = size x + 1
+}
+
+instance Size a => Size (List a) where {
+  size [] = 0
+  size (x : xs) = size x + size xs
+}
+
+int :: Bool -> Int
+int b = b ? 1 : 0
+
+one :: Int
+one = 1
+
+two :: Int
+two = 2
+
+swap :: (Eq a, Eq b) => Int -> a -> b -> Bool
+swap n x y = n <= 0 ? x == x : swap (n - 1) y x
+
+largest :: Ord a => a -> List a -> a
+largest x [] = x
+largest x (y : ys) = x < y ? largest y ys : largest x ys
+
+count :: Eq a => a -> List a -> Int
+count _ [] = 0
+count x (y : ys) = int (same x y) + count x ys where {
+  same a b = a == b
+}
+
+wrapped :: Eq a => a -> a -> Bool
+wrapped x y = [Box x] == [Box y] && Just (x, y) /= Nothing
+
+equal :: Int
+equal = int (swap 3 one True) + count (Key 1 2) [Key 1 3, Key 2 2] + count one [one, two, one]
+
+ordered :: Int
+ordered = int (largest Red [Blue, Green] == Blue) + largest one [two]
+
+inside :: Int
+inside = int (wrapped one one) + int (wrapped "a" "b") + int (wrapped (Key 1 2) (Key 1 3))
+
+sizes :: Int
+sizes = twice (Box (Box one)) + size [one, two] + twice [Box one]
+
+pub main :: Int
+main = equal + 100 * ordered + 1000 * inside + 10000 * sizes

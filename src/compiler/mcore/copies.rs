@@ -84,18 +84,18 @@ pub(super) enum CopySource {
 #[derive(Debug, Clone)]
 pub(super) struct BodyOrigin {
     module_id: String,
-    module_renames: BTreeMap<String, String>,
+    module_renames: Rc<BTreeMap<String, String>>,
     qualified_aliases: BTreeMap<String, String>,
 }
 
 impl BodyOrigin {
     pub(super) fn new(
         module: &PackageModuleInput<'_>,
-        module_renames: &BTreeMap<String, String>,
+        module_renames: &Rc<BTreeMap<String, String>>,
     ) -> Self {
         Self {
             module_id: module.module_id.clone(),
-            module_renames: module_renames.clone(),
+            module_renames: Rc::clone(module_renames),
             qualified_aliases: module.qualified_aliases.clone(),
         }
     }
@@ -1515,7 +1515,7 @@ impl LowerCtx {
                 .is_some_and(|sites| sites.declared.functions.contains_key(&pending.source_name));
         let scope = FnLowerScope {
             module_id: pending.module_id.clone(),
-            module_renames: pending.module_renames.clone(),
+            module_renames: Rc::clone(&pending.module_renames),
             qualified_aliases: pending.qualified_aliases.clone(),
             var_types,
             spec_type_map,
