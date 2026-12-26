@@ -1,6 +1,6 @@
 # ADR 0176: peg-hs を HEAD（b4d5179）へ更新し、`emet check` のメモリーを減らす
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

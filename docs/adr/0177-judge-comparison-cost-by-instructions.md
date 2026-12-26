@@ -1,6 +1,6 @@
 # ADR 0177: 比較の遅さを命令数で判定し、使われない関数が消えることを認める
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
