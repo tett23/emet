@@ -1,6 +1,6 @@
 # ADR 0175: wasm32-wasip1 で Haskell の出力を WASI に書く
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
