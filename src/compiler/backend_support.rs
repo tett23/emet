@@ -102,6 +102,68 @@ impl CallGraph {
     }
 }
 
+/// Whether every host effect reached from an executable entry has a WASI implementation.
+/// Unrecognized operations keep the caller-supplied `golem_host` contract.
+pub(super) fn entry_uses_only_wasi_host_effects(module: &FrontendCoreModule) -> bool {
+    if module.host_effects.is_empty() {
+        return module.funcs.iter().any(|f| f.name == "main");
+    }
+    const WASI_OPS: &[(&str, usize)] = &[
+        ("rt_putstr", 1),
+        ("rt_hput_bytes", 3),
+        ("rt_hget_some_into", 3),
+        ("rt_hclose", 1),
+        ("rt_hcheck", 2),
+        ("rt_hwait", 2),
+        ("rt_handle_encoding", 1),
+        ("rt_handle_set_encoding", 2),
+        ("rt_arg_into", 3),
+        ("rt_env_into", 3),
+        ("rt_thread_delay", 1),
+    ];
+    let unsupported = |eff: &Option<String>, op: &str| {
+        let Some(he) = module
+            .host_effects
+            .iter()
+            .find(|he| he.eff.as_ref() == eff.as_ref() && he.op == op)
+        else {
+            return true;
+        };
+        let import_module = he.import_module.as_deref().unwrap_or("golem_host");
+        let import_name = he.import_name.as_deref().unwrap_or(op);
+        import_module == "golem_host"
+            && (he.metered || !WASI_OPS.contains(&(import_name, he.params.len())))
+    };
+    let graph = CallGraph::new(module);
+    let functions: BTreeMap<&str, _> = module.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
+    functions.contains_key("main")
+        && graph
+            .reachable(
+                module
+                    .funcs
+                    .iter()
+                    .filter(|f| f.is_pub || f.name == "main")
+                    .map(|f| f.name.as_str()),
+            )
+            .into_iter()
+            .all(|name| {
+                functions.get(name).is_some_and(|f| {
+                    !expr_any(&f.body, &|expr| match expr {
+                        FrontendExpr::HostCall { eff, op, .. } => unsupported(eff, op),
+                        FrontendExpr::Perform { eff, op, .. }
+                            if module
+                                .host_effects
+                                .iter()
+                                .any(|he| he.op == *op && he.eff.as_ref() == eff.as_ref()) =>
+                        {
+                            unsupported(eff, op)
+                        }
+                        _ => false,
+                    })
+                })
+            })
+}
+
 /// Reports every reference of the user, reachable from an entry of `module`, to a function
 /// that the code generator cannot run. Otherwise removes the unreachable functions that use
 /// such a function, which the code generator would reject, and returns whether it removed any.

@@ -342,6 +342,20 @@ fn mimoid_options_from_build_config(cfg: &BuildConfig) -> mimoid::CompileOptions
     }
 }
 
+fn mimoid_options_for_entry(
+    cfg: &BuildConfig,
+    module: &mcore_ir::FrontendCoreModule,
+) -> mimoid::CompileOptions {
+    let mut opts = mimoid_options_from_build_config(cfg);
+    if cfg.target == TargetTriple::Wasm32WasiP1
+        && matches!(cfg.emit, EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm)
+        && backend_support::entry_uses_only_wasi_host_effects(module)
+    {
+        opts.rt_host_effects = mimoid::RtHostEffects::Wasi;
+    }
+    opts
+}
+
 /// Configuration for compiler lowering and `emet build`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BuildConfig {
@@ -479,7 +493,7 @@ fn compile_lowered_to_artifacts(
     backend_support::check_backend_support(&mut frontend, &lowered.references)?;
     let mcor_bytes = frontend.to_binary_bytes()?;
     let mimoid_out =
-        compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_from_build_config(config))?;
+        compile_mcore_bytes_with_mimoid(&mcor_bytes, &mimoid_options_for_entry(config, &frontend))?;
     let core = lowered.program;
     let ssa = lower_mcore_to_mssa(&core).unwrap_or_else(|_| SsaProgram {
         funcs: Vec::new(),
@@ -1129,10 +1143,18 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
             .map(|p| &mut p.frontend_timings_us.backend_total_us),
         || {
             if extra_mcor_bytes.is_empty() {
+                let art = ir_art.as_ref().expect("ir_art present");
                 compile_mcore_bytes_with_mimoid(
-                    &ir_art.as_ref().expect("ir_art present").binary,
-                    &mimoid_options_from_build_config(&cfg),
+                    &art.binary,
+                    &mimoid_options_for_entry(&cfg, &art.frontend),
                 )
+            } else if cfg.target == TargetTriple::Wasm32WasiP1
+                && matches!(cfg.emit, EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm)
+            {
+                let linked =
+                    mimoid::link_mcore_binaries(&all_mcor_slices).map_err(map_mimoid_error)?;
+                let module = mcore_ir::FrontendCoreModule::from_binary_bytes(&linked)?;
+                compile_mcore_bytes_with_mimoid(&linked, &mimoid_options_for_entry(&cfg, &module))
             } else {
                 link_mcore_binaries_with_mimoid(
                     &all_mcor_slices,
