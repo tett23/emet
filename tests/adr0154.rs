@@ -282,6 +282,23 @@ fn check_on_main_stack(name: &str, src: &str) -> i32 {
 
 const VM_CHILD: &str = "EMET_ADR0154_VM_CHILD";
 
+/// Each of 1600 functions with a constraint calls the next one.
+#[test]
+fn adr0154_i1_a3_adr0176_a1_long_chain_uses_no_stack() {
+    if std::env::var_os(VM_CHILD).is_some() {
+        let mut decls = String::new();
+        for i in 0..1600 {
+            let next = i + 1;
+            let _ = write!(decls, "f{i} :: Eq a => a -> Bool\nf{i} x = f{next} x\n\n");
+        }
+        decls.push_str("f1600 :: Eq a => a -> Bool\nf1600 x = x == x");
+        let src = program(&decls, "int (f0 one)");
+        assert_eq!(check_on_main_stack("chain", &src), 0);
+        return;
+    }
+    run_vm_child("adr0154_i1_a3_adr0176_a1_long_chain_uses_no_stack");
+}
+
 /// The type doubles 60 times. The value and the dictionary hold the one before them twice, so a
 /// backend that copies them needs `2^60` parts. The VM runs in a child process for that reason.
 #[test]

@@ -1,6 +1,6 @@
 # ADR 0125: peg-hs を HEAD（758ba17）へ更新する
 
-Status: accepted
+Status: superseded [{"part":"不変条件の I1","by":["docs/adr/0176-sync-peg-hs-b4d5179.md"]}]
 
 ## 文脈
 
