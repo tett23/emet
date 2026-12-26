@@ -720,7 +720,7 @@ struct PendingInstance {
     type_key: String,
     eqs: Vec<FunEq>,
     module_id: String,
-    module_renames: BTreeMap<String, String>,
+    module_renames: Rc<BTreeMap<String, String>>,
     qualified_aliases: BTreeMap<String, String>,
 }
 
@@ -733,14 +733,14 @@ struct PendingTopFn {
     eqs: Vec<FunEq>,
     constraints: Vec<TypeConstraint>,
     module_id: String,
-    module_renames: BTreeMap<String, String>,
+    module_renames: Rc<BTreeMap<String, String>>,
     qualified_aliases: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Default)]
 struct FnLowerScope {
     module_id: String,
-    module_renames: BTreeMap<String, String>,
+    module_renames: Rc<BTreeMap<String, String>>,
     qualified_aliases: BTreeMap<String, String>,
     where_fns: BTreeMap<String, WhereFnInfo>,
     /// The variables in scope, which hide the functions of the same name.
@@ -1503,6 +1503,8 @@ fn lower_modules_with(
                 }
             }
         }
+        // Each function keeps these names, so they are shared.
+        let mod_renames = Rc::new(mod_renames);
 
         // Collect instances using this module's renames.
         for decl in &m_in.module.decls {
@@ -1582,7 +1584,7 @@ fn lower_modules_with(
                         type_key: type_key.clone(),
                         eqs: meqs,
                         module_id: m_in.module_id.clone(),
-                        module_renames: mod_renames.clone(),
+                        module_renames: Rc::clone(&mod_renames),
                         qualified_aliases: m_in.qualified_aliases.clone(),
                     });
                 }
@@ -1609,7 +1611,7 @@ fn lower_modules_with(
                                 type_key: type_key.clone(),
                                 eqs: def_eqs.clone(),
                                 module_id: m_in.module_id.clone(),
-                                module_renames: mod_renames.clone(),
+                                module_renames: Rc::clone(&mod_renames),
                                 qualified_aliases: m_in.qualified_aliases.clone(),
                             });
                         }
@@ -1640,7 +1642,7 @@ fn lower_modules_with(
                 eqs: eqs.clone(),
                 constraints: constraints.clone(),
                 module_id: m_in.module_id.clone(),
-                module_renames: mod_renames.clone(),
+                module_renames: Rc::clone(&mod_renames),
                 qualified_aliases: m_in.qualified_aliases.clone(),
             };
             if !constraints.is_empty() {

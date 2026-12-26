@@ -483,7 +483,11 @@ impl TypeTable {
         }
         match self.node(id) {
             // A type variable of a local function has the names of the functions around it.
-            TypeNode::Given(name) => out.push_str(name.rsplit('.').next().unwrap_or(name)),
+            // The argument `n` of a type constructor has the letter of its place.
+            TypeNode::Given(name) => match name.parse::<u8>() {
+                Ok(n @ 0..26) => out.push(char::from(b'a' + n)),
+                _ => out.push_str(name.rsplit('.').next().unwrap_or(name)),
+            },
             TypeNode::Var(name) | TypeNode::Opaque(name) => out.push_str(name),
             TypeNode::Hole => out.push('_'),
             TypeNode::Con(name) => out.push_str(match bare_name(name) {
