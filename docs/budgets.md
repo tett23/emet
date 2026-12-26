@@ -13,6 +13,7 @@
 | `プルリクエスト CI 所要時間` | `直近 20 件の第 95 百分位 (秒)` | `<=` | `300` | `sh scripts/ci/ci-latency.sh p95` | `ADR 0030 A2`、`ADR 0060 A4`、`ADR 0065 A8` |
 | `テストの skip 件数` | `件` | `<=` | `0` | `sh scripts/ci/test-skip-count.sh` | `ADR 0102 A1` |
 | `emet check の標準ライブラリのモジュールのほかの解析の回数` | `回` | `<=` | `2` | `sh scripts/bench/check-parse-count.sh` | `ADR 0138 A1` |
+| `1600 段の emet check の最大常駐メモリー` | `バイト` | `<=` | `1000000000` | `sh scripts/bench/check-memory.sh` | `ADR 0176 A1` |
 | `約 2000 ビットの整数の積の命令数` | `命令` | `<=` | `14000` | `sh scripts/bench/numeric-insns.sh mul` | `ADR 0158 A5` |
 | `約 4000 ビットを約 2000 ビットで割る命令数` | `命令` | `<=` | `40000` | `sh scripts/bench/numeric-insns.sh div` | `ADR 0158 A5` |
 | `約 4000 ビットの整数の 10 進の表示の命令数` | `命令` | `<=` | `120000` | `sh scripts/bench/numeric-insns.sh show` | `ADR 0158 A5` |

@@ -1,6 +1,6 @@
 # ADR 0083: 定期の CI の失敗を issue に記録し、CI で確かめる受けいれ条件を待たずに採択する
 
-Status: accepted
+Status: superseded [{"part":"不変条件の I1","by":["docs/adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md"]},{"part":"不変条件の I4","by":["docs/adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md"]}]
 
 ## 文脈
 

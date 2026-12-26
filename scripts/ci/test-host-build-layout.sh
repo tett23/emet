@@ -62,6 +62,7 @@ row() {
     row CI 300 'sh scripts/ci/ci-latency.sh p95' "${MOCK_CI_RESULT:-300}"
     row skip 0 'sh scripts/ci/test-skip-count.sh' "${MOCK_SKIP_RESULT:-0}"
     row parse 2 'sh scripts/bench/check-parse-count.sh' "${MOCK_PARSE_RESULT:-2}"
+    row memory "${MOCK_MEMORY_LIMIT:-1000000000}" 'sh scripts/bench/check-memory.sh' "${MOCK_MEMORY_RESULT:-739049472}"
 } > "$2"
 BUDGET
     validate() {
@@ -109,6 +110,21 @@ BUDGET
     fi
     if validate MOCK_PARSE_RESULT=3; then
         printf '%s\n' 'Expected validation to reject an emet check parse count above 2 (Emet ADR 0138)' >&2
+        return 1
+    fi
+    if validate MOCK_MEMORY_LIMIT=1000000001; then
+        printf '%s\n' 'Expected validation to reject a changed memory limit (Emet ADR 0176)' >&2
+        return 1
+    fi
+    validate MOCK_MEMORY_RESULT=1000000001 || {
+        cat "$work/result" >&2
+        printf '%s\n' 'Expected a memory overrun to warn without failing' >&2
+        return 1
+    }
+    if [ "$(warnings)" != 1 ] ||
+        ! grep -q '^::warning::check memory budget exceeded: 1000000001 bytes (limit 1000000000 bytes)' "$work/result"; then
+        cat "$work/result" >&2
+        printf '%s\n' 'Expected one memory overrun warning with the value and limit' >&2
         return 1
     fi
     if validate MOCK_CI_RESULT=299; then
