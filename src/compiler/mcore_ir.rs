@@ -6257,23 +6257,20 @@ fn erase_missing_dictionaries(funcs: &mut [FrontendFunc]) {
         .map(|(i, f)| (f.name.as_str(), i))
         .collect();
     let mut is_reached = vec![false; funcs.len()];
-    let pending = std::cell::RefCell::new(Vec::new());
-    pending.borrow_mut().extend((0..funcs.len()).filter(|&i| {
-        let f = &funcs[i];
-        f.name == "main" || (f.is_pub && !open.contains_key(&f.name))
-    }));
-    loop {
-        let Some(i) = pending.borrow_mut().pop() else {
-            break;
-        };
+    let mut pending: Vec<usize> = (0..funcs.len())
+        .filter(|&i| {
+            let f = &funcs[i];
+            f.name == "main" || (f.is_pub && !open.contains_key(&f.name))
+        })
+        .collect();
+    while let Some(i) = pending.pop() {
         if std::mem::replace(&mut is_reached[i], true) {
             continue;
         }
-        expr_any(&funcs[i].body, &|e| {
+        visit_frontend_expr(&funcs[i].body, &mut |e| {
             if let FrontendExpr::App { func, .. } | FrontendExpr::Closure { func, .. } = e {
-                pending.borrow_mut().extend(index.get(func.as_str()));
+                pending.extend(index.get(func.as_str()));
             }
-            false
         });
     }
 
@@ -6283,15 +6280,10 @@ fn erase_missing_dictionaries(funcs: &mut [FrontendFunc]) {
         .filter(|(_, reached)| !reached)
     {
         visit_frontend_expr_mut(&mut f.body, &mut |e| {
-            let (func, args, is_call) = match e {
-                FrontendExpr::App { func, args, .. } => (func, args, true),
-                FrontendExpr::Closure { func, captures } => (func, captures, false),
-                _ => return,
-            };
-            let Some(open) = open.get(func.as_str()) else {
-                return;
-            };
-            if !is_call || args.len() + open.dictionaries == open.params {
+            if let FrontendExpr::App { func, args, .. } = e
+                && let Some(open) = open.get(func.as_str())
+                && args.len() + open.dictionaries == open.params
+            {
                 args.splice(0..0, vec![FrontendExpr::Erased; open.dictionaries]);
             }
         });
