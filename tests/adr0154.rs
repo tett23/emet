@@ -492,9 +492,9 @@ fn adr0154_i1_i2_many_types_with_show() {
     assert_rows(&[("show", src, 512)]);
 }
 
-/// A dictionary of `Show` for a map needs a builtin that the native code lacks, although only
-/// the `Int` is shown, so the functions stay copies. The standard library has the `show` of a
-/// list, which every target runs (Emet ADR 0156).
+/// A dictionary of `Show` for a map needs a builtin that the native code lacks, so the functions
+/// stay copies. The standard library has the `show` of a list, which every target runs (Emet ADR
+/// 0156).
 #[test]
 fn adr0154_i1_i2_builtin_that_a_target_lacks_is_not_in_a_dictionary() {
     let map = levels_with_show("Show a, Show b", "(Map.singleton one x)");
