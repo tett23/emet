@@ -1,0 +1,7 @@
+import std::List
+
+numbers :: Int -> Int -> List Int -> List Int
+numbers n seed acc = n <= 0 ? acc : numbers (n - 1) (Integral.mod (seed * 1103515245 + 12345) 2147483648) (seed : acc)
+
+pub main :: Int
+main = List.length (List.sort (numbers 100000 1 []))

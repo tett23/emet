@@ -85,8 +85,8 @@ check_dispatch() {
     printf '%s\n' "$run" | grep -Fq 'docs_only=false'
 }
 
-# I5: besides ci-failure.yml, only the report job of budget-ci.yml can
-# write issues.
+# Emet ADR 0179 I3: besides ci-failure.yml, only the budget and comparison
+# report jobs can write issues.
 check_i5() {
   dir=$1
   writers=$(for f in "$dir"/*.yml; do
@@ -97,7 +97,8 @@ check_i5() {
     "$yq" '.jobs | to_entries | .[] | select(.value.permissions.issues == "write" or .value.permissions == "write-all") | .key' "$f" |
       sed "s|^|$base:|"
   done | sort)
-  [ "$writers" = budget-ci.yml:report ]
+  [ "$writers" = 'adr0177-comparison.yml:report
+budget-ci.yml:report' ]
 }
 
 failed=0
@@ -160,7 +161,7 @@ pass 'ADR 0083 I3: the only checkout is tett23/dotfiles at a 40-hex commit witho
 pass 'ADR 0083 and 0178 I4: fuzz passes fuzz and the other workflows scheduled' check_i4 "$real"
 pass 'ADR 0083 I4: a Formal run is reported with the kind scheduled' formal_kind_is_scheduled "$real"
 pass 'ADR 0178 I3: CI dispatch runs the full job matrix' check_dispatch "$real"
-pass 'ADR 0083 I5: only the report job of budget-ci.yml can write issues besides ci-failure.yml' check_i5 "$real"
+pass 'ADR 0179 I3: only the comparison and budget report jobs can write issues besides ci-failure.yml' check_i5 "$real"
 
 must_fail 'ADR 0083 I1: a new scheduled workflow that is not watched fails' check_i1 add_scheduled
 must_fail 'ADR 0083 I2: contents: write on the report job fails' check_i2 edit '.jobs.report.permissions.contents = "write"' ci-failure.yml
@@ -169,7 +170,7 @@ must_fail 'ADR 0083 I3: the dotfiles ref master fails' check_i3 edit "($checkout
 must_fail 'ADR 0083 I4: the kind fuzz for Formal fails' check_i4 edit "($report_steps | select(.if | test(\"Formal\")) | .run) = \"sh .ci-tools/bin/report-ci-failure --run \\\"\$RUN_ID\\\" fuzz\"" ci-failure.yml
 must_fail 'ADR 0178 I3: a CI without workflow_dispatch fails' check_dispatch edit 'del(.on.workflow_dispatch)' ci.yml
 must_fail 'ADR 0178 I3: an unwatched Budget CI fails' check_i1 edit '.on.workflow_run.workflows = ["Scheduled fuzzing", "Formal", "CI"]' ci-failure.yml
-must_fail 'ADR 0083 I5: a report-failure job left in formal.yml fails' check_i5 edit '.jobs.report-failure = {"runs-on": "ubuntu-24.04", "permissions": {"contents": "read", "issues": "write"}, "steps": [{"run": "true"}]}' formal.yml
-must_fail 'ADR 0083 I5: issues: write on the whole of fuzz-scheduled.yml fails' check_i5 edit '.permissions.issues = "write"' fuzz-scheduled.yml
+must_fail 'ADR 0179 I3: a report-failure job left in formal.yml fails' check_i5 edit '.jobs.report-failure = {"runs-on": "ubuntu-24.04", "permissions": {"contents": "read", "issues": "write"}, "steps": [{"run": "true"}]}' formal.yml
+must_fail 'ADR 0179 I3: issues: write on the whole of fuzz-scheduled.yml fails' check_i5 edit '.permissions.issues = "write"' fuzz-scheduled.yml
 
 exit "$failed"

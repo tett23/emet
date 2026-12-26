@@ -1,0 +1,5 @@
+count :: Int -> Int -> Int
+count n acc = n <= 0 ? acc : count (n - 1) (acc + (n == 500000 ? 1 : 0) + (n < 1000 ? 1 : 0))
+
+pub main :: Int
+main = count 1000000 0

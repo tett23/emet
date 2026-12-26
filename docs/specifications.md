@@ -1245,9 +1245,13 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   ジョブは、dotfiles を 40 桁のコミットに固定して `.ci-tools` にチェックアウトし、`Scheduled fuzzing` の実行では `bin/report-ci-failure --run <実行の番号> fuzz` を、`Formal`、`Budget CI`、`CI` の実行では `bin/report-ci-failure --run <実行の番号> scheduled` を動かす。
   このスクリプトは、実行の中で結論が `success`、`skipped`、`neutral` のどれでもないジョブごとに、Issue を作るか、同じ題の開いた Issue のうち番号の最も小さいものにコメントを足す。Issue は閉じない。
   Emet のリポジトリはチェックアウトせず、ビルド、テスト、`cargo` は動かさない。
-  見張られるワークフローは書き込みの権限を持たず、このワークフローのほかに `issues: write` を持つジョブは Budget CI の `report` だけである。
+  見張られるワークフローは書き込みの権限を持たず、このワークフローのほかに `issues: write` を持つジョブは Budget CI と Emet [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md) A2 の比較ワークフローの `report` だけである（[ADR 0179](adr/0179-report-comparison-instruction-benchmark-failures.md)）。
   Budget CI も、同じコミットの dotfiles を使う。
   `scripts/ci/test-ci-failure-workflow.sh` が、通常 CI の `rust-lint` のジョブで、これらの性質を確かめる。
+- **比較の命令数の一回限りの検査**：[比較ワークフロー](../.github/workflows/adr0177-comparison.yml) は `workflow_dispatch` で、Emet [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md) A2 の固定した変更前後を同じ macOS arm64 runner で計る。
+  計測ジョブは六つの処理を各 11 回ずつ交互に計り、揺れと許容幅を判定する。
+  未判定または超過なら、別の `report` ジョブが固定した dotfiles の `report-ci-failure bench 'ADR 0177 A2'` で `ci-failure` Issue に記録し、ワークフローも失敗する（[ADR 0179](adr/0179-report-comparison-instruction-benchmark-failures.md)）。
+  PR ごとや定期実行では、この比較を行わない。
 - **CI で確かめる受けいれ条件の扱い**：CI で確かめる受けいれ条件は、結果を待たずに ADR を採択し、満たさないことを Issue で追う（[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
   数の条件は予算の一覧の行にし、Budget CI の `bin/budget-check` が `budget-violation` の Issue で追う。[ADR 0057](adr/0057-move-fuzz-to-nightly-ci.md) の A3、[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md) の A4、[Emet ADR 0065](adr/0065-shorten-pr-ci-critical-path-jobs.md) の A8（いずれもクリティカルパスの第 95 百分位が 300 s 以下）は、予算の一覧の「プルリクエスト CI 所要時間」の行が追う。
   定期のワークフローのジョブの成否で決まる条件は、上の `ci-failure` の Issue で追う。
@@ -1364,5 +1368,6 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える](adr/0170-record-the-size-of-shared-haskell-values.md)（`accepted`）
 - [ADR 0175: wasm32-wasip1 で Haskell の出力を WASI に書く](adr/0175-write-haskell-output-through-wasi.md)（`accepted`）
 - [ADR 0176: peg-hs を HEAD（b4d5179）へ更新し、`emet check` のメモリーを減らす](adr/0176-sync-peg-hs-b4d5179.md)（`accepted-pending`）
-- [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted-pending`）
 - [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted-pending`）
+- [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted-pending`）
+- [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
