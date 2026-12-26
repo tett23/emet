@@ -567,6 +567,8 @@ fn summary(path: &str) -> String {
 /// dictionaries, except that an unused function whose callee has no code is gone (ADR 0144). A
 /// change to the lowering that is meant to change these functions replaces the table with the
 /// one that this test prints.
+/// `copies.emet.txt` is not named `.emet`, since other tests compare all `.emet` files under
+/// `tests/` with records of their own.
 #[test]
 fn adr0154_i4_a5_other_programs_unchanged() {
     const EXPECTED: &str = include_str!("fixtures/adr0154/functions.tsv");
