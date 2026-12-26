@@ -132,7 +132,6 @@ pub(super) fn entry_uses_only_wasi_host_effects(module: &FrontendCoreModule) -> 
         let import_module = he.import_module.as_deref().unwrap_or("golem_host");
         let import_name = he.import_name.as_deref().unwrap_or(op);
         import_module == "golem_host"
-            && import_name.starts_with("rt_")
             && (he.metered || !WASI_OPS.contains(&(import_name, he.params.len())))
     };
     let graph = CallGraph::new(module);
