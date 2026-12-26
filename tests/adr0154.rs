@@ -619,7 +619,7 @@ fn adr0154_i5_builtin_in_a_dictionary_shows_the_type_variable() {
             ("tree", res) => assert_eq!(res, Ok(1)),
             ("vm", Err(e)) => assert!(e.contains("E02102"), "{e}"),
             (_, Err(e)) => {
-                let message = "`show` for `Map Int item` is not supported on this target";
+                let message = "`show` for `(Map Int) item` is not supported on this target";
                 assert!(
                     e.contains("E09008") && e.contains(message),
                     "{backend}: {e}"
