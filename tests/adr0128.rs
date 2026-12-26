@@ -10,7 +10,7 @@ use std::time::Instant;
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use wasmtime::wasmtime;
 
-const EXPECTED_MIMOID_REV: &str = "cf3770237104445c85b99651a9b9874612c142fd";
+const EXPECTED_MIMOID_REV: &str = "fb775e01a6c0bed3d04fa6cf4c68834269005757";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
