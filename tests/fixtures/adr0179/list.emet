@@ -1,0 +1,8 @@
+build :: Int -> List Int -> List Int
+build n acc = n <= 0 ? acc : build (n - 1) (n : acc)
+
+repeat :: Int -> List Int -> List Int -> Int -> Int
+repeat k xs ys acc = k <= 0 ? acc : repeat (k - 1) xs ys (acc + (xs == ys ? 1 : 2))
+
+pub main :: Int
+main = repeat 5 (build 999999 [1]) (build 999999 [2]) 0

@@ -1,6 +1,6 @@
 # ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する
 
-Status: proposed {"depends":["docs/adr/0083-report-scheduled-ci-failures-in-issues.md","docs/adr/0177-judge-comparison-cost-by-instructions.md"]}
+Status: accepted {"depends":["docs/adr/0083-report-scheduled-ci-failures-in-issues.md","docs/adr/0177-judge-comparison-cost-by-instructions.md"]}
 
 ## 文脈
 

@@ -164,6 +164,8 @@ WASI コア検査は単独の Rust テストバイナリで実行し、LSP の�
 
 Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
 
+一回限りの[Emet ADR 0177 比較ワークフロー](.github/workflows/adr0177-comparison.yml)は、macOS で命令数を計り、失敗または未判定を `ci-failure` Issue に記録する（[Emet ADR 0179](docs/adr/0179-report-comparison-instruction-benchmark-failures.md)）。
+
 Docs ワークフローは文書と ADR を検査する。
 Formal CI は文書限定でないプルリクエストと夜間実行で Lean 4 の証明と TLC のモデルを検査する。
 定期ファジングは毎日 03:23 JST に隔離された `fuzz/` ワークスペースの全 14 ターゲットをビルドして実行する。

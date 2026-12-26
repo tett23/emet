@@ -1,0 +1,129 @@
+name: ADR 0177 comparison
+
+on:
+  workflow_dispatch:
+    inputs:
+      before_sha:
+        description: Emet revision before the comparison change
+        required: true
+        default: 2815a9e44e462f73a5f7104573fb71adf1ec9137
+      after_sha:
+        description: Emet revision after the comparison change
+        required: true
+        default: 8b2cac6ac7d2ea90b4edeb7797d1eb782c590b64
+
+permissions: {}
+
+jobs:
+  measure:
+    runs-on: macos-15
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - name: Validate the fixed revisions
+        env:
+          BEFORE_SHA: ${{ inputs.before_sha }}
+          AFTER_SHA: ${{ inputs.after_sha }}
+        run: |
+          set -eu
+          test "$BEFORE_SHA" = 2815a9e44e462f73a5f7104573fb71adf1ec9137
+          test "$AFTER_SHA" = 8b2cac6ac7d2ea90b4edeb7797d1eb782c590b64
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: current
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.before_sha }}
+          path: before
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.after_sha }}
+          path: after
+          persist-credentials: false
+      - name: Check out the exact revisions
+        env:
+          BEFORE_SHA: ${{ inputs.before_sha }}
+          AFTER_SHA: ${{ inputs.after_sha }}
+        run: |
+          set -eu
+          test "$(git -C before rev-parse HEAD)" = "$BEFORE_SHA"
+          test "$(git -C after rev-parse HEAD)" = "$AFTER_SHA"
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/emet-peg-hs
+          key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('current/scripts/setup-peg-hs.sh', 'current/scripts/ci/peg-hs-env.sh') }}
+      - name: Set up the pinned peg-hs
+        run: sh current/scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
+      - name: Build both revisions and the native programs
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/before" "$RUNNER_TEMP/after"
+          for revision in before after; do
+            mkdir -p "$revision/examples"
+            cp current/scripts/bench/adr0179-a6run.rs "$revision/examples/a6run.rs"
+            (cd "$revision" && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$RUNNER_TEMP/$revision-target" cargo +stable build --release --locked --bin emet --example a6run)
+            cp "$RUNNER_TEMP/$revision-target/release/examples/a6run" "$RUNNER_TEMP/$revision/a6run"
+            for case_name in loop list; do
+              "$RUNNER_TEMP/$revision-target/release/emet" build "current/tests/fixtures/adr0179/$case_name.emet" --emit exe -o "$RUNNER_TEMP/$revision/$case_name.native"
+            done
+          done
+      - name: Measure and judge Emet ADR 0177 A2
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/adr0177-results"
+          if ! sh current/scripts/bench/adr0179-a2.sh \
+            "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" \
+            current/tests/fixtures/adr0179 "$RUNNER_TEMP/adr0177-results"; then
+            if ! test -s "$RUNNER_TEMP/adr0177-results/failures.txt"; then
+              printf '%s\n' 'Emet ADR 0177 A2: 計測が完了せず未判定' > "$RUNNER_TEMP/adr0177-results/failures.txt"
+            fi
+          fi
+          if test -f "$RUNNER_TEMP/adr0177-results/summary.tsv"; then
+            cat "$RUNNER_TEMP/adr0177-results/summary.tsv" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: adr0177-comparison-results
+          path: ${{ runner.temp }}/adr0177-results
+          if-no-files-found: warn
+
+  report:
+    needs: measure
+    if: ${{ always() && !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: tett23/dotfiles
+          ref: 2bc52d88df74860db527b4cfb72a0356d15704e6
+          path: .ci-tools
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        continue-on-error: true
+        with:
+          name: adr0177-comparison-results
+          path: ${{ runner.temp }}/adr0177-results
+      - name: Report failed or inconclusive comparisons
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          MEASURE_RESULT: ${{ needs.measure.result }}
+        run: |
+          set -eu
+          mkdir -p "$RUNNER_TEMP/adr0177-results"
+          failures="$RUNNER_TEMP/adr0177-results/failures.txt"
+          if ! test -f "$failures"; then
+            printf 'Emet ADR 0177 A2: 計測ジョブ %s、未判定\n' "$MEASURE_RESULT" > "$failures"
+          fi
+          sh .ci-tools/bin/report-ci-failure bench 'ADR 0177 A2' "$failures"
+          if grep -q '[^[:space:]]' "$failures"; then
+            exit 1
+          fi
