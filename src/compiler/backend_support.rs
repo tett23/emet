@@ -102,7 +102,7 @@ impl CallGraph {
     }
 }
 
-/// Whether every host effect reached from `main` has the standalone WASI implementation.
+/// Whether every host effect reached from an executable entry has a WASI implementation.
 /// Unrecognized operations keep the caller-supplied `golem_host` contract.
 pub(super) fn entry_uses_only_wasi_host_effects(module: &FrontendCoreModule) -> bool {
     if module.host_effects.is_empty() {
@@ -138,7 +138,13 @@ pub(super) fn entry_uses_only_wasi_host_effects(module: &FrontendCoreModule) -> 
     let functions: BTreeMap<&str, _> = module.funcs.iter().map(|f| (f.name.as_str(), f)).collect();
     functions.contains_key("main")
         && graph
-            .reachable(std::iter::once("main"))
+            .reachable(
+                module
+                    .funcs
+                    .iter()
+                    .filter(|f| f.is_pub || f.name == "main")
+                    .map(|f| f.name.as_str()),
+            )
             .into_iter()
             .all(|name| {
                 functions.get(name).is_some_and(|f| {

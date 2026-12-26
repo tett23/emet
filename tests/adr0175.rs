@@ -162,3 +162,37 @@ fn adr0175_i1_i3_haskell_stdin_to_stdout() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     assert_eq!(out.stdout, b"hello\n0\n");
 }
+
+#[test]
+fn adr0175_i2_unused_public_unsupported_effect_retains_import() {
+    use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
+    let project = Project::new(
+        &[(
+            "Extra.hs",
+            "module Extra (unused) where\nimport Control.Concurrent (forkIO)\nimport System.IO.Unsafe (unsafePerformIO)\nunused :: Int\nunused = unsafePerformIO (forkIO (pure ()) >> pure 1)\n",
+        )],
+        "import std::Haskell\nimport h::{unused}\npub unusedFn :: Int\nunusedFn = Haskell.toInt unused\npub main :: Int\nmain = 42\n",
+    );
+    let cfg = BuildConfig {
+        target: TargetTriple::Wasm32WasiP1,
+        emit: EmitKind::Auto,
+        ..BuildConfig::default()
+    };
+    let art =
+        compile_package_to_artifacts(project.root(), &cfg).expect("compile unused public effect");
+    assert!(
+        art.wasm
+            .windows(b"golem_host".len())
+            .any(|w| w == b"golem_host")
+    );
+    assert!(
+        art.wasm
+            .windows(b"rt_thread_fork".len())
+            .any(|w| w == b"rt_thread_fork")
+    );
+    assert!(
+        art.wasm
+            .windows(b"unusedFn".len())
+            .any(|w| w == b"unusedFn")
+    );
+}

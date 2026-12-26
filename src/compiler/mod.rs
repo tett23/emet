@@ -1148,11 +1148,18 @@ pub fn run_build_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn W
                     &art.binary,
                     &mimoid_options_for_entry(&cfg, &art.frontend),
                 )
-            } else {
+            } else if cfg.target == TargetTriple::Wasm32WasiP1
+                && matches!(cfg.emit, EmitKind::Auto | EmitKind::Exe | EmitKind::Wasm)
+            {
                 let linked =
                     mimoid::link_mcore_binaries(&all_mcor_slices).map_err(map_mimoid_error)?;
                 let module = mcore_ir::FrontendCoreModule::from_binary_bytes(&linked)?;
                 compile_mcore_bytes_with_mimoid(&linked, &mimoid_options_for_entry(&cfg, &module))
+            } else {
+                link_mcore_binaries_with_mimoid(
+                    &all_mcor_slices,
+                    &mimoid_options_from_build_config(&cfg),
+                )
             }
         },
     );
