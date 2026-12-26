@@ -162,7 +162,7 @@ git config core.hooksPath .githooks
 WASI コア検査は単独の Rust テストバイナリで実行し、LSP の予算はリリースバイナリで検査する。
 ネイティブ CI は静的 `musl`、`wasm32-wasip1` の `libemet.a`、および Windows（`x86_64-pc-windows-gnu` の `libemet.a` と `x86_64-pc-windows-msvc` の `emet.lib`）のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
-Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
+Budget CI は、LSP の応答中央値 16 ms、PR CI の第 95 百分位 300 s、および `emet check` の最大常駐メモリー 1,000,000,000 バイトの予算に対して収集、計測、報告を行い、毎日実行する。手動起動した CI は全試験を動かし、失敗したジョブは Issue に報告する（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[CI 失敗の報告ワークフロー](.github/workflows/ci-failure.yml)、[docs/budgets.md](docs/budgets.md)）。
 
 一回限りの[Emet ADR 0177 比較ワークフロー](.github/workflows/adr0177-comparison.yml)は、macOS で命令数を計り、失敗または未判定を `ci-failure` Issue に記録する（[Emet ADR 0179](docs/adr/0179-report-comparison-instruction-benchmark-failures.md)）。
 

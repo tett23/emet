@@ -1196,6 +1196,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   第 2 引数に `syntax-error` を渡すと、102 行目に構文エラーを一つ入れた `tests/fixtures/lsp_bench_202_syntax_error.txt` を計測する（[Emet ADR 0072](adr/0072-reuse-parses-of-top-level-declarations-in-the-language-server.md) A2）。
 - PR CI の予算は、成功した非文書変更の初回試行直近 20 件のクリティカルパスの第 95 百分位で `300` s 以下とする。
   クリティカルパスは `classify` の所要時間と、実行された後続ジョブのうち最長の所要時間の合計とする（[ADR 0030](adr/0030-lsp-and-ci-performance-budgets.md)、[ADR 0053](adr/0053-split-pr-ci-rust-jobs.md)）。
+- 固定版の `libpeghs` で 1600 段のプログラムを `emet check` するときの最大常駐メモリーは、スタックを 8176 KiB にして 1,000,000,000 バイト以下とする。`scripts/bench/check-memory.sh` が値をバイトで測る（[ADR 0176](adr/0176-sync-peg-hs-b4d5179.md)、[ADR 0178](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)）。
 - [CI ワークフロー](../.github/workflows/ci.yml) は `rust-lint`、`rust-test`、二つの `rust-integration`、二つの WASI ジョブ、二つの `rust-stdlib`、`rust-lsp-budget`、`rust-musl`、`rust-windows` を `classify` の後で並列実行する。
   `rust-windows` は `windows-latest` 上で `peg-hs` CLI を準備したうえで、`x86_64-pc-windows-msvc` と `x86_64-pc-windows-gnu` の `clippy`、`staticlib`（`emet.lib` と `libemet.a`）生成、`cargo test --locked --lib` 全件、および `adr0097` と `adr0105` の結合テストを実行する（[ADR 0097](adr/0097-support-windows-native-staticlib-and-ci.md)、[ADR 0105](adr/0105-windows-native-and-slash-import-paths.md)）。
   結合テストのターゲットは Cargo メタデータから取得する。
@@ -1236,12 +1237,12 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   模擬 CI 履歴（`count: 20`、`p95: 300`）では計測結果の構造を検査し、値が違うときも失敗する（[ADR 0060](adr/0060-remove-redundant-host-builds-from-ci.md)、[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
   PR CI の結合テストは LSP の応答時間を上限と比べない。
   予算の超過を `budget-violation` Issue にするのは Budget CI だけで、[CI ワークフロー](../.github/workflows/ci.yml) は `issues: write` の権限を持たない（[Emet ADR 0073](adr/0073-report-lsp-budget-overruns-without-failing-ci.md)）。
-- **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。
-- **定期のワークフローの失敗の報告**：[報告のワークフロー](../.github/workflows/ci-failure.yml) は、定期のワークフローの失敗したジョブを、ラベル `ci-failure` の Issue にする（[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
-  このワークフローは、`on.workflow_run` で、`on.schedule` を持つすべてのワークフロー（`Scheduled fuzzing` と `Formal`）の完了を受ける。
+- **3 段分離の予算監視ワークフロー**：[Budget CI ワークフロー](../.github/workflows/budget-ci.yml) は `CI` の `workflow_run` 完了後、毎日、および `workflow_dispatch` 時に、`collect`（`actions: read`、`scripts/ci/ci-latency.sh collect`）、`measure`（トークン非保持および `persist-credentials: false` で `bin/budget-check --measure-to`）、および `report`（対象リポジトリ非チェックアウトかつ `issues: write` で `bin/budget-check --report-from`）の 3 段で `budget-violation` Issue を追跡する。日次と手動起動では CI 履歴が 0 件でもメモリーの計測を続ける（[ADR 0178](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)）。
+- **定期のワークフローの失敗の報告**：[報告のワークフロー](../.github/workflows/ci-failure.yml) は、定期または手動で起動したワークフローの失敗したジョブを、ラベル `ci-failure` の Issue にする（[ADR 0083](adr/0083-report-scheduled-ci-failures-in-issues.md)、[ADR 0178](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)、[dotfiles ADR 0166](https://github.com/tett23/dotfiles/blob/master/docs/adr/0166-accept-adrs-with-measured-conditions.md)）。
+  このワークフローは、`on.workflow_run` で、`on.schedule` を持つすべてのワークフロー（`Scheduled fuzzing`、`Formal`、`Budget CI`）と手動起動した `CI` の完了を受ける。
   動くのは、見張るワークフローの実行が `main` の上の `schedule` か `workflow_dispatch` の実行で、結論が `cancelled` でないときだけである。プルリクエストの `Formal` の実行は報告しない。
   ジョブの権限は `actions: read`、`contents: read`、`issues: write` だけで、打ち切りは 5 分である。
-  ジョブは、dotfiles を 40 桁のコミットに固定して `.ci-tools` にチェックアウトし、`Scheduled fuzzing` の実行では `bin/report-ci-failure --run <実行の番号> fuzz` を、`Formal` の実行では `bin/report-ci-failure --run <実行の番号> scheduled` を動かす。
+  ジョブは、dotfiles を 40 桁のコミットに固定して `.ci-tools` にチェックアウトし、`Scheduled fuzzing` の実行では `bin/report-ci-failure --run <実行の番号> fuzz` を、`Formal`、`Budget CI`、`CI` の実行では `bin/report-ci-failure --run <実行の番号> scheduled` を動かす。
   このスクリプトは、実行の中で結論が `success`、`skipped`、`neutral` のどれでもないジョブごとに、Issue を作るか、同じ題の開いた Issue のうち番号の最も小さいものにコメントを足す。Issue は閉じない。
   Emet のリポジトリはチェックアウトせず、ビルド、テスト、`cargo` は動かさない。
   見張られるワークフローは書き込みの権限を持たず、このワークフローのほかに `issues: write` を持つジョブは Budget CI と Emet [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md) A2 の比較ワークフローの `report` だけである（[ADR 0179](adr/0179-report-comparison-instruction-benchmark-failures.md)）。
@@ -1368,4 +1369,5 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0175: wasm32-wasip1 で Haskell の出力を WASI に書く](adr/0175-write-haskell-output-through-wasi.md)（`accepted`）
 - [ADR 0176: peg-hs を HEAD（b4d5179）へ更新し、`emet check` のメモリーを減らす](adr/0176-sync-peg-hs-b4d5179.md)（`accepted-pending`）
 - [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted-pending`）
+- [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted-pending`）
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）

@@ -1,11 +1,11 @@
 name: CI failure
 
-# Report the failed jobs of every scheduled workflow in ci-failure issues
+# Report failed jobs of scheduled and manually started workflows in ci-failure issues
 # (docs/adr/0083, dotfiles ADR 0166). Only the pinned dotfiles script runs
 # here: Emet is not checked out, built or tested.
 on:
   workflow_run:
-    workflows: [Scheduled fuzzing, Formal]
+    workflows: [Scheduled fuzzing, Formal, Budget CI, CI]
     types: [completed]
 
 permissions: {}
@@ -38,6 +38,20 @@ jobs:
         run: sh .ci-tools/bin/report-ci-failure --run "$RUN_ID" fuzz
       - name: Report the failed formal verification jobs
         if: ${{ github.event.workflow_run.name == 'Formal' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: sh .ci-tools/bin/report-ci-failure --run "$RUN_ID" scheduled
+      - name: Report the failed CI jobs
+        if: ${{ github.event.workflow_run.name == 'CI' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: sh .ci-tools/bin/report-ci-failure --run "$RUN_ID" scheduled
+      - name: Report the failed budget jobs
+        if: ${{ github.event.workflow_run.name == 'Budget CI' }}
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

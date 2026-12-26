@@ -155,7 +155,7 @@ Native CI runs lint checks, unit tests, two integration test shards, the two WAS
 The WASI core checks use a standalone Rust test runner, and the LSP budget checks run against a release binary.
 Native CI also verifies the static musl build, the `wasm32-wasip1` `libemet.a` build, and the Windows `x86_64-pc-windows-gnu` (`libemet.a`) and `x86_64-pc-windows-msvc` (`emet.lib`) `staticlib` builds. ([CI workflow](.github/workflows/ci.yml))
 
-Budget CI collects, measures, and reports the 16 ms LSP median and 300 s PR CI P95 budgets. ([Budget CI workflow](.github/workflows/budget-ci.yml), [docs/budgets.md](docs/budgets.md))
+Budget CI collects, measures, and reports the 16 ms LSP median, 300 s PR CI P95, and 1,000,000,000 byte `emet check` memory budgets. It also runs daily. A manually dispatched CI run executes all tests, and failed jobs are reported in Issues. ([Budget CI workflow](.github/workflows/budget-ci.yml), [CI failure workflow](.github/workflows/ci-failure.yml), [docs/budgets.md](docs/budgets.md))
 
 The [comparison workflow](.github/workflows/adr0177-comparison.yml) measures instruction counts for [Emet ADR 0177](docs/adr/0177-judge-comparison-cost-by-instructions.md) once on macOS and reports failed or inconclusive comparisons in a `ci-failure` issue ([Emet ADR 0179](docs/adr/0179-report-comparison-instruction-benchmark-failures.md)).
 

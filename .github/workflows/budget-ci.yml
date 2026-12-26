@@ -5,6 +5,8 @@ on:
     workflows: [CI]
     types: [completed]
   workflow_dispatch:
+  schedule:
+    - cron: '37 4 * * *'
 
 permissions: {}
 
@@ -14,7 +16,7 @@ concurrency:
 
 jobs:
   collect:
-    if: ${{ github.event_name == 'workflow_dispatch' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled') }}
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event_name == 'schedule' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion != 'cancelled') }}
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -78,11 +80,12 @@ jobs:
       - name: Summarize CI latency and measure budgets without tokens
         id: measure
         env:
+          EVENT_NAME: ${{ github.event_name }}
           EMET_CI_LATENCY_RECORDS: ${{ runner.temp }}/ci-latency.json
           EMET_BIN: ${{ github.workspace }}/target/release/emet
         run: |
           sh scripts/ci/ci-latency.sh summary "$EMET_CI_LATENCY_RECORDS" >> "$GITHUB_STEP_SUMMARY"
-          if jq -e '.count >= 1' "$EMET_CI_LATENCY_RECORDS" > /dev/null; then
+          if [ "$EVENT_NAME" = schedule ] || [ "$EVENT_NAME" = workflow_dispatch ] || jq -e '.count >= 1' "$EMET_CI_LATENCY_RECORDS" > /dev/null; then
             sh .budget-tools/bin/budget-check --measure-to "$RUNNER_TEMP/budget-results"
             echo 'ready=true' >> "$GITHUB_OUTPUT"
           fi

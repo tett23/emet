@@ -32,6 +32,7 @@ LC_ALL=C awk -F "$(printf '\037')" '
         mock_ci = "sh scripts/ci/ci-latency.sh p95"
         skip_budget = "sh scripts/ci/test-skip-count.sh"
         parse_count = "sh scripts/bench/check-parse-count.sh"
+        check_memory = "sh scripts/bench/check-memory.sh"
     }
     function fail(message) {
         print "validate-budgets: " message > "/dev/stderr"
@@ -65,6 +66,13 @@ LC_ALL=C awk -F "$(printf '\037')" '
                 if ($5 != "2" || $8 + 0 > 2) {
                     fail("emet check parse count must be at most 2, got: " $8)
                 }
+            } else if (command == check_memory) {
+                if ($5 != "1000000000") {
+                    fail("1600-call memory limit = " $5 " (expected 1000000000 bytes)")
+                } else if ($8 + 0 > 1000000000) {
+                    # Budget CI records the violation as an issue (Emet ADR 0178).
+                    printf "::warning::check memory budget exceeded: %s bytes (limit %s bytes)\n", $8, $5
+                }
             } else if (index(command, "sh scripts/bench/numeric-insns.sh ") == 1) {
                 # Like the LSP budgets, overruns warn without failing (Emet ADR 0158).
                 if ($8 + 0 > $5 + 0) {
@@ -83,6 +91,7 @@ LC_ALL=C awk -F "$(printf '\037')" '
         if (seen[mock_ci] != 1) fail("expected one simulated CI measurement")
         if (seen[skip_budget] != 1) fail("expected one skipped test count measurement")
         if (seen[parse_count] != 1) fail("expected one emet check parse count measurement")
+        if (seen[check_memory] != 1) fail("expected one 1600-call memory measurement")
         exit failed
     }
 ' "$tmp/result"
