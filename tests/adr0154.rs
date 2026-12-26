@@ -591,16 +591,16 @@ fn adr0154_i4_a5_other_programs_unchanged() {
 /// the function, not with a number of the compiler.
 #[test]
 fn adr0154_i5_builtin_in_a_dictionary_shows_the_type_variable() {
-    let decls = "f :: Show item => Int -> item -> String\n\
-                 f n x = n <= 0 ? show x : f (n - 1) [x]";
-    let src = program(decls, "int (f 3 one == \"[[[1]]]\")");
+    let decls = "import std::Map\n\n\
+                 f :: Show item => Int -> item -> String\n\
+                 f n x = n <= 0 ? show x : f (n - 1) (Map.singleton one x)";
+    let src = program(decls, "int (f 3 one == \"Map 1\")");
     for (backend, res) in backends::results("show", &src) {
         match (backend, res) {
             ("tree", res) => assert_eq!(res, Ok(1)),
-            // Emet ADR 0156 gives the VM the body of Show (List item).
-            ("vm", res) => assert_eq!(res, Ok(1)),
+            ("vm", Err(e)) => assert!(e.contains("E02102"), "{e}"),
             (_, Err(e)) => {
-                let message = "`show` for `List item` is not supported on this target";
+                let message = "`show` for `Map Int item` is not supported on this target";
                 assert!(
                     e.contains("E09008") && e.contains(message),
                     "{backend}: {e}"
