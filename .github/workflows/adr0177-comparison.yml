@@ -67,7 +67,7 @@ jobs:
             (cd "$revision" && CARGO_INCREMENTAL=0 CARGO_TARGET_DIR="$RUNNER_TEMP/$revision-target" cargo +stable build --release --locked --bin emet --example a6run)
             cp "$RUNNER_TEMP/$revision-target/release/examples/a6run" "$RUNNER_TEMP/$revision/a6run"
             for case_name in loop list; do
-              "$RUNNER_TEMP/$revision-target/release/emet" build "current/tests/fixtures/adr0179/$case_name.emet" --emit exe -o "$RUNNER_TEMP/$revision/$case_name.native"
+              "$RUNNER_TEMP/$revision-target/release/emet" build "current/scripts/bench/fixtures/adr0179/$case_name.emet" --emit exe -o "$RUNNER_TEMP/$revision/$case_name.native"
             done
           done
       - name: Measure and judge Emet ADR 0177 A2
@@ -76,7 +76,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/adr0177-results"
           if ! sh current/scripts/bench/adr0179-a2.sh \
             "$RUNNER_TEMP/before" "$RUNNER_TEMP/after" \
-            current/tests/fixtures/adr0179 "$RUNNER_TEMP/adr0177-results"; then
+            current/scripts/bench/fixtures/adr0179 "$RUNNER_TEMP/adr0177-results"; then
             if ! test -s "$RUNNER_TEMP/adr0177-results/failures.txt"; then
               printf '%s\n' 'Emet ADR 0177 A2: 計測が完了せず未判定' > "$RUNNER_TEMP/adr0177-results/failures.txt"
             fi

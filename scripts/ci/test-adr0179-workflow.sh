@@ -24,6 +24,6 @@ checkouts='.jobs.report.steps[] | select(.uses != null and (.uses | test("^actio
 "$yq" '.jobs.report.steps[] | select(.run != null) | .run' "$workflow" |
     grep -qF "report-ci-failure bench 'ADR 0177 A2'"
 ! "$yq" '.jobs.report.steps[] | select(.run != null) | .run' "$workflow" |
-    grep -Eq 'cargo|rustc|a6run|tests/fixtures'
+    grep -Eq 'cargo|rustc|a6run|scripts/bench/fixtures'
 "$yq" '.jobs.report.steps[] | select(.run != null) | .run' "$workflow" | grep -qF 'exit 1'
 printf '%s\n' 'ok: ADR 0179 I1, I3, I4: fixed comparison and isolated reporter'
