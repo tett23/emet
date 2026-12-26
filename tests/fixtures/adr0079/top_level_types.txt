@@ -1625,6 +1625,20 @@ stdlib/Alternative.emet	optional	Alternative f => (f a) -> (f Maybe a)
 stdlib/Applicative.emet	pureMaybe	a -> Maybe a
 stdlib/Applicative.emet	unless	Applicative f => Bool -> (f Unit) -> (f Unit)
 stdlib/Applicative.emet	when	Applicative f => Bool -> (f Unit) -> (f Unit)
+stdlib/Array.emet	accumArray	Ix i => (e -> (a -> e)) -> e -> (i, i) -> List (i, a) -> Maybe ((Array i) e)
+stdlib/Array.emet	array	Ix i => (i, i) -> List (i, e) -> Maybe ((Array i) e)
+stdlib/Array.emet	assocs	Ix i => ((Array i) e) -> List (i, e)
+stdlib/Array.emet	at	Ix i => ((Array i) e) -> i -> Maybe e
+stdlib/Array.emet	bounds	((Array i) e) -> (i, i)
+stdlib/Array.emet	denseAt	(DenseArray a) -> Int -> Maybe a
+stdlib/Array.emet	denseFromList	List a -> (DenseArray a)
+stdlib/Array.emet	denseLength	(DenseArray a) -> Int
+stdlib/Array.emet	denseSlice	Int -> Int -> (DenseArray a) -> (DenseArray a)
+stdlib/Array.emet	denseToList	(DenseArray a) -> List a
+stdlib/Array.emet	elems	((Array i) e) -> List e
+stdlib/Array.emet	indices	Ix i => ((Array i) e) -> List i
+stdlib/Array.emet	ixmap	(Ix i, Ix j) => (i, i) -> (i -> j) -> ((Array j) e) -> Maybe ((Array i) e)
+stdlib/Array.emet	listArray	Ix i => (i, i) -> List e -> Maybe ((Array i) e)
 stdlib/Arrow.emet	runKleisli	(((Kleisli m) a) b) -> a -> (m b)
 stdlib/Bits.emet	bitAnd	Int -> Int -> Int
 stdlib/Bits.emet	bitNot	Int -> Int
@@ -2021,6 +2035,16 @@ stdlib/Monad.emet	kleisli	Monad m => (a -> <|e> (m b)) -> (b -> <|e> (m c)) -> a
 stdlib/Monad.emet	replicateM	Monad m => Int -> (m a) -> (m List a)
 stdlib/MonadFail.emet	failMaybe	String -> Maybe a
 stdlib/MonadPlus.emet	msum	(Foldable t, MonadPlus m) => (t (m a)) -> (m a)
+stdlib/Mut.emet	boundsMutArray	((MutArray i) e) -> <Mut> (i, i)
+stdlib/Mut.emet	freezeMutArray	((MutArray i) e) -> <Mut> ((Array i) e)
+stdlib/Mut.emet	modifyMutRef	(MutRef a) -> (a -> a) -> <Mut> Unit
+stdlib/Mut.emet	newMutArray	Ix i => (i, i) -> e -> <Mut> ((MutArray i) e)
+stdlib/Mut.emet	newMutRef	a -> <Mut> (MutRef a)
+stdlib/Mut.emet	readMutArray	Ix i => ((MutArray i) e) -> i -> <Mut> Maybe e
+stdlib/Mut.emet	readMutRef	(MutRef a) -> <Mut> a
+stdlib/Mut.emet	runMut	(Unit -> <Mut | e> a) -> <|e> a
+stdlib/Mut.emet	writeMutArray	Ix i => ((MutArray i) e) -> i -> e -> <Mut> Bool
+stdlib/Mut.emet	writeMutRef	(MutRef a) -> a -> <Mut> Unit
 stdlib/Num.emet	subtract	Num a => a -> a -> a
 stdlib/Prelude.emet	even	Int -> Bool
 stdlib/Prelude.emet	not	Bool -> Bool
@@ -2041,6 +2065,17 @@ stdlib/Ratio.emet	sub	Rat -> Rat -> Rat
 stdlib/Ratio.emet	truncate	Rat -> Int
 stdlib/Read.emet	readInt	String -> Maybe Int
 stdlib/Read.emet	readMaybe	Read a => String -> Maybe a
+stdlib/ST.emet	boundsSTArray	(((STArray s) i) e) -> <(ST s)> (i, i)
+stdlib/ST.emet	freeze	(((STArray s) i) e) -> <(ST s)> ((Array i) e)
+stdlib/ST.emet	modifySTRef	((STRef s) a) -> (a -> a) -> <(ST s)> Unit
+stdlib/ST.emet	newSTArray	Ix i => (i, i) -> e -> <(ST s)> (((STArray s) i) e)
+stdlib/ST.emet	newSTRef	a -> <(ST s)> ((STRef s) a)
+stdlib/ST.emet	readSTArray	Ix i => (((STArray s) i) e) -> i -> <(ST s)> Maybe e
+stdlib/ST.emet	readSTRef	((STRef s) a) -> <(ST s)> a
+stdlib/ST.emet	runST	(forall s. (Unit -> <(ST s) | e> a)) -> <|e> a
+stdlib/ST.emet	thaw	((Array i) e) -> <(ST s)> (((STArray s) i) e)
+stdlib/ST.emet	writeSTArray	Ix i => (((STArray s) i) e) -> i -> e -> <(ST s)> Bool
+stdlib/ST.emet	writeSTRef	((STRef s) a) -> a -> <(ST s)> Unit
 stdlib/Sequence.emet	adjust	(a -> a) -> Int -> (Seq a) -> (Seq a)
 stdlib/Sequence.emet	append	(Seq a) -> (Seq a) -> (Seq a)
 stdlib/Sequence.emet	balance	a -> (Seq a) -> (Seq a) -> (Seq a)
@@ -2265,6 +2300,7 @@ stdlib/Text.emet	unsnoc	Text -> Maybe (Text, Char)
 stdlib/Text.emet	unwords	List Text -> Text
 stdlib/Text.emet	words	Text -> List Text
 stdlib/Traversable.emet	for	(Traversable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f (t b))
+stdlib/Traversable.emet	forBody	(Traversable t, Applicative f) => (t a) -> (a -> <|e> (f b)) -> <|e> (f (t b))
 stdlib/Traversable.emet	mapM	(Traversable t, Monad m) => (a -> <|e> (m b)) -> (t a) -> <|e> (m (t b))
 stdlib/Traversable.emet	mapMaybe	(a -> <|e> b) -> Maybe a -> <|e> Maybe b
 stdlib/Traversable.emet	sequence	(Traversable t, Monad m) => (t (m a)) -> (m (t a))
@@ -2350,3 +2386,27 @@ stdlib/Word.emet	wrappingSub16	Word16 -> Word16 -> Word16
 stdlib/Word.emet	wrappingSub32	Word32 -> Word32 -> Word32
 stdlib/Word.emet	wrappingSub64	Word64 -> Word64 -> Word64
 stdlib/Word.emet	wrappingSub8	Word8 -> Word8 -> Word8
+stdlib/builtin.emet	enclose	Show a => a -> String -> String
+stdlib/builtin.emet	escape	Char -> Int -> String
+stdlib/builtin.emet	gaps	String
+stdlib/builtin.emet	hex	Int -> Int -> Bool -> List Int -> String
+stdlib/builtin.emet	hexDigit	Int -> String
+stdlib/builtin.emet	inString	Char -> String
+stdlib/builtin.emet	isPrinted	Int -> Bool
+stdlib/builtin.emet	isPrintedAfter	Int -> Int -> Bool -> Int -> List Char -> Bool
+stdlib/builtin.emet	isPrintedNext	Int -> Int -> Bool -> Int -> Int -> List Char -> Bool
+stdlib/builtin.emet	newMutSlots	(i, i) -> Int -> e -> <Mut> ((MutArray i) e)
+stdlib/builtin.emet	newSTSlots	(i, i) -> Int -> e -> <(ST s)> (((STArray s) i) e)
+stdlib/builtin.emet	positions	Int -> (Int, Int)
+stdlib/builtin.emet	quoteChar	Char -> String
+stdlib/builtin.emet	quoteString	String -> String
+stdlib/builtin.emet	readMutSlot	((MutArray i) e) -> Int -> <Mut> Maybe e
+stdlib/builtin.emet	readSTSlot	(((STArray s) i) e) -> Int -> <(ST s)> Maybe e
+stdlib/builtin.emet	rebound	(i, i) -> ((Array Int) e) -> ((Array i) e)
+stdlib/builtin.emet	refill	(t a) -> List b -> (t b)
+stdlib/builtin.emet	showField	Show a => a -> String
+stdlib/builtin.emet	slots	((Array i) e) -> ((Array Int) e)
+stdlib/builtin.emet	told	(Unit -> <(Writer w) | e> a) -> <|e> (a, List w)
+stdlib/builtin.emet	toldAgain	(Unit -> <(Writer w) | e> a) -> <(Writer w) | e> (a, List w)
+stdlib/builtin.emet	writeMutSlot	((MutArray i) e) -> Int -> e -> <Mut> Bool
+stdlib/builtin.emet	writeSTSlot	(((STArray s) i) e) -> Int -> e -> <(ST s)> Bool

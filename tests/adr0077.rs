@@ -4,6 +4,8 @@
 //! unification. A4 (the specification and the READMEs) is checked by hand, and A5 (the LSP
 //! budget) by `bin/budget-check`.
 
+#[path = "support/stdlib_boundary.rs"]
+mod stdlib_boundary;
 #[path = "support/wasmtime.rs"]
 mod wasmtime;
 
@@ -17,7 +19,10 @@ use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::explain::{DiagnosticRegistry, run_explain};
 use emet::numeric::BigInt;
 use emet::syntax::{Decl, TypeExpr, parse_module};
-use emet::typesys::{Kind, check_module_with_artifacts, format_scheme_for_hover};
+use emet::typesys::{
+    Kind, check_module_with_artifacts, check_module_with_boundary, format_scheme_for_hover,
+};
+use stdlib_boundary::boundary_of;
 use wasmtime::wasmtime;
 
 fn repo_root() -> PathBuf {
@@ -497,7 +502,8 @@ fn top_level_types() -> String {
         let Some(module) = parse_module(&rel, &src, &mut bag) else {
             continue;
         };
-        let artifacts = check_module_with_artifacts(&rel, &src, &module, &mut bag);
+        let artifacts =
+            check_module_with_boundary(&rel, &src, &module, &boundary_of(&rel, &src), &mut bag);
         // `E02126` (Emet ADR 0135) rejects a non-productive cycle and leaves
         // the types as they were.
         if bag.resolve().iter().any(|d| {

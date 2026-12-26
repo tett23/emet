@@ -917,6 +917,7 @@ impl LowerCtx {
         if is_std
             && !crate::standard_classes::is_module_key(&scope.module_id)
             && let Some(range) = range
+            && !self.is_generated(&scope.module_id, range)
         {
             self.references.push(StdReference {
                 caller: self.current_fn.clone(),
@@ -1507,7 +1508,12 @@ fn lower_modules_with(
         let mod_renames = Rc::new(mod_renames);
 
         // Collect instances using this module's renames.
-        for decl in &m_in.module.decls {
+        let derived = ctx
+            .class_sites
+            .get(&m_in.module_id)
+            .map(|sites| sites.declared.derived.clone())
+            .unwrap_or_default();
+        for decl in m_in.module.decls.iter().chain(&derived) {
             if let Decl::Class {
                 params,
                 methods,
@@ -1545,9 +1551,7 @@ fn lower_modules_with(
                 let declared = ctx.declared_instance(&m_in.module_id, decl.span);
                 // The methods of an instance with a context are copied where they are used
                 // (Emet ADR 0155).
-                let copied = declared
-                    .as_ref()
-                    .is_some_and(|instance| instance.has_context)
+                let copied = declared.as_ref().is_some_and(|instance| instance.is_copied)
                     || (declared.is_none()
                         && !ctx.class_sites.is_empty()
                         && !constraints.is_empty()
@@ -2017,6 +2021,9 @@ fn resolve_reachable_stdlib_funcs(
             Some((source, comparer)) => (source, Some(comparer)),
             None => (target.as_str(), None),
         };
+        if crate::standard_classes::is_evaluated_only(source) {
+            continue;
+        }
         let Some((mod_part, fn_name)) = source.rsplit_once('.') else {
             continue;
         };
@@ -2131,6 +2138,9 @@ fn default_ctors() -> &'static BTreeMap<String, CtorMeta> {
             ("Right", "Either", 1, 1, 1),
             ("NonEmpty", "NonEmpty", 0, 0, 2),
             ("Down", "Down", 0, 0, 1),
+            ("Sum", "Sum", 0, 0, 1),
+            ("Product", "Product", 0, 0, 1),
+            ("Generically", "Generically", 0, 0, 1),
             ("FZ", "Fin", 0, 0, 0),
             ("FS", "Fin", 1, 1, 1),
             ("SZ", "SNat", 0, 0, 0),

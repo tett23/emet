@@ -14,13 +14,13 @@ use crate::compiler::mcore_ir::lower_core_to_mcore_ir_with_constraints;
 use crate::diagnostic::{ByteRange, DiagnosticBag};
 use crate::eval::CtorFields;
 use crate::instances::{Constraint, Evidence, InstanceId, OwnVars, Selection};
-use crate::standard_classes::{is_module_key, shown_types};
+use crate::standard_classes::{self, is_module_key, shown_types};
 use crate::syntax::{ClassMethodSig, Decl, Spanned, TypeExpr, TypeParam};
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::{concretize_head, concretize_type};
 
 use super::comparisons::{Method, alt, bool_lit, case, if_, prim, var};
-use super::copies::CopySource;
+use super::copies::{CopySource, ENCLOSE};
 use super::numbers::{method_for, type_repr};
 use super::planned::{Comparer, Site};
 use super::{
@@ -124,6 +124,16 @@ impl ClassShape {
                 own: Vec::new(),
             });
         }
+    }
+
+    /// Adds the function that puts a field in parentheses, which the bodies of `Show` use and
+    /// which depends on the constructors of the type (Emet ADR 0156).
+    fn add_enclose(&mut self) {
+        self.methods.push(MethodShape {
+            name: ENCLOSE.to_owned(),
+            arity: 2,
+            own: Vec::new(),
+        });
     }
 
     fn method(&self, name: &str) -> Option<usize> {
@@ -291,6 +301,9 @@ impl LowerCtx {
         if class == CompareKind::Ord.class() {
             shape.add_order();
         }
+        if class == "Show" {
+            shape.add_enclose();
+        }
         self.dictionaries
             .shapes
             .insert(class.to_owned(), Rc::new(shape));
@@ -330,6 +343,9 @@ impl LowerCtx {
                 }
                 if class == CompareKind::Ord.class() {
                     shape.add_order();
+                }
+                if class == "Show" {
+                    shape.add_enclose();
                 }
                 Some(Rc::new(shape))
             }
@@ -527,8 +543,9 @@ impl LowerCtx {
                 Some((instance.id.clone(), instance.context.clone(), bound))
             }
             Selection::Undetermined(_) => return None,
-            Selection::Missing => None,
+            Selection::Missing => self.standard_body(class, args),
         };
+        let (types, _) = self.copies.types_and_instances();
         // An argument without a use needs no dictionary. `max` of two equal values still
         // depends on whether it has floating-point numbers.
         let context: Vec<Result<Constraint<TypeId>, TypeId>>;
@@ -579,6 +596,40 @@ impl LowerCtx {
         Some(build_saturated_call(name, dicts, arity, false))
     }
 
+    /// The builtin instance for `args` whose methods the standard library or `deriving`
+    /// writes, with its context and the types of its variables. `None` when the builtins do
+    /// without its bodies (Emet ADR 0156).
+    fn standard_body(
+        &mut self,
+        class: &str,
+        args: &[TypeId],
+    ) -> Option<(InstanceId, Vec<Constraint<TypeId>>, Evidence)> {
+        let &[ty] = args else {
+            return None;
+        };
+        if matches!(class, "Eq" | "Ord") || !standard_classes::is_class(class) {
+            return None;
+        }
+        if !self.copies.reaches_written((class.to_owned(), vec![ty])) {
+            let (generic, _) = self.copies.types_mut().generic(ty);
+            let shape = self.shape(class)?;
+            let is_supported = shape.methods.iter().all(|method| {
+                if method.name == ENCLOSE {
+                    return true;
+                }
+                let function = self.standard_method(class, &method.name, (generic, false));
+                function.is_none_or(|function| self.is_supported(&function))
+            });
+            if is_supported {
+                return None;
+            }
+        }
+        self.load_standard_bodies();
+        let (types, instances) = self.copies.types_and_instances();
+        let (instance, bound) = instances.select_body(types, class, args)?;
+        Some((instance.id.clone(), instance.context.clone(), bound))
+    }
+
     /// The function that makes the dictionaries of `source`.
     fn builder(&mut self, source: DictSource, shown: String) -> String {
         if let Some(builder) = self.dictionaries.builders.get(&source) {
@@ -599,7 +650,10 @@ impl LowerCtx {
                         evidence.insert(var, given);
                     }
                 }
-                let context = instances.declared(id).into_iter().flat_map(|i| &i.context);
+                let context = instances
+                    .declaration(id)
+                    .into_iter()
+                    .flat_map(|i| &i.context);
                 context
                     .map(|goal| substitute(types, goal, &evidence))
                     .collect()
@@ -883,45 +937,28 @@ impl LowerCtx {
         let is_method = !OPERATORS.contains(&method.as_str()) && arity > 0;
         let function = match source {
             _ if class == CompareKind::Ord.class() && !is_method => None,
+            _ if method == ENCLOSE => self.enclose(*args.first()?),
             DictSource::Standard(_, ty, is_written) => {
-                let (_, instances) = self.copies.types_and_instances();
-                // The builtin does not receive the instances for its own constraints.
-                let is_written = *is_written
-                    || shape_of
-                        .own
-                        .iter()
-                        .any(|(class, _)| !instances.of_class(class).is_empty());
-                let function = self.standard_method(class, method, (*ty, is_written));
-                if self.gives_crowded()
-                    && let Some(function) = &function
-                    && (is_written || !self.is_supported(function))
-                {
-                    let (generic, _) = self.copies.types_mut().generic(*ty);
-                    self.bar_dictionaries(generic);
-                }
-                if let Some(range) = at
-                    && let Some(function) = &function
-                    && !is_module_key(&builder.at.0)
-                {
-                    self.references.push(StdReference {
-                        caller: name.clone(),
-                        callee: function.clone(),
-                        module_id: builder.at.0.clone(),
-                        range,
-                        span: None,
-                        method: Some((method.clone(), builder.shown.clone())),
-                    });
-                }
-                function
+                self.standard_field((class, shape_of), (*ty, *is_written), (&name, builder))
             }
             DictSource::Instance(_, id) => {
                 let (_, instances) = self.copies.types_and_instances();
-                if instances.declared(id).is_some_and(|i| i.lacks(method)) {
-                    let goal = (class.to_owned(), args);
-                    self.report_lacking(&goal, method, at, &scope, bag);
+                if instances.declaration(id).is_some_and(|i| i.lacks(method)) {
+                    let ty = shown_types(self.copies.types(), &args);
+                    let message = standard_classes::lacking_method(class, &ty, method);
+                    self.report_lacking(&(class.to_owned(), args), message, at, &scope, bag);
                     return None;
                 }
-                self.instance_method((class, method), id, (&args, &own), (at, &scope), bag)
+                let is_builtin = instances.declaration(id)?.is_builtin();
+                let written =
+                    self.instance_method((class, method), id, (&args, &own), (at, &scope), bag);
+                if written.is_none() && is_builtin {
+                    let ty = *args.first()?;
+                    let is_written = self.copies.reaches_written((class.to_owned(), vec![ty]));
+                    self.standard_field((class, shape_of), (ty, is_written), (&name, builder))
+                } else {
+                    written
+                }
             }
             DictSource::Structure(..) => None,
         };
@@ -1007,6 +1044,44 @@ impl LowerCtx {
         Some(closure(outer, dicts().collect()))
     }
 
+    /// The builtin in the function `caller`, which is a method of a dictionary of `builder`.
+    fn standard_field(
+        &mut self,
+        (class, shape): (&str, &MethodShape),
+        (ty, is_written): (TypeId, bool),
+        (caller, builder): (&str, &Builder),
+    ) -> Option<String> {
+        let (_, instances) = self.copies.types_and_instances();
+        // The builtin does not receive the instances for its own constraints.
+        let is_written = is_written
+            || shape
+                .own
+                .iter()
+                .any(|(class, _)| !instances.of_class(class).is_empty());
+        let function = self.standard_method(class, &shape.name, (ty, is_written));
+        if self.gives_crowded()
+            && let Some(function) = &function
+            && (is_written || !self.is_supported(function))
+        {
+            let (generic, _) = self.copies.types_mut().generic(ty);
+            self.bar_dictionaries(generic);
+        }
+        if let Some(range) = builder.at.1
+            && let Some(function) = &function
+            && !is_module_key(&builder.at.0)
+        {
+            self.references.push(StdReference {
+                caller: caller.to_owned(),
+                callee: function.clone(),
+                module_id: builder.at.0.clone(),
+                range,
+                span: None,
+                method: Some((shape.name.clone(), builder.shown.clone())),
+            });
+        }
+        function
+    }
+
     /// The method that `instance` writes, or the default method of the class. `own` has the
     /// types for the constraints of the method itself.
     fn instance_method(
@@ -1019,7 +1094,7 @@ impl LowerCtx {
     ) -> Option<String> {
         let (_, instances) = self.copies.types_and_instances();
         let mut evidence = scope.evidence.clone();
-        for (var, inner) in instances.declared(instance)?.own_vars(name) {
+        for (var, inner) in instances.declaration(instance)?.own_vars(name) {
             evidence.insert(inner.clone(), *own.get(var)?);
         }
         self.written_copy((class, name), (instance, evidence), span, scope, bag)
@@ -1264,7 +1339,7 @@ impl LowerCtx {
                 }
             }
             CopySource::Method { instance, .. } => instances
-                .declared(instance)
+                .declaration(instance)
                 .map(|instance| instance.context.clone())
                 .unwrap_or_default(),
             CopySource::Default { class, .. } => {
@@ -1298,7 +1373,7 @@ impl LowerCtx {
         let (types, instances) = self.copies.types_and_instances();
         let (class, method, args, names): (_, _, Vec<_>, OwnVars) = match source {
             CopySource::Method { instance, method } => {
-                let own = instances.declared(instance).into_iter();
+                let own = instances.declaration(instance).into_iter();
                 let own = own.flat_map(|decl| decl.own_vars(method));
                 let names = own.map(|(var, inner)| (var.clone(), inner.clone()));
                 (

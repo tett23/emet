@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+use crate::fixed_int::FixedTy;
 use crate::instances::{DeclaredClasses, Evidence, InstanceId, InstanceTable, Selection};
 use crate::type_table::{HeadMatch, TypeId, TypeTable};
 use crate::typesys::bare_name;
@@ -125,6 +126,9 @@ pub(crate) struct ComparePlans {
     reaching: BTreeMap<CompareKind, BTreeSet<String>>,
     /// The type constructors whose values have floating-point numbers in them.
     floating: BTreeSet<String>,
+    /// The type constructors that lead to `Sum` or `Product`, and to a fixed-width integer.
+    totals: BTreeSet<String>,
+    fixed: BTreeSet<String>,
 }
 
 impl ComparePlans {
@@ -172,11 +176,16 @@ impl ComparePlans {
             .collect();
         let is_builtin = |name: &&str| !data.contains_key(*name);
         let numbers = ["Float", "Double"].into_iter().filter(is_builtin);
-        let floating = containing(numbers.map(str::to_owned).collect(), &data, types);
+        let floating = users(None, numbers.map(str::to_owned).collect(), &data, types);
+        let names = |names: &[&str]| names.iter().map(|&name| name.to_owned()).collect();
+        let totals = users(Some("Semigroup"), names(&["Sum", "Product"]), &data, types);
+        let fixed = users(Some("Semigroup"), names(&FixedTy::NAMES), &data, types);
         Self {
             data,
             reaching,
             floating,
+            totals,
+            fixed,
             ..Self::default()
         }
     }
@@ -235,6 +244,13 @@ impl ComparePlans {
                 }
             };
         }
+    }
+
+    /// Whether `append` on `ty` may calculate a fixed-width integer, whose range it checks.
+    pub(crate) fn joins_fixed(&self, types: &TypeTable, ty: TypeId) -> bool {
+        let names = types.constructors(ty);
+        let leads_to = |found: &BTreeSet<String>| names.iter().any(|&name| found.contains(name));
+        leads_to(&self.totals) && leads_to(&self.fixed)
     }
 
     /// The number of the plan for `ty`, without a look at the types of its elements.
@@ -457,18 +473,21 @@ fn reaching(
                 .map(|(name, _)| name.clone()),
         )
         .collect();
-    containing(found, data, types)
+    users(Some(class), found, data, types)
 }
 
-/// The type constructors `found` and those from which the types of the fields lead to them.
-fn containing(
+/// The type constructors `found` and those from which the types of the fields and of
+/// `deriving via` for `class` lead to one of them.
+fn users(
+    class: Option<&str>,
     mut found: BTreeSet<String>,
     data: &BTreeMap<String, DataType>,
     types: &TypeTable,
 ) -> BTreeSet<String> {
     let mut users: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
     for (name, ty) in data {
-        for &field in ty.ctors.iter().flat_map(|ctor| &ctor.fields) {
+        let fields = ty.ctors.iter().flat_map(|ctor| &ctor.fields);
+        for &field in fields.chain(class.and_then(|class| ty.via.get(class))) {
             for part in types.constructors(field) {
                 users.entry(part).or_default().insert(name);
             }

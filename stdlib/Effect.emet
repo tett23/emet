@@ -1,5 +1,6 @@
 import std::Monoid
 import std::Either
+import std::builtin::{told, toldAgain}
 
 pub effect Reader r {
   ask :: Unit -> r
@@ -31,10 +32,22 @@ pub effect Writer w {
 }
 
 pub runWriter :: Monoid w => (Unit -> <Writer w | e> a) -> <|e> (a, w)
+runWriter f = case told f of {
+  (x, []) -> (x, mempty)
+  (x, w : ws) -> (x, List.foldl' (\acc v -> append acc v) w ws)
+}
 
 pub execWriter :: Monoid w => (Unit -> <Writer w | e> a) -> <|e> w
+execWriter f = case told f of {
+  (_, []) -> mempty
+  (_, w : ws) -> List.foldl' (\acc v -> append acc v) w ws
+}
 
 pub listen :: Monoid w => (Unit -> <Writer w | e> a) -> <Writer w | e> (a, w)
+listen f = case toldAgain f of {
+  (x, []) -> (x, mempty)
+  (x, w : ws) -> (x, List.foldl' (\acc v -> append acc v) w ws)
+}
 
 pub effect Except err {
   throwError :: err -> a

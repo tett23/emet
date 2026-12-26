@@ -131,6 +131,11 @@ impl NumberSites {
         operand.or_else(|| self.joined.get(&span))
     }
 
+    /// Whether the reference at `span` joins values by an instance of `Semigroup`.
+    pub(crate) fn is_joined(&self, span: ByteRange) -> bool {
+        self.joined.contains_key(&span)
+    }
+
     /// Whether the operators of the function `name` depend on its type variables. Known
     /// after [`settle`].
     pub(crate) fn is_open(&self, name: &str) -> bool {
@@ -874,6 +879,8 @@ impl TypeEngine<'_> {
         let mut joined = std::mem::take(&mut self.numbers.sites.joined);
         for ty in joined.values_mut() {
             *ty = with_declared_names(&self.named(ty), &self.env.type_modules);
+            // The type can be a `Sum` of a fixed-width integer, whose range `append` checks.
+            add_vars(&mut self.numbers.sites.open, &open_vars(ty, function));
         }
         self.numbers.sites.joined = joined;
         let mut constants = Constants {

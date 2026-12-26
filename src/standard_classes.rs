@@ -6,9 +6,10 @@ use std::sync::OnceLock;
 
 use crate::diagnostic::DiagnosticBag;
 use crate::stdlib::{
-    embedded_stdlib_source, lookup_qualified, parsed_stdlib_module, parsed_stdlib_modules,
+    StdExportSig, embedded_stdlib_source, lookup_qualified, module_exports, parsed_stdlib_module,
+    parsed_stdlib_modules,
 };
-use crate::syntax::{Decl, Module, TypeExpr};
+use crate::syntax::{Decl, ImportItems, ImportTarget, Module, TypeExpr, parse_module};
 use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::{
     CompileBoundary, ResolvedClassSites, check_module_for_lowering_with_boundary,
@@ -38,6 +39,30 @@ struct Names {
     functions: BTreeSet<&'static str>,
     /// The modules that have these bodies.
     modules: BTreeSet<&'static str>,
+}
+
+/// The module with the bodies of the builtin instances. No program can import it.
+const INSTANCES: &str = "Instances";
+const INSTANCES_SOURCE: &str = include_str!("../stdlib/Instances.emet");
+
+/// Whether `boundary` checks the bodies of the builtin instances, which the environment has
+/// already.
+pub(crate) fn is_builtin_bodies(boundary: &CompileBoundary) -> bool {
+    matches!(boundary, CompileBoundary::StdlibSelf { self_module } if self_module == INSTANCES)
+}
+
+/// The export whose body the function `function` of a standard module is.
+pub(crate) fn exported_name(function: &str) -> &str {
+    // `for` cannot start a definition.
+    if function == "forBody" {
+        "for"
+    } else {
+        function
+    }
+}
+
+pub(crate) fn body_export(module: &str, function: &str) -> Option<StdExportSig> {
+    lookup_qualified(module, exported_name(function))
 }
 
 fn names() -> &'static Names {
@@ -79,7 +104,7 @@ fn names() -> &'static Names {
                 let uses_class = constraint_classes(parsed, name)
                     .iter()
                     .any(|class| names.classes.contains(class));
-                if uses_class && let Some(export) = lookup_qualified(module, name) {
+                if uses_class && let Some(export) = body_export(module, name) {
                     names.functions.insert(export.canonical);
                     names.modules.insert(module);
                 }
@@ -87,6 +112,32 @@ fn names() -> &'static Names {
         }
         names
     })
+}
+
+/// The exports of the standard library that the imports of `module` name.
+pub(crate) fn imported_exports(module: &Module) -> Vec<StdExportSig> {
+    let mut exports = Vec::new();
+    for decl in &module.decls {
+        let Decl::Import {
+            target: ImportTarget::ModulePath(segments),
+            items,
+            empty: false,
+            ..
+        } = &decl.node
+        else {
+            continue;
+        };
+        if segments.len() < 2 {
+            continue;
+        }
+        let imported = module_exports(&segments[1..].join("."));
+        exports.extend(imported.into_iter().filter(|export| match items {
+            ImportItems::Module | ImportItems::All => true,
+            ImportItems::Named(names) => names.iter().any(|name| name == export.name),
+            ImportItems::Empty => false,
+        }));
+    }
+    exports
 }
 
 /// The functions of `module` with a constraint and a body.
@@ -157,6 +208,13 @@ pub(crate) fn has_body(canonical: &str) -> bool {
     names().functions.contains(canonical)
 }
 
+/// Whether the body of the function `canonical` uses functions that only the evaluator has, so a
+/// target reports `canonical` itself.
+pub(crate) fn is_evaluated_only(canonical: &str) -> bool {
+    let module = canonical.split('.').next();
+    has_body(canonical) && matches!(module, Some("Array" | "Effect" | "Mut" | "ST"))
+}
+
 pub(crate) fn is_module_key(key: &str) -> bool {
     key.starts_with(MODULE_PREFIX)
 }
@@ -174,12 +232,39 @@ pub(crate) fn checked_modules() -> &'static [CheckedModule] {
     })
 }
 
-fn check(name: &'static str) -> Result<CheckedModule, DiagnosticBag> {
+/// The bodies of the builtin instances. `None` when they have an error.
+pub(crate) fn checked_instances() -> Option<&'static CheckedModule> {
+    static INSTANCES_MODULE: OnceLock<Option<CheckedModule>> = OnceLock::new();
+    INSTANCES_MODULE
+        .get_or_init(|| check_instances().ok())
+        .as_ref()
+}
+
+fn check_instances() -> Result<CheckedModule, DiagnosticBag> {
+    static PARSED: OnceLock<Option<Module>> = OnceLock::new();
     let mut bag = DiagnosticBag::new();
-    let (Some(module), Some(source)) = (parsed_stdlib_module(name), embedded_stdlib_source(name))
-    else {
+    let file = format!("std/{INSTANCES}.emet");
+    let parsed = PARSED.get_or_init(|| parse_module(&file, INSTANCES_SOURCE, &mut bag));
+    let Some(module) = parsed else {
         return Err(bag);
     };
+    check_module(INSTANCES, module, INSTANCES_SOURCE)
+}
+
+fn check(name: &'static str) -> Result<CheckedModule, DiagnosticBag> {
+    let (Some(module), Some(source)) = (parsed_stdlib_module(name), embedded_stdlib_source(name))
+    else {
+        return Err(DiagnosticBag::new());
+    };
+    check_module(name, module, source)
+}
+
+fn check_module(
+    name: &'static str,
+    module: &'static Module,
+    source: &str,
+) -> Result<CheckedModule, DiagnosticBag> {
+    let mut bag = DiagnosticBag::new();
     let boundary = CompileBoundary::StdlibSelf {
         self_module: name.to_owned(),
     };
@@ -203,6 +288,23 @@ pub(crate) fn lacking_method(class: &str, ty: &str, method: &str) -> String {
     format!("instance `{class} {ty}` does not define `{method}`, which has no default")
 }
 
+/// The operator that the body of the function `canonical` calculates with. The operators are
+/// not methods, so they do not work on a type whose number classes a program writes.
+pub(crate) fn operator_of(canonical: &str) -> Option<&'static str> {
+    match canonical {
+        "Num.subtract" => Some("-"),
+        "Integral.lcm" => Some("*"),
+        _ => None,
+    }
+}
+
+/// The message for a use of the function `canonical`, which calculates with `operator`, on the
+/// type `ty`, whose number classes the program writes.
+pub(crate) fn lacking_operator(canonical: &str, operator: &str, ty: &str) -> String {
+    let function = canonical.rsplit('.').next().unwrap_or(canonical);
+    format!("`{function}` uses the operator `{operator}`, which does not work on `{ty}`")
+}
+
 /// The types `args` in a diagnostic, as the source writes them.
 pub(crate) fn shown_types(types: &TypeTable, args: &[TypeId]) -> String {
     let shown: Vec<String> = args.iter().map(|&ty| types.show(ty)).collect();
@@ -222,6 +324,33 @@ mod tests {
     use super::*;
     use crate::typesys::{prelude_constraints, signature_constraints};
 
+    /// The table of `builtin.emet` escapes the characters that the evaluator, with the
+    /// formatting of Rust, escapes. Another version of Rust can change them.
+    #[test]
+    fn adr0156_i4_escaped_characters_agree_with_rust() {
+        let source = include_str!("../stdlib/builtin.emet");
+        let start = source.find("\ngaps = \"").expect("the table") + "\ngaps = \"".len();
+        let table = &source[start..];
+        let table = &table[..table.find('"').expect("the end of the table")];
+        let mut changes = Vec::new();
+        let (mut at, mut high) = (127, 0);
+        for byte in table.bytes() {
+            let digit = u32::from(byte) - 35;
+            if digit > 27 {
+                high = 28 * high + digit - 28;
+            } else {
+                at += 28 * high + digit;
+                changes.push(at);
+                high = 0;
+            }
+        }
+        for c in '\u{7f}'..=char::MAX {
+            let is_printed = changes.partition_point(|&at| at <= u32::from(c)) % 2 == 0;
+            let is_escaped = format!("{:?}", c.to_string()).contains("\\u{");
+            assert_ne!(is_printed, is_escaped, "{:x}", u32::from(c));
+        }
+    }
+
     /// The names of the type variables decide the evidence of a copy, so the signature that
     /// a reference uses and the one that the body has must agree.
     #[test]
@@ -229,7 +358,7 @@ mod tests {
         for &name in &names().modules {
             let checked = check(name).unwrap_or_else(|bag| panic!("{name}: {:?}", bag.resolve()));
             for function in constrained_functions(checked.module) {
-                let Some(export) = lookup_qualified(name, function) else {
+                let Some(export) = body_export(name, function) else {
                     continue;
                 };
                 if has_body(export.canonical) {
@@ -287,6 +416,30 @@ mod tests {
             assert_eq!(qualified[1..], own, "{method}");
             assert_eq!(prelude_constraints(method), Some(qualified), "{method}");
         }
+    }
+
+    /// Each body is for an instance that the type checker has, with the same context.
+    #[test]
+    fn adr0156_i2_builtin_bodies_are_checked() {
+        let checked = check_instances().unwrap_or_else(|bag| panic!("{:?}", bag.resolve()));
+        let builtin = crate::typesys::builtin_instances();
+        let mut types = TypeTable::default();
+        for instance in checked.sites.declared.instances.values() {
+            let head: Vec<_> = instance.head.iter().map(|ty| types.intern(ty)).collect();
+            let shown = format!("{} {}", instance.class, shown_types(&types, &head));
+            let found = builtin.iter().find(|other| {
+                let other_head: Vec<_> = other.head.iter().map(|ty| types.intern(ty)).collect();
+                other.class == instance.class && other_head == head
+            });
+            // The instances of the types that a program imports are not in this environment.
+            if let Some(found) = found {
+                assert_eq!(found.context, instance.context, "{shown}");
+            } else {
+                let imported = ["Array", "Down", "Identity", "Kleisli", "NonEmpty", "Tree"];
+                assert!(imported.iter().any(|name| shown.contains(name)), "{shown}");
+            }
+        }
+        assert!(checked.sites.declared.instances.len() > 40);
     }
 
     #[test]

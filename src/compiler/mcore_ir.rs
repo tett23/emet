@@ -1923,6 +1923,28 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             })
             .collect()
     };
+    // The instance bodies of Emet ADR 0156 add these constructors to the compiler's table.
+    // Keep the output of a program that uses none of them byte-for-byte unchanged.
+    let mut used_wrappers = BTreeSet::new();
+    for func in &funcs {
+        visit_frontend_expr(&func.body, &mut |expr| match expr {
+            FrontendExpr::MakeCon { ctor_name, .. } => {
+                used_wrappers.insert(ctor_name.clone());
+            }
+            FrontendExpr::Case { alts, .. } => {
+                used_wrappers.extend(alts.iter().map(|alt| alt.ctor_name.clone()));
+            }
+            _ => {}
+        });
+    }
+    ctx.ctors.retain(|name, _| {
+        !matches!(name.as_str(), "Sum" | "Product" | "Generically")
+            || program
+                .ctors
+                .get(name)
+                .is_none_or(|meta| meta.type_module.is_some())
+            || used_wrappers.contains(name)
+    });
     let mut module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION,
         source_lang: Some("emet".to_owned()),
@@ -3396,111 +3418,229 @@ pub(crate) fn expr_any(root: &FrontendExpr, pred: &dyn Fn(&FrontendExpr) -> bool
         if pred(expr) {
             return true;
         }
-        match expr {
-            FrontendExpr::Var(_)
-            | FrontendExpr::IntLit(_)
-            | FrontendExpr::BoolLit(_)
-            | FrontendExpr::StrLit(_)
-            | FrontendExpr::HostOpaqueLit { .. }
-            | FrontendExpr::BigIntLit { .. }
-            | FrontendExpr::FloatLit(_)
-            | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
-            FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
-                stack.push(body);
-                stack.push(value);
+        push_children(expr, &mut stack);
+    }
+    false
+}
+
+/// Pushes the expressions directly in `expr`, the first one last.
+fn push_children<'e>(expr: &'e FrontendExpr, stack: &mut Vec<&'e FrontendExpr>) {
+    match expr {
+        FrontendExpr::Var(_)
+        | FrontendExpr::IntLit(_)
+        | FrontendExpr::BoolLit(_)
+        | FrontendExpr::StrLit(_)
+        | FrontendExpr::HostOpaqueLit { .. }
+        | FrontendExpr::BigIntLit { .. }
+        | FrontendExpr::FloatLit(_)
+        | FrontendExpr::UnitLit
+        | FrontendExpr::Erased => {}
+        FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
+            stack.push(body);
+            stack.push(value);
+        }
+        FrontendExpr::LetRec { bindings, body } => {
+            stack.push(body);
+            for rb in bindings {
+                stack.push(&rb.value);
             }
-            FrontendExpr::LetRec { bindings, body } => {
-                stack.push(body);
-                for rb in bindings {
-                    stack.push(&rb.value);
+        }
+        FrontendExpr::Force(e)
+        | FrontendExpr::Resume(e)
+        | FrontendExpr::Throw(e)
+        | FrontendExpr::Assume { body: e, .. } => {
+            stack.push(e);
+        }
+        FrontendExpr::Join { body, cont, .. }
+        | FrontendExpr::While {
+            cond: body,
+            body: cont,
+        }
+        | FrontendExpr::TryCatch {
+            body,
+            handler: cont,
+            ..
+        } => {
+            stack.push(cont);
+            stack.push(body);
+        }
+        FrontendExpr::Jump { args, .. }
+        | FrontendExpr::Prim { args, .. }
+        | FrontendExpr::App { args, .. }
+        | FrontendExpr::BuiltinCall { args, .. }
+        | FrontendExpr::HostCall { args, .. }
+        | FrontendExpr::Perform { args, .. } => {
+            stack.extend(args);
+        }
+        FrontendExpr::RecordMake { fields } => {
+            stack.extend(fields.iter().map(|(_, value)| value));
+        }
+        FrontendExpr::RecordGet { record, .. } => {
+            stack.push(record);
+        }
+        FrontendExpr::RecordSet { record, value, .. } => {
+            stack.push(record);
+            stack.push(value);
+        }
+        FrontendExpr::MakeCon { fields, .. } => {
+            stack.extend(fields);
+        }
+        FrontendExpr::Case {
+            scrutinee,
+            alts,
+            default,
+        } => {
+            if let Some(d) = default {
+                stack.push(d);
+            }
+            for a in alts {
+                stack.push(&a.body);
+            }
+            stack.push(scrutinee);
+        }
+        FrontendExpr::If {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            stack.push(else_br);
+            stack.push(then_br);
+            stack.push(cond);
+        }
+        FrontendExpr::Closure { captures, .. } => {
+            stack.extend(captures);
+        }
+        FrontendExpr::CallClosure { closure, args, .. } => {
+            stack.extend(args);
+            stack.push(closure);
+        }
+        FrontendExpr::Handle {
+            body,
+            handlers,
+            ret,
+        } => {
+            if let Some((_, rb)) = ret {
+                stack.push(rb);
+            }
+            for h in handlers {
+                stack.push(&h.body);
+            }
+            stack.push(body);
+        }
+    }
+}
+
+/// The names that the `Var` expressions of `func` refer to and that `func` does not bind. A
+/// variable hides a function of the same name.
+pub(crate) fn free_vars(func: &FrontendFunc) -> BTreeSet<&str> {
+    enum Work<'e> {
+        Expr(&'e FrontendExpr),
+        Bind(Vec<&'e str>),
+        Unbind(Vec<&'e str>),
+    }
+    /// Visits `expr` with `names` bound.
+    fn scoped<'e>(work: &mut Vec<Work<'e>>, names: Vec<&'e str>, expr: &'e FrontendExpr) {
+        work.push(Work::Unbind(names.clone()));
+        work.push(Work::Expr(expr));
+        work.push(Work::Bind(names));
+    }
+    fn strs(names: &[String]) -> Vec<&str> {
+        names.iter().map(String::as_str).collect()
+    }
+
+    let mut free = BTreeSet::new();
+    let mut bound: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut work = Vec::new();
+    scoped(&mut work, strs(&func.params), &func.body);
+    while let Some(next) = work.pop() {
+        let expr = match next {
+            Work::Expr(expr) => expr,
+            Work::Bind(names) => {
+                for name in names {
+                    *bound.entry(name).or_default() += 1;
+                }
+                continue;
+            }
+            Work::Unbind(names) => {
+                for name in names {
+                    if let Some(count) = bound.get_mut(name) {
+                        *count -= 1;
+                    }
+                }
+                continue;
+            }
+        };
+        match expr {
+            FrontendExpr::Var(name) => {
+                if bound.get(name.as_str()).is_none_or(|count| *count == 0) {
+                    free.insert(name.as_str());
                 }
             }
-            FrontendExpr::Force(e)
-            | FrontendExpr::Resume(e)
-            | FrontendExpr::Throw(e)
-            | FrontendExpr::Assume { body: e, .. } => {
-                stack.push(e);
-            }
-            FrontendExpr::Join { body, cont, .. }
-            | FrontendExpr::While {
-                cond: body,
-                body: cont,
-            }
-            | FrontendExpr::TryCatch {
-                body,
-                handler: cont,
-                ..
+            FrontendExpr::Let {
+                name, value, body, ..
             } => {
-                stack.push(cont);
-                stack.push(body);
+                work.push(Work::Expr(value));
+                scoped(&mut work, vec![name], body);
             }
-            FrontendExpr::Jump { args, .. }
-            | FrontendExpr::Prim { args, .. }
-            | FrontendExpr::App { args, .. }
-            | FrontendExpr::BuiltinCall { args, .. }
-            | FrontendExpr::HostCall { args, .. }
-            | FrontendExpr::Perform { args, .. } => {
-                stack.extend(args);
+            FrontendExpr::LetThunk {
+                name, value, body, ..
+            } => {
+                scoped(&mut work, vec![name], value);
+                scoped(&mut work, vec![name], body);
             }
-            FrontendExpr::RecordMake { fields } => {
-                stack.extend(fields.iter().map(|(_, value)| value));
+            FrontendExpr::LetRec { bindings, body } => {
+                let names: Vec<&str> = bindings.iter().map(|b| b.name.as_str()).collect();
+                for binding in bindings {
+                    scoped(&mut work, names.clone(), &binding.value);
+                }
+                scoped(&mut work, names, body);
             }
-            FrontendExpr::RecordGet { record, .. } => {
-                stack.push(record);
-            }
-            FrontendExpr::RecordSet { record, value, .. } => {
-                stack.push(record);
-                stack.push(value);
-            }
-            FrontendExpr::MakeCon { fields, .. } => {
-                stack.extend(fields);
+            FrontendExpr::Join {
+                params, body, cont, ..
+            } => {
+                work.push(Work::Expr(cont));
+                scoped(&mut work, strs(params), body);
             }
             FrontendExpr::Case {
                 scrutinee,
                 alts,
                 default,
             } => {
-                if let Some(d) = default {
-                    stack.push(d);
+                work.push(Work::Expr(scrutinee));
+                work.extend(default.as_deref().map(Work::Expr));
+                for alt in alts {
+                    scoped(&mut work, strs(&alt.bindings), &alt.body);
                 }
-                for a in alts {
-                    stack.push(&a.body);
-                }
-                stack.push(scrutinee);
             }
-            FrontendExpr::If {
-                cond,
-                then_br,
-                else_br,
+            FrontendExpr::TryCatch {
+                body,
+                catch_var,
+                handler,
             } => {
-                stack.push(else_br);
-                stack.push(then_br);
-                stack.push(cond);
-            }
-            FrontendExpr::Closure { captures, .. } => {
-                stack.extend(captures);
-            }
-            FrontendExpr::CallClosure { closure, args, .. } => {
-                stack.extend(args);
-                stack.push(closure);
+                work.push(Work::Expr(body));
+                scoped(&mut work, vec![catch_var], handler);
             }
             FrontendExpr::Handle {
                 body,
                 handlers,
                 ret,
             } => {
-                if let Some((_, rb)) = ret {
-                    stack.push(rb);
+                work.push(Work::Expr(body));
+                for handler in handlers {
+                    scoped(&mut work, strs(&handler.params), &handler.body);
                 }
-                for h in handlers {
-                    stack.push(&h.body);
+                if let Some((name, body)) = ret {
+                    scoped(&mut work, vec![name], body);
                 }
-                stack.push(body);
+            }
+            _ => {
+                let mut children = Vec::new();
+                push_children(expr, &mut children);
+                work.extend(children.into_iter().map(Work::Expr));
             }
         }
     }
-    false
+    free
 }
 
 fn expr_has_bigint_lit(root: &FrontendExpr) -> bool {

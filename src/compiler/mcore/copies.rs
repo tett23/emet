@@ -5,6 +5,7 @@
 //! bodies are lowered from a queue, so a long chain of calls does not use the stack.
 
 mod standard;
+pub(super) use standard::ENCLOSE;
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::rc::Rc;
@@ -128,7 +129,7 @@ impl MethodBody {
 /// An instance that a module declares, for a class of the package.
 pub(super) struct DeclaredInstance {
     pub(super) id: InstanceId,
-    pub(super) has_context: bool,
+    pub(super) is_copied: bool,
     /// The methods with constraints of their own, which are copied for each use too (Emet ADR
     /// 0156).
     pub(super) with_own_vars: BTreeSet<String>,
@@ -593,7 +594,9 @@ impl LowerCtx {
             .declared_at(module_id, class, declaration)?;
         Some(DeclaredInstance {
             id: instance.id.clone(),
-            has_context: !instance.context.is_empty(),
+            is_copied: !instance.context.is_empty()
+                || instance.is_builtin()
+                || self.is_generated(module_id, declaration),
             with_own_vars: declared
                 .instances
                 .get(&declaration)?
@@ -712,6 +715,18 @@ impl LowerCtx {
         span: ByteRange,
         scope: &FnLowerScope,
     ) -> Option<Target> {
+        self.instance_target((class, name), false, span, scope)
+    }
+
+    /// The method `name` of the instance for the reference at `span`: of one that a program
+    /// writes, or with `of_builtin` of one whose body the standard library has.
+    fn instance_target(
+        &mut self,
+        (class, name): (&str, &str),
+        of_builtin: bool,
+        span: ByteRange,
+        scope: &FnLowerScope,
+    ) -> Option<Target> {
         let sites = self.class_sites.get(&scope.module_id)?;
         let args = sites.methods.get(&span)?.get(class)?;
         if let Some(caller) = &scope.growth_of {
@@ -735,20 +750,26 @@ impl LowerCtx {
                 types.substitute(ty, &scope.evidence)
             })
             .collect();
-        // The comparison of a type decides by its instance or by its structure.
-        if args.iter().any(|&arg| types.has_given(arg))
-            && !(!matches!(class, "Eq" | "Ord")
-                && matches!(instances.select(types, class, &args), Selection::Found(..)))
-        {
-            self.set_dictionary_site((scope.module_id.clone(), Some(span)));
-            let own = self.own_types(span, scope);
-            let method = self.dictionary_method((class, name), &args, &own, scope);
-            return Some(match method {
-                Some(method) => Target::Dictionary(method),
-                None => Target::Open((class.to_owned(), args)),
-            });
-        }
-        let (instance, mut evidence) = match instances.select(types, class, &args) {
+        let selected = if of_builtin {
+            let (instance, evidence) = instances.select_body(types, class, &args)?;
+            Selection::Found(instance, evidence)
+        } else {
+            // The comparison of a type decides by its instance or by its structure.
+            if args.iter().any(|&arg| types.has_given(arg))
+                && !(!matches!(class, "Eq" | "Ord")
+                    && matches!(instances.select(types, class, &args), Selection::Found(..)))
+            {
+                self.set_dictionary_site((scope.module_id.clone(), Some(span)));
+                let own = self.own_types(span, scope);
+                let method = self.dictionary_method((class, name), &args, &own, scope);
+                return Some(match method {
+                    Some(method) => Target::Dictionary(method),
+                    None => Target::Open((class.to_owned(), args)),
+                });
+            }
+            instances.select(types, class, &args)
+        };
+        let (instance, mut evidence) = match selected {
             Selection::Found(instance, evidence) => (instance, evidence),
             Selection::Undetermined(goal) => return Some(Target::Open(goal)),
             Selection::Missing => return Some(Target::Open((class.to_owned(), args))),
@@ -804,6 +825,7 @@ impl LowerCtx {
         scope: &FnLowerScope,
     ) -> Option<Target> {
         let sites = self.class_sites.get(&scope.module_id)?;
+        let is_generated = self.is_generated_instance(instance);
         let Copies {
             types,
             instances,
@@ -811,10 +833,7 @@ impl LowerCtx {
             ..
         } = &mut self.copies;
         let body = methods.get(&(instance.clone(), name.to_owned()))?;
-        let declared = instances
-            .of_class(class)
-            .iter()
-            .find(|declared| declared.id == *instance)?;
+        let declared = instances.declaration(instance)?;
         let mut vars = declared.context_vars(types);
         vars.extend(declared.own_vars(name).map(|(_, inner)| inner.clone()));
         let (mut context, mut others): (Evidence, Evidence) = evidence
@@ -824,7 +843,9 @@ impl LowerCtx {
             others.retain(|var, _| sites.numbers.depends_on(name, var));
             context.extend(reduced(types, &others));
         }
-        if context.is_empty() {
+        // The bodies that the standard library or `deriving` writes are lowered only for a
+        // reference.
+        if context.is_empty() && !declared.is_builtin() && !is_generated {
             return Some(Target::Function(body.core_name.clone()));
         }
         let source = CopySource::Method {
@@ -961,7 +982,9 @@ impl LowerCtx {
                 Some(reference.to_owned())
             }
             Target::Lacking(goal) => {
-                self.report_lacking(&goal, reference, span, scope, bag);
+                let ty = crate::standard_classes::shown_types(&self.copies.types, &goal.1);
+                let message = crate::standard_classes::lacking_method(&goal.0, &ty, reference);
+                self.report_lacking(&goal, message, span, scope, bag);
                 Some(reference.to_owned())
             }
             Target::Copy {

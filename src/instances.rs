@@ -11,6 +11,7 @@ use std::sync::Arc;
 use crate::comparison::ComparePlans;
 use crate::diagnostic::{ByteRange, Span};
 use crate::standard_classes;
+use crate::syntax::{Decl, Spanned};
 use crate::type_table::{HeadMatch, TypeId, TypeTable};
 use crate::typesys::{Ty, is_declared_class};
 
@@ -34,6 +35,8 @@ pub(crate) struct CheckedInstance {
     pub(crate) context: Vec<Constraint<Ty>>,
     /// The methods that the instance writes.
     pub(crate) methods: BTreeSet<String>,
+    /// `deriving` writes the instance, and the compiler implements it too (Emet ADR 0156).
+    pub(crate) is_implemented: bool,
     /// For each method with a constraint of its own, the type variables of these constraints
     /// and their names in the body (Emet ADR 0156).
     pub(crate) own_vars: BTreeMap<String, OwnVars>,
@@ -66,6 +69,8 @@ pub(crate) struct CheckedCtor {
 /// uses. `data` and `class` declarations of the standard library are not here.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct DeclaredClasses {
+    /// The instances that `deriving` writes, which are not in the module (Emet ADR 0156).
+    pub(crate) derived: Vec<Spanned<Decl>>,
     /// From the name of a method in the scope of the module to its class.
     pub(crate) methods: BTreeMap<String, String>,
     /// The classes that the module declares, by the position of the declaration.
@@ -104,7 +109,7 @@ impl DeclaredClasses {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct InstanceId {
     /// The module that declares the instance.
-    module: String,
+    pub(crate) module: String,
     /// The name of the class, with the module that declares it.
     pub(crate) class: String,
     /// The types that the instance is for, with its type variables.
@@ -114,7 +119,7 @@ pub(crate) struct InstanceId {
 #[derive(Debug)]
 pub(crate) struct InstanceDecl {
     pub(crate) id: InstanceId,
-    declaration: ByteRange,
+    pub(crate) declaration: ByteRange,
     pub(crate) context: Vec<Constraint<TypeId>>,
     pub(crate) body: InstanceBody,
     own_vars: BTreeMap<String, OwnVars>,
@@ -124,8 +129,11 @@ pub(crate) struct InstanceDecl {
 pub(crate) enum InstanceBody {
     /// A program writes these methods.
     Written(BTreeSet<String>),
-    /// The compiler implements the methods.
-    Builtin,
+    /// The compiler implements the methods. The standard library has bodies for these ones.
+    Builtin { source: BTreeSet<String> },
+    /// `deriving (Show)` writes these methods. They give what the compiler gives, unless a
+    /// field uses an instance of the program.
+    Derived { source: BTreeSet<String> },
 }
 
 impl InstanceDecl {
@@ -159,6 +167,10 @@ impl InstanceDecl {
         self.own_vars.get(method).into_iter().flatten()
     }
 
+    pub(crate) fn is_builtin(&self) -> bool {
+        !matches!(self.body, InstanceBody::Written(_))
+    }
+
     /// Whether a use of `method`, which the instance does not write, has no body to run.
     pub(crate) fn lacks(&self, method: &str) -> bool {
         match &self.body {
@@ -167,7 +179,7 @@ impl InstanceDecl {
                     && !methods.contains(method)
                     && !standard_classes::has_default(&self.id.class, method)
             }
-            InstanceBody::Builtin => false,
+            InstanceBody::Builtin { .. } | InstanceBody::Derived { .. } => false,
         }
     }
 
@@ -199,9 +211,11 @@ impl InstanceDecl {
 #[derive(Debug, Default)]
 pub(crate) struct InstanceTable {
     by_class: BTreeMap<String, Vec<InstanceDecl>>,
-    /// The builtin instances of the standard classes, when the program writes an instance of
-    /// one of these classes. No reference selects them, since their methods have no body.
+    /// The derived instances that the compiler implements, and the builtin instances of the
+    /// standard classes, when the program writes an instance of one of these classes or a
+    /// target needs their bodies.
     builtin: BTreeMap<String, Vec<InstanceDecl>>,
+    is_loaded: bool,
 }
 
 #[derive(Debug)]
@@ -222,27 +236,83 @@ impl InstanceTable {
         let mut table = Self::default();
         for (module, declared) in modules {
             for (&declaration, instance) in &declared.instances {
-                let body = InstanceBody::Written(instance.methods.clone());
+                let source = instance.methods.clone();
+                let (into, body) = if instance.is_implemented {
+                    (&mut table.builtin, InstanceBody::Derived { source })
+                } else {
+                    (&mut table.by_class, InstanceBody::Written(source))
+                };
                 let decl = InstanceDecl::new(module, declaration, instance, body, types);
-                table
-                    .by_class
-                    .entry(instance.class.clone())
-                    .or_default()
-                    .push(decl);
+                into.entry(instance.class.clone()).or_default().push(decl);
             }
         }
         if table.has_written_standard() {
-            for instance in crate::typesys::builtin_instances() {
-                let at = ByteRange::new(0, 0);
-                let decl = InstanceDecl::new("", at, &instance, InstanceBody::Builtin, types);
-                table
-                    .builtin
-                    .entry(instance.class.clone())
-                    .or_default()
-                    .push(decl);
-            }
+            table.load_builtin(types);
         }
         table
+    }
+
+    /// Adds the builtin instances of the standard classes, those with a body first.
+    pub(crate) fn load_builtin(&mut self, types: &mut TypeTable) {
+        if std::mem::replace(&mut self.is_loaded, true) {
+            return;
+        }
+        let mut add = |decl: InstanceDecl| {
+            self.builtin
+                .entry(decl.id.class.clone())
+                .or_default()
+                .push(decl);
+        };
+        if let Some(checked) = standard_classes::checked_instances() {
+            for (&at, instance) in &checked.sites.declared.instances {
+                let source = instance.methods.clone();
+                let body = InstanceBody::Builtin { source };
+                add(InstanceDecl::new(&checked.key, at, instance, body, types));
+            }
+        }
+        for instance in crate::typesys::builtin_instances() {
+            let at = ByteRange::new(0, 0);
+            let body = InstanceBody::Builtin {
+                source: BTreeSet::new(),
+            };
+            add(InstanceDecl::new("", at, &instance, body, types));
+        }
+    }
+
+    /// The builtin instance for `args` whose methods the standard library writes, and the
+    /// types of its variables.
+    pub(crate) fn select_body(
+        &self,
+        types: &TypeTable,
+        class: &str,
+        args: &[TypeId],
+    ) -> Option<(&InstanceDecl, Evidence)> {
+        self.bodies()
+            .filter(|decl| decl.id.class == class)
+            .find_map(|decl| {
+                let mut bound = Evidence::new();
+                (decl.matches(types, args, &mut bound) == HeadMatch::Yes).then_some((decl, bound))
+            })
+    }
+
+    /// The builtin instances whose methods the standard library writes.
+    pub(crate) fn bodies(&self) -> impl Iterator<Item = &InstanceDecl> {
+        let has_source = |body: &InstanceBody| match body {
+            InstanceBody::Builtin { source } | InstanceBody::Derived { source } => {
+                !source.is_empty()
+            }
+            InstanceBody::Written(_) => false,
+        };
+        let all = self.builtin.values().flatten();
+        all.filter(move |decl| has_source(&decl.body))
+    }
+
+    /// The declaration of the instance `id`.
+    pub(crate) fn declaration(&self, id: &InstanceId) -> Option<&InstanceDecl> {
+        self.of_class(&id.class)
+            .iter()
+            .chain(self.builtin.get(&id.class).into_iter().flatten())
+            .find(|decl| decl.id == *id)
     }
 
     /// Whether the program writes an instance of a standard class other than `Eq` and `Ord`.
@@ -290,7 +360,10 @@ impl InstanceTable {
             let mut found = false;
             for decl in self.builtin.get(&class).into_iter().flatten() {
                 let mut bound = Evidence::new();
-                if decl.matches(types, &args, &mut bound) != HeadMatch::Yes {
+                // The fields decide what a derived instance reaches.
+                if matches!(decl.body, InstanceBody::Derived { .. })
+                    || decl.matches(types, &args, &mut bound) != HeadMatch::Yes
+                {
                     continue;
                 }
                 found = true;
@@ -325,16 +398,10 @@ impl InstanceTable {
         class: &str,
         declaration: ByteRange,
     ) -> Option<&InstanceDecl> {
-        self.by_class
-            .get(class)?
+        self.of_class(class)
             .iter()
+            .chain(self.builtin.get(class).into_iter().flatten())
             .find(|decl| decl.id.module == module && decl.declaration == declaration)
-    }
-
-    /// The declaration of the instance `id`.
-    pub(crate) fn declared(&self, id: &InstanceId) -> Option<&InstanceDecl> {
-        let instances = self.by_class.get(&id.class)?;
-        instances.iter().find(|decl| decl.id == *id)
     }
 
     /// The instances of `class`.

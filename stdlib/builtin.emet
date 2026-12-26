@@ -1,0 +1,96 @@
+-- The functions that the bodies of the builtin and the derived instances of `Show` use (Emet
+-- ADR 0156). No program can name this module. The strings are those of the evaluator, which
+-- are those of Rust.
+import std::Show
+import std::Array
+import std::Effect
+import std::Mut
+import std::ST
+
+-- A value as a field of a constructor.
+showField :: Show a => a -> String
+showField x = enclose x (show x)
+
+-- The text of a value, in parentheses when the value has a constructor with fields. The
+-- compiler implements it.
+enclose :: Show a => a -> String -> String
+
+quoteString :: String -> String
+quoteString s = "\"" ++ String.concat (List.map inString (String.chars s)) ++ "\""
+
+quoteChar :: Char -> String
+quoteChar c = "'" ++ (Char.ord c == 39 ? "\\'" : escape c (Char.ord c)) ++ "'"
+
+inString :: Char -> String
+inString c = Char.ord c == 34 ? "\\\"" : escape c (Char.ord c)
+
+escape :: Char -> Int -> String
+escape c n
+  | n == 0 = "\\0"
+  | n == 9 = "\\t"
+  | n == 10 = "\\n"
+  | n == 13 = "\\r"
+  | n == 92 = "\\\\"
+  | isPrinted n = String.fromChar c
+  | otherwise = "\\u{" ++ hex n 0 False [1048576, 65536, 4096, 256, 16, 1] ++ "}"
+
+-- The digits of `n` for the powers of 16 from the first one that is not larger. The numbers
+-- have no type evidence here, so this subtracts instead of a division.
+hex :: Int -> Int -> Bool -> List Int -> String
+hex _ _ _ [] = ""
+hex n digit started (power : powers)
+  | n >= power = hex (n - power) (digit + 1) started (power : powers)
+  | digit == 0 && not started = hex n 0 False powers
+  | otherwise = hexDigit digit ++ hex n 0 True powers
+
+hexDigit :: Int -> String
+hexDigit d = String.fromChars (List.take 1 (List.drop d ['0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f']))
+
+isPrinted :: Int -> Bool
+isPrinted n = n < 127 ? n > 31 : isPrintedAfter n 127 True 0 (String.chars gaps)
+
+-- Follows the changes from printed to escaped characters and back up to `n`.
+isPrintedAfter :: Int -> Int -> Bool -> Int -> List Char -> Bool
+isPrintedAfter _ _ printed _ [] = printed
+isPrintedAfter n at printed high (c : cs) = isPrintedNext n at printed (28 * high) (Char.ord c - 35) cs
+
+isPrintedNext :: Int -> Int -> Bool -> Int -> Int -> List Char -> Bool
+isPrintedNext n at printed high digit cs
+  | digit > 27 = isPrintedAfter n at printed (high + digit - 28) cs
+  | at + high + digit > n = printed
+  | otherwise = isPrintedAfter n (at + high + digit) (not printed) 0 cs
+
+-- The distances between the changes from 127 on, in base 28. The last digit of each number
+-- starts at `#`, and the others start at `?`.
+gaps :: String
+gaps = "#@)/$T)C#+%)'*$$$7$G#*D=$@-$A#@5$$$%$%$,>')4-.$$@583$B4+$)%%$'@'%$$@%@$B(.$1@2,*&;'$,$&$*2$<($$.(@'3@1A$@>$$$'+'$&*-%@$$%$+%%%9$*$$&'&$$%)%%%$$0%$&';($$)'%%9$*$%$%$%'&;'$$*-%&$$/$$,$&$9$*$%$(&'+$$%&$2%'/*$+%$+%%%9$*$%$(&$%$)%%%2%$&'5.$$)&&$'&%$$$%&%&&&/($$%&&$&&$88)&$+$&$:$3&$&'6&$%%%'-*-$.$&$:$-$(&%%$$%:&$%'-$&1.$&$@0%$$%(&$&$%'&$-'=%%$5&;$,$$%*,%)**-%&/@7$%.++0@,%$$$($;$$$-$%,$%($$,-%'@';%>$$$$$1$@+5$($%(@8+$)$0@,@4'$)$%%%<%'&3'0$%%)$2$@/$$($%D&%G+$'%*$$$'%@0$'%@($'%*$$$'%2$A$$'%A.(@$&=)B%%)%U;$@#&B(*506&%,510$&2@;%$*+$%.,&-)-).(-)B(*(%@)$$(A1-@&''%&'%$)*$&@1%(.@3'=).&A$%%&A#$$,$$%+)0-)-)1B%@7-'&+$@$,/%@''%)A#$$%&$$0@7+%(2&A)(@2%..$0$*'$)$&%$(E;A+H=%)%@-%)%+$$$$$$$@&%@<$2$1%)$6%&$,4;+@64%%A<A&D#'V99.8AG7%L0&%(@4$$($%A#*%2:,*$*$*$*$*$*$*$*@(B-%'@#=$B(/F5=3$@0)3$B%'B4(@2$@:$@1$B%,@7$@HI(&@>,K/7@6'$-@'%A;%)+F='$14$&$'$<%('-)A#+A/-/;0$@-+<.$/@%)@7$%'%%%$0$.'*$<$@0)%%%.&$+$$%-%@'$@:$$&%%(%$$$;4%+.)%)%),*$*$A)%C($%$'&-)MF#/:'@8IT;L%%B9@-*/(($$;$($$$%$%$V)@'33-9@*$6$''($C:'D6$@%&)%)%)%&&*$*0%%/$=$6$%$2%1@)C.(&'@4&B'$0&$@6@4C6@$&@83>'@+,@%(@--@%$@,'1@1D5%-)@+'@+'@/+@;./$2$*$%$.$2$*$%&@;/J&,9-+;)$@1$1A+)%$$@3$%&$%:$A3+,@76$%(@(&>(>@-A#'7%@62'$&$@$-,*,*A+@'@,)/,@=&@$%>(=*'/*A;A4@>@:0@:*@1/-)@-+;+%F/@&$@1&$%%3)$%(@&4@/+9.,95''@-@#7:,$$@=2*'@%$%%$/@8'%%%$'1<*-,@+($,5+@*$&.@;,$$+'%$3$7.5$@#&%')$%A**$$$'$2$.)@6$&0-+%$+%%%9$*$%$(&$$$$'%%%%&$/*@#-$$%$$@-$$$%2$$%&$$&$%@.A#+%&$$8$$$&@%@7$%)$$%$$%$%'+-D=@6$%)'%$%>@+@:+%$$%'.-)06@2$$$%+%)-)7@#>&$$%'$,:E4@6,$%$B3A>/+%$%+$%$;$($%)'$&,-A1+%@1+'$'>$-@/)%'+,$)%&@50$%,0A4*.B%$&$$$B'@)1-),$@-1$$)-@$&@'<$*$%$A6*$%$@-8$,-))$%$@,'%$$$$*-)@3'-*$G16%',2$@++%&:B%$2@90@C>B5J3/J&AY4B20@I+4)<DA6(S:GS,@%/&&-AD=S,*@&$-'A<$-)@%*$-@7*2--$*$8(6N/A%F%B*(<%<@3A6(A#.0A+'1(,HJ:@+@)B.C&0@C51@:HV,'$*$%$I4,$@$&%$1(*M'AY/B:(0&,*-%$%$D?3H$&N3):$&+@(A=C'A'G9-@.%A'(&9%*@%'D+&$0+%%$@'A+7/7/B&,<C:B$$A2$%%$%%%'$/$$$*$A,$'%+$*$@#$'$($$&*$K($I/%S%@>'@9+$1$*C'@$@F2C51*@=@:@7A)D)@4-*%-'%J/@%5@3'-($O3@#'-F5@%%.'$E;@&$&$%$*%(,%G#*$'$%$2$F$%,@7A/*$'-'%@?$A/A7A(E='$>$%$$%$$-$'$$$$)$'$$$$$$&$%$$%$$$$$$$$$$%$$%'$*$'$'$$$-$4(&$($4@;%H5@3'B3/2%2$2$@,-E*@>@$0@3',*%1)D1@F)%4&0&F;'/'@#'A#+-)@/+@%%/'%1,@.K++1%0&A2$$&5$0&/(D*$B6@G8@YL7@'DO2$FI)%HM<2U)BC%R-@X9EG.(IV)@UT=MK3"
+
+-- The container of the shape of the first one with the elements of the list, in their order.
+refill :: t a -> List b -> t b
+
+-- The parts of the functions of `Array`, `Mut`, and `ST` that use no index, only positions from
+-- 0 on. The evaluator implements all of them.
+positions :: Int -> (Int, Int)
+positions n = (n - n, n - 1)
+
+rebound :: (i, i) -> Array Int e -> Array i e
+
+slots :: Array i e -> Array Int e
+
+newMutSlots :: (i, i) -> Int -> e -> <Mut> (MutArray i e)
+
+readMutSlot :: MutArray i e -> Int -> <Mut> (Maybe e)
+
+writeMutSlot :: MutArray i e -> Int -> e -> <Mut> Bool
+
+newSTSlots :: (i, i) -> Int -> e -> <ST s> (STArray s i e)
+
+readSTSlot :: STArray s i e -> Int -> <ST s> (Maybe e)
+
+writeSTSlot :: STArray s i e -> Int -> e -> <ST s> Bool
+
+-- The result of a computation and the values that it told, in their order. `toldAgain` also
+-- tells them to the handler around it. The evaluator implements them.
+told :: (Unit -> <Writer w | e> a) -> <|e> (a, List w)
+
+toldAgain :: (Unit -> <Writer w | e> a) -> <Writer w | e> (a, List w)

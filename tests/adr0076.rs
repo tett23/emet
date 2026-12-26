@@ -4,6 +4,9 @@
 //! variables. A4 (the specification and the READMEs) is checked by hand, and A5 (the LSP
 //! budget) by `bin/budget-check`.
 
+#[path = "support/stdlib_boundary.rs"]
+mod stdlib_boundary;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -18,7 +21,10 @@ use emet::explain::{DiagnosticRegistry, run_explain};
 use emet::fmt::format_source;
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
-use emet::typesys::{check_module_with_artifacts, format_scheme_for_hover};
+use emet::typesys::{
+    check_module_with_artifacts, check_module_with_boundary, format_scheme_for_hover,
+};
+use stdlib_boundary::boundary_of;
 
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -474,7 +480,8 @@ fn top_level_types() -> String {
         let Some(module) = parse_module(&rel, &src, &mut bag) else {
             continue;
         };
-        let artifacts = check_module_with_artifacts(&rel, &src, &module, &mut bag);
+        let artifacts =
+            check_module_with_boundary(&rel, &src, &module, &boundary_of(&rel, &src), &mut bag);
         // `E02126` (Emet ADR 0135) rejects a non-productive cycle and leaves
         // the types as they were.
         if bag.resolve().iter().any(|d| {

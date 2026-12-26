@@ -248,8 +248,8 @@ fn adr0099_i3_all_stdlib_files_compile() {
     collect_emet_files(&stdlib_root, &mut files);
     assert_eq!(
         files.len(),
-        89,
-        "expected 89 stdlib .emet files, found {}",
+        91,
+        "expected 91 stdlib .emet files, found {}",
         files.len()
     );
 
@@ -291,6 +291,16 @@ fn adr0099_i3_all_stdlib_files_compile() {
                         .resolve()
                         .iter()
                         .all(|d| d.code().as_str() == "E09002") => {}
+            // `Num.subtract` and `Integral.lcm` use operators on a type variable. A program
+            // compiles a copy for each type (Emet ADR 0156).
+            Err(err_bag)
+                if ["stdlib/Num.emet", "stdlib/Integral.emet"].contains(&rel.as_str())
+                    && err_bag.resolve().iter().all(|d| {
+                        d.code().as_str() == "E09008"
+                            && ["`subtract`", "`lcm`"]
+                                .iter()
+                                .any(|name| d.message().contains(name))
+                    }) => {}
             Err(err_bag) => {
                 failures.push(format!(
                     "{rel}: MCOR compile failed: {:?}",

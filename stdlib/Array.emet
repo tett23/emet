@@ -1,22 +1,42 @@
 import std::Ix
+import std::builtin::{positions, rebound, slots}
 
+-- The bodies calculate the positions with the methods of `Ix`. The array itself has the
+-- positions from 0 as its indices.
 pub array :: Ix i => (i, i) -> List (i, e) -> Maybe (Array i e)
+array b xs = case List.all (\(i, _) -> inRange b i) xs of {
+  False -> Nothing
+  True -> Maybe.map (\a -> rebound b a) (Array.array (positions (List.length (range b))) (List.map (\(i, e) -> (index b i, e)) xs))
+}
 
 pub listArray :: Ix i => (i, i) -> List e -> Maybe (Array i e)
+listArray b xs = Maybe.map (\a -> rebound b a) (Array.listArray (positions (List.length (range b))) xs)
 
 pub bounds :: Array i e -> (i, i)
 
 pub at :: Ix i => Array i e -> i -> Maybe e
+at a i = inRange (bounds a) i ? Array.at (slots a) (index (bounds a) i) : Nothing
 
 pub elems :: Array i e -> List e
 
 pub indices :: Ix i => Array i e -> List i
+indices a = range (bounds a)
 
 pub assocs :: Ix i => Array i e -> List (i, e)
+assocs a = List.zip (range (bounds a)) (elems a)
 
 pub accumArray :: Ix i => (e -> a -> e) -> e -> (i, i) -> List (i, a) -> Maybe (Array i e)
+accumArray f z b xs = case List.all (\(i, _) -> inRange b i) xs of {
+  False -> Nothing
+  True -> Maybe.map (\a -> rebound b a) (Array.accumArray f z (positions (List.length (range b))) (List.map (\(i, e) -> (index b i, e)) xs))
+}
 
 pub ixmap :: (Ix i, Ix j) => (i, i) -> (i -> j) -> Array j e -> Maybe (Array i e)
+ixmap b f a = case List.map f (range b) of {
+  js -> List.all (\j -> inRange (bounds a) j) js
+    ? Maybe.map (\c -> rebound b c) (Array.listArray (positions (List.length js)) (List.mapMaybe (\j -> Array.at (slots a) (index (bounds a) j)) js))
+    : Nothing
+}
 
 pub denseFromList :: List a -> DenseArray a
 

@@ -11,6 +11,7 @@ use std::rc::Rc;
 
 use crate::comparison::{CompareKind, CompareNode, PlanId, split_name};
 use crate::diagnostic::ByteRange;
+use crate::fixed_int::FixedTy;
 use crate::instances::{Evidence, InstanceId};
 use crate::numeric::BigInt;
 use crate::syntax::BinOp;
@@ -708,6 +709,16 @@ impl<'a> Machine<'a> {
         order
     }
 
+    /// The order for a handler that joins values by `planned`, when its type is known.
+    pub(super) fn joined_order_by(&self, planned: Option<Planned>) -> ValueOrder<'a> {
+        let Some(planned) = planned else {
+            return self.joined_order();
+        };
+        let mut order = self.order.clone();
+        order.planned = Some((planned, self.methods()));
+        order
+    }
+
     /// Runs the builtin of a [`PLANNED`] call.
     pub(super) fn run_planned(
         &mut self,
@@ -870,6 +881,47 @@ impl<'a> ValueOrder<'a> {
     /// The order for the part `index` of the values that a builtin joins.
     pub(super) fn joined_part(&self, index: usize) -> Self {
         self.part(index, Planned::Joined, CompareKind::Ord)
+    }
+
+    /// The fixed-width integer that the values, which are a `Sum` or a `Product`, have.
+    pub(super) fn total_type(&self) -> Option<FixedTy> {
+        self.classes.total_type(self.joined_plan()?)
+    }
+
+    /// The order for the type that the `Semigroup` instance of the values is derived via.
+    pub(super) fn joined_via(&self) -> Self {
+        let plan = self
+            .joined_plan()
+            .and_then(|plan| self.classes.joined_via(plan));
+        plan.map_or_else(|| self.unknown_part(), |plan| self.joined_by(plan))
+    }
+
+    /// The orders for the `count` fields of the constructor `ctor`, which a builtin joins.
+    pub(super) fn joined_fields(&self, ctor: &str, count: usize) -> Vec<Self> {
+        let plans = self
+            .joined_plan()
+            .and_then(|plan| self.classes.joined_fields(plan, ctor));
+        match plans {
+            Some(plans) if plans.len() == count => {
+                plans.into_iter().map(|plan| self.joined_by(plan)).collect()
+            }
+            _ => vec![self.unknown_part(); count],
+        }
+    }
+
+    fn joined_plan(&self) -> Option<PlanId> {
+        match self.planned {
+            Some((Planned::Joined(plan), _)) => Some(plan),
+            _ => None,
+        }
+    }
+
+    fn joined_by(&self, plan: PlanId) -> Self {
+        let mut order = self.clone();
+        if let Some((planned, _)) = &mut order.planned {
+            *planned = Planned::Joined(plan);
+        }
+        order
     }
 
     /// The order for parts whose types are not known.

@@ -68,6 +68,9 @@ pub(super) struct MethodRef {
     cache: RefCell<Option<Cached<Selected>>>,
     /// Selects by the value of an argument, when the types leave the instance open.
     fallback: Option<EvalExprRef>,
+    /// The constraints of a reference to a method of the standard library, with those of the
+    /// method itself.
+    goals: Vec<Constraint<TypeId>>,
     /// The builtin of a method or a function of the standard library.
     builtin: Option<EvalExprRef>,
     site: Site,
@@ -140,7 +143,35 @@ pub(super) struct ComparisonRef {
     ty: TypeId,
     kind: CompareKind,
     is_joined: bool,
-    cache: RefCell<Option<Cached<Planned>>>,
+    cache: RefCell<Option<Cached<PlanId>>>,
+}
+
+impl ComparisonRef {
+    /// Whether the builtin joins values, which can have keys or fixed-width totals.
+    pub(super) const fn is_joined(&self) -> bool {
+        self.is_joined
+    }
+
+    fn with_plan(&self, plan: PlanId) -> RuntimeVal {
+        let planned = if self.is_joined {
+            Planned::Joined(plan)
+        } else {
+            Planned::Values(plan)
+        };
+        RuntimeVal::BuiltinFn {
+            name: PLANNED.to_owned(),
+            arity: self.arity + 2,
+            args: fields![planned.encode(), RuntimeVal::String(self.name.to_string())],
+        }
+    }
+}
+
+/// The expression `builtin`, or the plan of `joined` when the types need one.
+pub(super) fn or_joined(joined: Option<&Rc<ComparisonRef>>, builtin: EvalExprRef) -> EvalExprRef {
+    match joined {
+        Some(joined) => EvalExprRef::new(EvalExpr::Joined(Rc::clone(joined), builtin)),
+        None => builtin,
+    }
 }
 
 #[derive(Default)]
@@ -216,7 +247,8 @@ impl ClassRuntime {
         ctx: &LowerCtx<'_>,
         env: Option<&Env>,
     ) {
-        for decl in decls {
+        let derived = ctx.class_sites.map(|sites| &sites.declared.derived);
+        for decl in decls.iter().chain(derived.into_iter().flatten()) {
             let bodies = match &decl.node {
                 Decl::Class { defaults, .. } => defaults,
                 Decl::Instance { methods, .. } => methods,
@@ -277,6 +309,7 @@ impl ClassRuntime {
         let class = sites.declared.methods.get(name)?;
         let args = sites.methods.get(&span)?.get(class)?;
         let vars = self.intern_all(sites.calls.get(&span).into_iter().flatten());
+        let goals = self.standard_goals(sites, span);
         let mut types = self.types.borrow_mut();
         Some(MethodRef {
             name: name.to_owned(),
@@ -287,6 +320,7 @@ impl ClassRuntime {
             vars: vars.into_iter().collect(),
             cache: RefCell::new(None),
             fallback: None,
+            goals,
             builtin: None,
             site: Site::default(),
         })
@@ -426,7 +460,17 @@ impl ClassRuntime {
         let (instance, mut evidence) = match self.instances.select(&mut types, class, &args) {
             Selection::Found(instance, evidence) => (instance, evidence),
             Selection::Missing if !args.iter().any(|&arg| types.is_open(arg)) => {
-                return Selected::Builtin;
+                let goals = close(&method.goals, outer, &mut types);
+                let plans = self.plans.borrow();
+                let selected = if self.instances.reaches_written(&mut types, &plans, goals) {
+                    self.instances.select_body(&types, class, &args)
+                } else {
+                    None
+                };
+                match selected {
+                    Some(selected) => selected,
+                    None => return Selected::Builtin,
+                }
             }
             Selection::Missing | Selection::Undetermined(_) => return Selected::Open,
         };
@@ -453,6 +497,7 @@ impl ClassRuntime {
                 let evidence = self.pass(&method.vars, outer);
                 Selected::Function(Rc::clone(function), Some(evidence))
             }
+            None if instance.is_builtin() => Selected::Builtin,
             None => Selected::Open,
         }
     }
@@ -476,7 +521,12 @@ impl ClassRuntime {
             "Ord" | "Semigroup" | "Monoid" => CompareKind::Ord,
             _ => return None,
         };
-        if !self.has_written_comparison() {
+        let is_joined = !matches!(class, "Eq" | "Ord");
+        // `mempty` has no values to join.
+        if is_joined && arity == 0 {
+            return None;
+        }
+        if !is_joined && !self.has_written_comparison() {
             return None;
         }
         let ty = sites.and_then(|sites| sites.numbers.compared_type(span));
@@ -485,7 +535,9 @@ impl ClassRuntime {
             Some(ty) => types.intern(ty),
             None => types.unknown(),
         };
-        if !types.is_open(ty) && !self.plans.borrow().reaches(&types, ty, kind) {
+        let plans = self.plans.borrow();
+        let joins_fixed = is_joined && plans.joins_fixed(&types, ty);
+        if !types.is_open(ty) && !joins_fixed && !plans.reaches(&types, ty, kind) {
             return None;
         }
         Some(ComparisonRef {
@@ -493,7 +545,7 @@ impl ClassRuntime {
             arity,
             ty,
             kind,
-            is_joined: !matches!(class, "Eq" | "Ord"),
+            is_joined,
             cache: RefCell::new(None),
         })
     }
@@ -504,23 +556,7 @@ impl ClassRuntime {
         reference: &ComparisonRef,
         outer: Option<&Rc<Evidence>>,
     ) -> RuntimeVal {
-        let planned = Cached::get(&reference.cache, outer).unwrap_or_else(|| {
-            let ty = match outer {
-                Some(outer) => self.types.borrow_mut().substitute(reference.ty, outer),
-                None => reference.ty,
-            };
-            let plan = self.plans.borrow_mut().plan(ty, reference.kind);
-            let planned = if reference.is_joined {
-                Planned::Joined(plan)
-            } else {
-                Planned::Values(plan)
-            };
-            Cached::set(&reference.cache, outer, planned);
-            planned
-        });
-        let plan = match planned {
-            Planned::Values(plan) | Planned::Joined(plan) => plan,
-        };
+        let plan = self.plan_of(reference, outer);
         let is_structural = matches!(self.plan_node(plan), CompareNode::Structural);
         if is_structural && CompareOp::operator_of(&reference.name).is_none() {
             return RuntimeVal::BuiltinFn {
@@ -529,14 +565,69 @@ impl ClassRuntime {
                 args: Fields::default(),
             };
         }
-        RuntimeVal::BuiltinFn {
-            name: PLANNED.to_owned(),
-            arity: reference.arity + 2,
-            args: fields![
-                planned.encode(),
-                RuntimeVal::String(reference.name.to_string())
-            ],
-        }
+        reference.with_plan(plan)
+    }
+
+    /// The function that joins values by the plan for `reference` in a function with the
+    /// evidence `outer`. `None` when their type needs no plan.
+    pub(super) fn planned_joining(
+        &self,
+        reference: &ComparisonRef,
+        outer: Option<&Rc<Evidence>>,
+    ) -> Option<RuntimeVal> {
+        let plan = self.plan_of(reference, outer);
+        let is_needed = self.joins_fixed(plan)
+            || self.has_written_comparison()
+                && !matches!(self.plan_node(plan), CompareNode::Structural);
+        is_needed.then(|| reference.with_plan(plan))
+    }
+
+    fn plan_of(&self, reference: &ComparisonRef, outer: Option<&Rc<Evidence>>) -> PlanId {
+        Cached::get(&reference.cache, outer).unwrap_or_else(|| {
+            let ty = match outer {
+                Some(outer) => self.types.borrow_mut().substitute(reference.ty, outer),
+                None => reference.ty,
+            };
+            let plan = self.plans.borrow_mut().plan(ty, reference.kind);
+            Cached::set(&reference.cache, outer, plan);
+            plan
+        })
+    }
+
+    fn joins_fixed(&self, plan: PlanId) -> bool {
+        let plans = self.plans.borrow();
+        plans.joins_fixed(&self.types.borrow(), plans.compared_type(plan))
+    }
+
+    /// The fixed-width integer that a value of the type of `plan`, a `Sum` or a `Product`,
+    /// has.
+    pub(super) fn total_type(&self, plan: PlanId) -> Option<FixedTy> {
+        let types = self.types.borrow();
+        let (_, args) = types.parts(self.plans.borrow().compared_type(plan))?;
+        FixedTy::from_name(types.head_name(*args.first()?)?)
+    }
+
+    /// The plan for the type that the `Semigroup` instance of the type of `plan` is derived
+    /// via.
+    pub(super) fn joined_via(&self, plan: PlanId) -> Option<PlanId> {
+        let mut types = self.types.borrow_mut();
+        let mut plans = self.plans.borrow_mut();
+        let ty = plans.compared_type(plan);
+        let name = types.parts(ty)?.0.to_owned();
+        let via = plans.via_type(&name, ty, "Semigroup", &mut types)?;
+        Some(plans.plan(via, CompareKind::Ord))
+    }
+
+    /// The plans for the fields of the constructor `ctor` of the type of `plan`.
+    pub(super) fn joined_fields(&self, plan: PlanId, ctor: &str) -> Option<Vec<PlanId>> {
+        let mut types = self.types.borrow_mut();
+        let mut plans = self.plans.borrow_mut();
+        let ty = plans.compared_type(plan);
+        let name = types.parts(ty)?.0.to_owned();
+        let ctors = plans.fields(&name, ty, &mut types)?;
+        let (_, fields) = ctors.into_iter().find(|(name, _)| name == ctor)?;
+        let fields = fields.into_iter();
+        Some(fields.map(|ty| plans.plan(ty, CompareKind::Ord)).collect())
     }
 
     /// How a builtin joins values whose type is not known.
@@ -721,4 +812,21 @@ impl ClassRuntime {
             _ => Vec::new(),
         }
     }
+}
+
+/// `goals` for the types of the function around the reference.
+fn close(
+    goals: &[Constraint<TypeId>],
+    outer: Option<&Rc<Evidence>>,
+    types: &mut TypeTable,
+) -> Vec<Constraint<TypeId>> {
+    goals
+        .iter()
+        .map(|(class, args)| {
+            let args = args
+                .iter()
+                .map(|&ty| outer.map_or(ty, |outer| types.substitute(ty, outer)));
+            (class.clone(), args.collect())
+        })
+        .collect()
 }

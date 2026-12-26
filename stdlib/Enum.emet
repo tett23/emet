@@ -8,5 +8,15 @@ pub class Enum a where {
 }
 
 pub enumFromTo :: Enum a => a -> a -> List a
+enumFromTo from to = List.map toEnum (up (fromEnum from) (fromEnum to))
+  where {
+    up :: Int -> Int -> List Int
+    up i n = i > n ? [] : (i : up (i + 1) n)
+  }
 
 pub enumFromThenTo :: Enum a => a -> a -> a -> List a
+enumFromThenTo from next to = List.map toEnum (go (fromEnum from) (fromEnum next - fromEnum from) (fromEnum to))
+  where {
+    go :: Int -> Int -> Int -> List Int
+    go i step n = (step >= 0 ? i > n : i < n) ? [] : (i : go (i + step) step n)
+  }

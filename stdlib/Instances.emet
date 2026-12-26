@@ -1,0 +1,482 @@
+-- The bodies of the instances that the compiler implements, for the types whose elements use
+-- an instance that a program writes, and for the targets without an implementation (Emet ADR
+-- 0156). The variables have the names that the compiler gives them. No program can import
+-- this module.
+import std::Show
+import std::builtin::{showField, quoteString, quoteChar, refill}
+import std::Semigroup
+import std::Monoid
+import std::Functor
+import std::Applicative
+import std::Monad
+import std::MonadFail
+import std::Foldable
+import std::Traversable
+import std::Bounded
+import std::Ix
+import std::Ord::{Down}
+import std::Array
+import std::Identity::{Identity}
+import std::NonEmpty::{NonEmpty}
+import std::Tree::{Tree}
+import std::IntMap::{IntMap}
+import std::Sequence::{Seq}
+import std::Semigroupoid
+import std::Category
+import std::Arrow
+import std::MonadPlus
+import std::MonadFix
+
+instance Show Bool where {
+  show True = "True"
+  show False = "False"
+}
+
+instance Show Unit where {
+  show _ = "()"
+}
+
+instance Show Ordering where {
+  show LT = "LT"
+  show EQ = "EQ"
+  show GT = "GT"
+}
+
+instance Show Char where {
+  show c = quoteChar c
+}
+
+instance Show String where {
+  show s = quoteString s
+}
+
+instance Show a => Show (List a) where {
+  show xs = "[" ++ String.intercalate ", " (List.map (\x -> show x) xs) ++ "]"
+}
+
+instance Show a => Show (Maybe a) where {
+  show Nothing = "Nothing"
+  show (Just x) = "Just " ++ showField x
+}
+
+instance (Show a, Show b) => Show (Either a b) where {
+  show (Left x) = "Left " ++ showField x
+  show (Right x) = "Right " ++ showField x
+}
+
+instance Show a => Show (NonEmpty a) where {
+  show (NonEmpty x xs) = "NonEmpty " ++ showField x ++ " " ++ show xs
+}
+
+instance Show a => Show (Tree a) where {
+  show (Node x ts) = "Node " ++ showField x ++ " " ++ show ts
+}
+
+instance Show a => Show (Identity a) where {
+  show (Identity x) = "Identity " ++ showField x
+}
+
+instance Show a => Show (Down a) where {
+  show (Down x) = "Down " ++ showField x
+}
+
+instance Show a => Show (Sum a) where {
+  show (Sum x) = "Sum " ++ showField x
+}
+
+instance Show a => Show (Product a) where {
+  show (Product x) = "Product " ++ showField x
+}
+
+instance Show a => Show (Generically a) where {
+  show (Generically x) = "Generically " ++ showField x
+}
+
+instance (Show a, Show b) => Show (a, b) where {
+  show (a, b) = "(" ++ show a ++ ", " ++ show b ++ ")"
+}
+
+instance (Show a, Show b, Show c) => Show (a, b, c) where {
+  show (a, b, c) = "(" ++ show a ++ ", " ++ show b ++ ", " ++ show c ++ ")"
+}
+
+instance (Show a, Show b, Show c, Show d) => Show (a, b, c, d) where {
+  show (a, b, c, d) = "(" ++ show a ++ ", " ++ show b ++ ", " ++ show c ++ ", " ++ show d ++ ")"
+}
+
+instance (Show a, Show b) => Show (Array a b) where {
+  show xs = "Array " ++ show (Array.bounds xs) ++ " " ++ show (List.length (Array.elems xs))
+}
+
+instance Semigroup String where {
+  append x y = x ++ y
+}
+
+instance Monoid String where {
+  mempty = ""
+}
+
+instance Semigroup Unit where {
+  append _ _ = ()
+}
+
+instance Monoid Unit where {
+  mempty = ()
+}
+
+instance Semigroup Ordering where {
+  append LT _ = LT
+  append EQ y = y
+  append GT _ = GT
+}
+
+instance Monoid Ordering where {
+  mempty = EQ
+}
+
+instance Semigroup (List a) where {
+  append xs ys = xs ++ ys
+}
+
+instance Monoid (List a) where {
+  mempty = []
+}
+
+instance Semigroup a => Semigroup (Maybe a) where {
+  append Nothing y = y
+  append x Nothing = x
+  append (Just x) (Just y) = Just (append x y)
+}
+
+instance Semigroup a => Monoid (Maybe a) where {
+  mempty = Nothing
+}
+
+instance (Semigroup a, Semigroup b) => Semigroup (a, b) where {
+  append (a, b) (x, y) = (append a x, append b y)
+}
+
+instance (Monoid a, Monoid b) => Monoid (a, b) where {
+  mempty = (mempty, mempty)
+}
+
+instance (Semigroup a, Semigroup b, Semigroup c) => Semigroup (a, b, c) where {
+  append (a, b, c) (x, y, z) = (append a x, append b y, append c z)
+}
+
+instance (Monoid a, Monoid b, Monoid c) => Monoid (a, b, c) where {
+  mempty = (mempty, mempty, mempty)
+}
+
+instance Semigroup (NonEmpty a) where {
+  append (NonEmpty x xs) (NonEmpty y ys) = NonEmpty x (xs ++ (y : ys))
+}
+
+instance Semigroup (Either a b) where {
+  append (Left _) y = y
+  append x _ = x
+}
+
+instance (Bounded a, Bounded b) => Bounded (a, b) where {
+  minBound = (minBound, minBound)
+  maxBound = (maxBound, maxBound)
+}
+
+instance (Bounded a, Bounded b, Bounded c) => Bounded (a, b, c) where {
+  minBound = (minBound, minBound, minBound)
+  maxBound = (maxBound, maxBound, maxBound)
+}
+
+instance (Ix a, Ix b) => Ix (a, b) where {
+  range ((a, b), (c, d)) = List.concatMap (\x -> List.map (\y -> (x, y)) (range (b, d))) (range (a, c))
+  index ((a, b), (c, d)) (x, y) = index (a, c) x * List.length (range (b, d)) + index (b, d) y
+  inRange ((a, b), (c, d)) (x, y) = inRange (a, c) x && inRange (b, d) y
+  rangeSize ((a, b), (c, d)) = List.length (range (a, c)) * List.length (range (b, d))
+}
+
+instance Functor List where {
+  fmap f xs = List.map f xs
+  mapConst x ys = List.map (\_ -> x) ys
+}
+
+instance Applicative List where {
+  pure x = [x]
+  ap fs xs = List.concatMap (\f -> List.map f xs) fs
+  liftA2 f xs ys = List.concatMap (\x -> List.map (\y -> f x y) ys) xs
+}
+
+instance Monad List where {
+  bind xs f = List.concatMap f xs
+  seq xs ys = List.concatMap (\_ -> ys) xs
+}
+
+instance MonadFail List where {
+  fail _ = []
+}
+
+instance Foldable List where {
+  foldMap _ [] = mempty
+  foldMap f (x : xs) = append (f x) (foldMap f xs)
+  foldr f z xs = List.foldr f z xs
+  foldl' f z xs = List.foldl' f z xs
+}
+
+instance Traversable List where {
+  traverse _ [] = pure []
+  traverse f (x : xs) = ap (fmap (\y -> \ys -> y : ys) (f x)) (traverse f xs)
+  sequenceA [] = pure []
+  sequenceA (x : xs) = ap (fmap (\y -> \ys -> y : ys) x) (sequenceA xs)
+}
+
+instance Functor Maybe where {
+  fmap _ Nothing = Nothing
+  fmap f (Just x) = Just (f x)
+  mapConst _ Nothing = Nothing
+  mapConst x (Just _) = Just x
+}
+
+instance Applicative Maybe where {
+  pure x = Just x
+  ap (Just f) (Just x) = Just (f x)
+  ap _ _ = Nothing
+  liftA2 f (Just x) (Just y) = Just (f x y)
+  liftA2 _ _ _ = Nothing
+}
+
+instance Monad Maybe where {
+  bind Nothing _ = Nothing
+  bind (Just x) f = f x
+  seq Nothing _ = Nothing
+  seq (Just _) y = y
+}
+
+instance MonadFail Maybe where {
+  fail _ = Nothing
+}
+
+instance Foldable Maybe where {
+  foldMap _ Nothing = mempty
+  foldMap f (Just x) = f x
+  foldr _ z Nothing = z
+  foldr f z (Just x) = f x z
+  foldl' _ z Nothing = z
+  foldl' f z (Just x) = f z x
+}
+
+instance Traversable Maybe where {
+  traverse _ Nothing = pure Nothing
+  traverse f (Just x) = fmap (\y -> Just y) (f x)
+  sequenceA Nothing = pure Nothing
+  sequenceA (Just x) = fmap (\y -> Just y) x
+}
+
+instance Functor (Either a) where {
+  fmap _ (Left e) = Left e
+  fmap f (Right x) = Right (f x)
+  mapConst _ (Left e) = Left e
+  mapConst x (Right _) = Right x
+}
+
+instance Applicative (Either a) where {
+  pure x = Right x
+  ap (Left e) _ = Left e
+  ap (Right _) (Left e) = Left e
+  ap (Right f) (Right x) = Right (f x)
+  liftA2 _ (Left e) _ = Left e
+  liftA2 _ (Right _) (Left e) = Left e
+  liftA2 f (Right x) (Right y) = Right (f x y)
+}
+
+instance Monad (Either a) where {
+  bind (Left e) _ = Left e
+  bind (Right x) f = f x
+  seq (Left e) _ = Left e
+  seq (Right _) y = y
+}
+
+instance Foldable (Either a) where {
+  foldMap _ (Left _) = mempty
+  foldMap f (Right x) = f x
+  foldr _ z (Left _) = z
+  foldr f z (Right x) = f x z
+  foldl' _ z (Left _) = z
+  foldl' f z (Right x) = f z x
+}
+
+instance Traversable (Either a) where {
+  traverse _ (Left e) = pure (Left e)
+  traverse f (Right x) = fmap (\y -> Right y) (f x)
+  sequenceA (Left e) = pure (Left e)
+  sequenceA (Right x) = fmap (\y -> Right y) x
+}
+
+instance Functor NonEmpty where {
+  fmap f xs = NonEmpty.map f xs
+  mapConst x ys = NonEmpty.map (\_ -> x) ys
+}
+
+instance Applicative NonEmpty where {
+  pure x = NonEmpty x []
+  ap fs xs = case (ap (NonEmpty.toList fs) (NonEmpty.toList xs)) of { (y : ys) -> NonEmpty y ys }
+  liftA2 f xs ys = case (liftA2 f (NonEmpty.toList xs) (NonEmpty.toList ys)) of { (y : ys) -> NonEmpty y ys }
+}
+
+instance Monad NonEmpty where {
+  bind xs f = case (List.concatMap (\x -> NonEmpty.toList (f x)) (NonEmpty.toList xs)) of { (y : ys) -> NonEmpty y ys }
+  seq xs ys = case (seq (NonEmpty.toList xs) (NonEmpty.toList ys)) of { (y : ys) -> NonEmpty y ys }
+}
+
+instance Foldable NonEmpty where {
+  foldMap f (NonEmpty x []) = f x
+  foldMap f (NonEmpty x (y : ys)) = append (f x) (foldMap f (NonEmpty y ys))
+  foldr f z xs = List.foldr f z (NonEmpty.toList xs)
+  foldl' f z xs = List.foldl' f z (NonEmpty.toList xs)
+}
+
+instance Traversable NonEmpty where {
+  traverse f (NonEmpty x xs) = ap (fmap (\y -> \ys -> NonEmpty y ys) (f x)) (traverse f xs)
+  sequenceA (NonEmpty x xs) = ap (fmap (\y -> \ys -> NonEmpty y ys) x) (sequenceA xs)
+}
+
+instance Functor Tree where {
+  fmap f (Node x ts) = Node (f x) (List.map (\t -> fmap f t) ts)
+  mapConst x t = fmap (\_ -> x) t
+}
+
+instance Foldable Tree where {
+  foldMap f t = foldMap f (Tree.flatten t)
+  foldr f z t = List.foldr f z (Tree.flatten t)
+  foldl' f z t = List.foldl' f z (Tree.flatten t)
+}
+
+instance Traversable Tree where {
+  traverse f (Node x ts) = ap (fmap (\y -> \us -> Node y us) (f x)) (traverse (\t -> traverse f t) ts)
+  sequenceA (Node x ts) = ap (fmap (\y -> \us -> Node y us) x) (traverse (\t -> sequenceA t) ts)
+}
+
+instance Functor Identity where {
+  fmap f (Identity x) = Identity (f x)
+  mapConst x (Identity _) = Identity x
+}
+
+instance Applicative Identity where {
+  pure x = Identity x
+  ap (Identity f) (Identity x) = Identity (f x)
+  liftA2 f (Identity x) (Identity y) = Identity (f x y)
+}
+
+instance Monad Identity where {
+  bind (Identity x) f = f x
+  seq (Identity _) y = y
+}
+
+instance Foldable Identity where {
+  foldMap f (Identity x) = f x
+  foldr f z (Identity x) = f x z
+  foldl' f z (Identity x) = f z x
+}
+
+instance Traversable Identity where {
+  traverse f (Identity x) = fmap (\y -> Identity y) (f x)
+  sequenceA (Identity x) = fmap (\y -> Identity y) x
+}
+
+instance Foldable (Map k) where {
+  foldMap f m = foldMap f (Map.elems m)
+  foldr f z m = List.foldr f z (Map.elems m)
+  foldl' f z m = List.foldl' f z (Map.elems m)
+}
+
+instance Traversable (Map k) where {
+  traverse f m = fmap (\ys -> refill m ys) (traverse f (Map.elems m))
+  sequenceA m = fmap (\ys -> refill m ys) (sequenceA (Map.elems m))
+}
+
+instance Foldable Set where {
+  foldMap f s = foldMap f (Set.toList s)
+  foldr f z s = List.foldr f z (Set.toList s)
+  foldl' f z s = List.foldl' f z (Set.toList s)
+}
+
+instance Foldable IntMap where {
+  foldMap f m = foldMap (\(_, x) -> f x) (IntMap.toList m)
+  foldr f z m = List.foldr (\(_, x) -> \y -> f x y) z (IntMap.toList m)
+  foldl' f z m = List.foldl' (\y -> \(_, x) -> f y x) z (IntMap.toList m)
+}
+
+instance Traversable IntMap where {
+  traverse f m = fmap IntMap.fromList (traverse (\(i, x) -> fmap (\y -> (i, y)) (f x)) (IntMap.toList m))
+  sequenceA m = fmap IntMap.fromList (traverse (\(i, x) -> fmap (\y -> (i, y)) x) (IntMap.toList m))
+}
+
+instance Foldable Seq where {
+  foldMap f s = foldMap f (Sequence.toList s)
+  foldr f z s = List.foldr f z (Sequence.toList s)
+  foldl' f z s = List.foldl' f z (Sequence.toList s)
+}
+
+instance Traversable Seq where {
+  traverse f s = fmap Sequence.fromList (traverse f (Sequence.toList s))
+  sequenceA s = fmap Sequence.fromList (sequenceA (Sequence.toList s))
+}
+
+instance Foldable DenseArray where {
+  foldMap f a = foldMap f (Array.denseToList a)
+  foldr f z a = List.foldr f z (Array.denseToList a)
+  foldl' f z a = List.foldl' f z (Array.denseToList a)
+}
+
+instance Traversable DenseArray where {
+  traverse f a = fmap Array.denseFromList (traverse f (Array.denseToList a))
+  sequenceA a = fmap Array.denseFromList (sequenceA (Array.denseToList a))
+}
+
+instance Foldable (Array i) where {
+  foldMap f a = foldMap f (Array.elems a)
+  foldr f z a = List.foldr f z (Array.elems a)
+  foldl' f z a = List.foldl' f z (Array.elems a)
+}
+
+instance Traversable (Array i) where {
+  traverse f a = fmap (\ys -> refill a ys) (traverse f (Array.elems a))
+  sequenceA a = fmap (\ys -> refill a ys) (sequenceA (Array.elems a))
+}
+
+instance Monad m => Semigroupoid (Kleisli m) where {
+  comp (Kleisli g) (Kleisli f) = Kleisli (\x -> bind (f x) g)
+}
+
+instance Monad m => Category (Kleisli m) where {
+  cid = Kleisli (\x -> pure x)
+}
+
+instance Monad m => Arrow (Kleisli m) where {
+  arr f = Kleisli (\x -> pure (f x))
+  firstA (Kleisli f) = Kleisli (\(x, z) -> bind (f x) (\y -> pure (y, z)))
+  secondA (Kleisli f) = Kleisli (\(z, x) -> bind (f x) (\y -> pure (z, y)))
+  splitA (Kleisli f) (Kleisli g) = Kleisli (\(x, z) -> bind (f x) (\y -> bind (g z) (\w -> pure (y, w))))
+  fanout (Kleisli f) (Kleisli g) = Kleisli (\x -> bind (f x) (\y -> bind (g x) (\z -> pure (y, z))))
+}
+
+instance Monad m => ArrowChoice (Kleisli m) where {
+  leftA (Kleisli f) = Kleisli (Either.either (\x -> bind (f x) (\y -> pure (Left y))) (\z -> pure (Right z)))
+  rightA (Kleisli f) = Kleisli (Either.either (\z -> pure (Left z)) (\x -> bind (f x) (\y -> pure (Right y))))
+  splitChoice (Kleisli f) (Kleisli g) = Kleisli (Either.either (\x -> bind (f x) (\y -> pure (Left y))) (\z -> bind (g z) (\w -> pure (Right w))))
+  fanin (Kleisli f) (Kleisli g) = Kleisli (Either.either f g)
+}
+
+instance Monad m => ArrowApply (Kleisli m) where {
+  appA = Kleisli (\(k, x) -> Arrow.runKleisli k x)
+}
+
+instance MonadPlus m => ArrowZero (Kleisli m) where {
+  zeroArrow = Kleisli (\_ -> mzero)
+}
+
+instance MonadPlus m => ArrowPlus (Kleisli m) where {
+  plusArrow (Kleisli f) (Kleisli g) = Kleisli (\x -> mplus (f x) (g x))
+}
+
+instance MonadFix m => ArrowLoop (Kleisli m) where {
+  loopA (Kleisli f) = Kleisli (\x -> bind (mfix (\r -> f (x, lazy (case r of { (_, d) -> d })))) (\(y, _) -> pure y))
+}

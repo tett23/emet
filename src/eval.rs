@@ -452,6 +452,9 @@ enum EvalExpr {
     EvidenceFn(Rc<classes::FunctionRef>),
     /// An operator or a builtin that may compare by a written instance (Emet ADR 0152).
     Comparison(Rc<classes::ComparisonRef>),
+    /// A builtin that joins values, by the plan for their type or, when the type needs none,
+    /// by the expression.
+    Joined(Rc<classes::ComparisonRef>, EvalExprRef),
     /// A method of a class that a program declares, with the types that the type checker
     /// resolved for the class (Emet ADR 0155).
     DeclaredMethod(Rc<classes::MethodRef>),
@@ -3085,7 +3088,11 @@ fn comparison_ref(
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
 ) -> Option<classes::ComparisonRef> {
-    if !ctx.classes.has_written_comparison() {
+    let is_joined = || {
+        let sites = ctx.class_sites;
+        sites.is_some_and(|sites| sites.numbers.is_joined(expr.span))
+    };
+    if !ctx.classes.has_written_comparison() && !is_joined() {
         return None;
     }
     let canonical = standard_canonical(&expr.node, locals, ctx)?;
@@ -3108,19 +3115,29 @@ fn lower_selected_expr(
     locals: &BTreeSet<String>,
     ctx: &LowerCtx<'_>,
 ) -> EvalExprRef {
-    if let Some(reference) = comparison_ref(expr, locals, ctx) {
-        return EvalExprRef::new(EvalExpr::Comparison(Rc::new(reference)));
-    }
+    let comparison = comparison_ref(expr, locals, ctx).map(Rc::new);
+    let joined = match comparison {
+        Some(reference) if !reference.is_joined() => {
+            return EvalExprRef::new(EvalExpr::Comparison(reference));
+        }
+        joined => joined,
+    };
     if let Some(sites) = ctx.class_sites
         && let Some(canonical) = written_canonical(expr, locals, ctx)
         && let Some(reference) = ctx.classes.standard_ref(sites, &canonical, expr.span)
     {
         let fallback = lower_unwritten_expr(expr, locals, ctx);
-        return ctx
-            .classes
-            .standard_expr(reference, sites, &canonical, expr.span, fallback);
+        return ctx.classes.standard_expr(
+            reference,
+            joined.as_ref(),
+            sites,
+            &canonical,
+            expr.span,
+            fallback,
+        );
     }
-    lower_unwritten_expr(expr, locals, ctx)
+    let builtin = lower_unwritten_expr(expr, locals, ctx);
+    classes::or_joined(joined.as_ref(), builtin)
 }
 
 /// The canonical name of the method or function of the standard library that `expr` names,
@@ -4638,6 +4655,10 @@ enum WriterHandlerMode {
     Run,
     Exec,
     Listen,
+    /// Keeps the values in a list (Emet ADR 0156).
+    Told,
+    /// Also tells them to the handler around it.
+    ToldAgain,
 }
 
 #[derive(Debug, Clone)]
@@ -4653,6 +4674,8 @@ enum StdEffectKind {
         acc: Option<RuntimeVal>,
         mempty_fallback: RuntimeVal,
         mode: WriterHandlerMode,
+        /// How the handler joins the values, when the type tells.
+        joined: Option<Planned>,
     },
     ExceptRun,
     ExceptCatch {
@@ -6676,6 +6699,17 @@ impl<'a> Machine<'a> {
                     .planned_comparison(reference, env.evidence()),
                 tail,
             }),
+            EvalExpr::Joined(reference, builtin) => {
+                let classes = &self.program.classes;
+                Ok(match classes.planned_joining(reference, env.evidence()) {
+                    Some(val) => Control::ApplyVal { val, tail },
+                    None => Control::Eval {
+                        expr: builtin.clone(),
+                        env,
+                        tail,
+                    },
+                })
+            }
             EvalExpr::DeclaredMethod(method) => {
                 match self.program.classes.select(method, env.evidence()) {
                     classes::Selected::Function(fn_def, Some(evidence)) => {
@@ -7227,12 +7261,14 @@ impl<'a> Machine<'a> {
                 acc,
                 mempty_fallback,
                 mode,
+                ..
             } => {
                 let w_final = acc.unwrap_or(mempty_fallback);
                 let out = match mode {
-                    WriterHandlerMode::Run | WriterHandlerMode::Listen => {
-                        RuntimeVal::Tuple(fields![val, w_final])
-                    }
+                    WriterHandlerMode::Run
+                    | WriterHandlerMode::Listen
+                    | WriterHandlerMode::Told
+                    | WriterHandlerMode::ToldAgain => RuntimeVal::Tuple(fields![val, w_final]),
                     WriterHandlerMode::Exec => w_final,
                 };
                 Ok(Control::ApplyVal {
@@ -7305,24 +7341,43 @@ impl<'a> Machine<'a> {
             }
             "tell" => {
                 let w = args.into_iter().next().unwrap_or(RuntimeVal::Unit);
-                let order = self.joined_order();
                 let mut cur_idx = handler_idx;
                 loop {
+                    let joined = match &self.kont[cur_idx] {
+                        Frame::StdEffectHandler {
+                            kind: StdEffectKind::Writer { joined, .. },
+                            ..
+                        } => *joined,
+                        _ => None,
+                    };
+                    let order = self.joined_order_by(joined);
                     let is_listen = match &mut self.kont[cur_idx] {
                         Frame::StdEffectHandler {
                             kind: StdEffectKind::Writer { acc, mode, .. },
                             ..
                         } => {
+                            let is_told = matches!(
+                                mode,
+                                WriterHandlerMode::Told | WriterHandlerMode::ToldAgain
+                            );
+                            let told = if is_told {
+                                vec_to_list_val(vec![w.clone()])
+                            } else {
+                                w.clone()
+                            };
                             *acc = match acc.take() {
-                                None => Some(w.clone()),
+                                None => Some(told),
                                 Some(prev) => Some(semigroup_append_vals(
                                     prev,
-                                    w.clone(),
+                                    told,
                                     &order,
                                     &self.program.derived_via,
                                 )?),
                             };
-                            *mode == WriterHandlerMode::Listen
+                            matches!(
+                                mode,
+                                WriterHandlerMode::Listen | WriterHandlerMode::ToldAgain
+                            )
                         }
                         _ => false,
                     };
@@ -10931,11 +10986,30 @@ impl<'a> Machine<'a> {
                         acc: None,
                         mempty_fallback,
                         mode,
+                        joined: self.order.planned.as_ref().map(|(planned, _)| *planned),
                     },
                     saved_hint_len: self.target_type_hints.len(),
                     tail,
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
+            }
+            ("builtin.told" | "builtin.toldAgain", [thunk]) => {
+                let mode = if name == "builtin.told" {
+                    WriterHandlerMode::Told
+                } else {
+                    WriterHandlerMode::ToldAgain
+                };
+                self.kont.push(Frame::StdEffectHandler {
+                    kind: StdEffectKind::Writer {
+                        acc: None,
+                        mempty_fallback: vec_to_list_val(Vec::new()),
+                        mode,
+                        joined: None,
+                    },
+                    saved_hint_len: self.target_type_hints.len(),
+                    tail,
+                });
+                self.apply_saturated_ctrl(thunk.clone(), vec![RuntimeVal::Unit], false)
             }
             ("Effect.runExcept", [thunk]) => {
                 let f = thunk.clone();
@@ -13753,6 +13827,14 @@ impl<'a> Machine<'a> {
                 .map(RuntimeVal::String)
                 .map_err(map_num_err),
             ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
+            ("builtin.enclose", [value, RuntimeVal::String(shown)]) => {
+                let shown = if is_compound(value) {
+                    format!("({shown})")
+                } else {
+                    shown.to_string()
+                };
+                Ok(RuntimeVal::String(shown))
+            }
             ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
                 let op = CompareOp::method(name).expect("a method that compares");
                 self.order.choose(op, a.clone(), b.clone())
@@ -15660,6 +15742,75 @@ impl<'a> Machine<'a> {
                 let e = runtime_int_to_usize(end).clamp(s, len);
                 Ok(RuntimeVal::DenseArrayVal(Rc::from(elems[s..e].to_vec())))
             }
+            // ---- The positions of an array (Emet ADR 0156) ----
+            ("builtin.refill", [RuntimeVal::ArrayVal(arr), RuntimeVal::List(elems)]) => {
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: arr.lo.clone(),
+                    hi: arr.hi.clone(),
+                    elems: list_cell_to_vec(elems).into(),
+                })))
+            }
+            ("builtin.refill", [map, RuntimeVal::List(elems)]) => {
+                let keys = unpack_map_entries(map)?.into_iter().map(|(key, _)| key);
+                Ok(pack_map_entries(
+                    keys.zip(list_cell_to_vec(elems)).collect(),
+                ))
+            }
+            ("builtin.positions", [len]) => {
+                let last = runtime_int_to_usize(len) as i64 - 1;
+                Ok(RuntimeVal::Tuple(fields![
+                    RuntimeVal::Int(BigInt::from_i64(0)),
+                    RuntimeVal::Int(BigInt::from_i64(last)),
+                ]))
+            }
+            ("builtin.rebound", [RuntimeVal::Tuple(bounds), RuntimeVal::ArrayVal(arr)])
+                if bounds.len() == 2 =>
+            {
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: bounds[0].clone(),
+                    hi: bounds[1].clone(),
+                    elems: Rc::clone(&arr.elems),
+                })))
+            }
+            ("builtin.slots", [RuntimeVal::ArrayVal(arr)]) => {
+                let last = arr.elems.len() as i64 - 1;
+                Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
+                    lo: RuntimeVal::Int(BigInt::from_i64(0)),
+                    hi: RuntimeVal::Int(BigInt::from_i64(last)),
+                    elems: Rc::clone(&arr.elems),
+                })))
+            }
+            (
+                "builtin.newMutSlots" | "builtin.newSTSlots",
+                [RuntimeVal::Tuple(bounds), len, init],
+            ) if bounds.len() == 2 => {
+                let elems = vec![init.clone(); runtime_int_to_usize(len)];
+                Ok(RuntimeVal::MutArrayVal(Rc::new(std::cell::RefCell::new(
+                    MutArrayData {
+                        lo: bounds[0].clone(),
+                        hi: bounds[1].clone(),
+                        elems,
+                    },
+                ))))
+            }
+            ("builtin.readMutSlot" | "builtin.readSTSlot", [RuntimeVal::MutArrayVal(arr), at]) => {
+                let arr = arr.borrow();
+                let at = runtime_int_to_i64(at).and_then(|at| usize::try_from(at).ok());
+                Ok(match at.and_then(|at| arr.elems.get(at)) {
+                    Some(value) => make_just(value.clone()),
+                    None => make_nothing(),
+                })
+            }
+            (
+                "builtin.writeMutSlot" | "builtin.writeSTSlot",
+                [RuntimeVal::MutArrayVal(arr), at, value],
+            ) => {
+                let mut arr = arr.borrow_mut();
+                let at = runtime_int_to_i64(at).and_then(|at| usize::try_from(at).ok());
+                let slot = at.and_then(|at| arr.elems.get_mut(at));
+                let is_written = slot.map(|slot| *slot = value.clone()).is_some();
+                Ok(RuntimeVal::Bool(is_written))
+            }
             // ---- ST / Mut ----
             ("ST.newSTRef", [v]) | ("Mut.newMutRef", [v]) => Ok(RuntimeVal::MutRefVal(Rc::new(
                 std::cell::RefCell::new(v.clone()),
@@ -16956,10 +17107,7 @@ fn semigroup_append_vals(
                 ..
             },
         ) if ta == tb && ca == cb && ta == "Sum" && fa.len() == 1 && fb.len() == 1 => {
-            let (Some(na), Some(nb)) = (to_numeric(&fa[0]), to_numeric(&fb[0])) else {
-                return Err(Machine::err("E02101", "numeric operation on non-number"));
-            };
-            let sum = eval_numeric_binop(BinOp::Add, &na, &nb, &mut &*order.meter)?;
+            let sum = join_totals(BinOp::Add, &fa[0], &fb[0], order)?;
             Ok(RuntimeVal::Data {
                 type_name: ta,
                 ctor_name: ca,
@@ -16985,10 +17133,7 @@ fn semigroup_append_vals(
                 ..
             },
         ) if ta == tb && ca == cb && ta == "Product" && fa.len() == 1 && fb.len() == 1 => {
-            let (Some(na), Some(nb)) = (to_numeric(&fa[0]), to_numeric(&fb[0])) else {
-                return Err(Machine::err("E02101", "numeric operation on non-number"));
-            };
-            let prod = eval_numeric_binop(BinOp::Mul, &na, &nb, &mut &*order.meter)?;
+            let prod = join_totals(BinOp::Mul, &fa[0], &fb[0], order)?;
             Ok(RuntimeVal::Data {
                 type_name: ta,
                 ctor_name: ca,
@@ -17017,13 +17162,9 @@ fn semigroup_append_vals(
             if let Some(via) = derived_via.get(&("Semigroup".to_owned(), ta.clone())) {
                 if via == "Generically" {
                     let mut out = Vec::with_capacity(fa.len());
-                    for (x, y) in fa.into_iter().zip(fb) {
-                        out.push(semigroup_append_vals(
-                            x,
-                            y,
-                            &order.unknown_part(),
-                            derived_via,
-                        )?);
+                    let orders = order.joined_fields(&ca, fa.len());
+                    for ((x, y), order) in fa.into_iter().zip(fb).zip(&orders) {
+                        out.push(semigroup_append_vals(x, y, order, derived_via)?);
                     }
                     return Ok(RuntimeVal::Data {
                         type_name: ta,
@@ -17051,7 +17192,7 @@ fn semigroup_append_vals(
                         field_names: None,
                         test_registration: None,
                     };
-                    let res = semigroup_append_vals(wa, wb, &order.unknown_part(), derived_via)?;
+                    let res = semigroup_append_vals(wa, wb, &order.joined_via(), derived_via)?;
                     if let RuntimeVal::Data { fields, .. } = res {
                         return Ok(RuntimeVal::Data {
                             type_name: ta,
@@ -17074,6 +17215,23 @@ fn semigroup_append_vals(
             "no Semigroup instance for runtime values",
         )),
     }
+}
+
+/// Joins the numbers of two `Sum`s or `Product`s with `op`. A fixed-width result that is out of
+/// range stops the program, like the operator (Emet ADR 0144).
+fn join_totals(
+    op: BinOp,
+    a: &RuntimeVal,
+    b: &RuntimeVal,
+    order: &ValueOrder<'_>,
+) -> EvalRes<RuntimeVal> {
+    if let Some(ty) = order.total_type() {
+        return integers::arithmetic(op, ty, a, b);
+    }
+    let (Some(a), Some(b)) = (to_numeric(a), to_numeric(b)) else {
+        return Err(Machine::err("E02101", "numeric operation on non-number"));
+    };
+    eval_numeric_binop(op, &a, &b, &mut &*order.meter)
 }
 
 fn mempty_for_type_expr(ty: Option<&TypeExpr>) -> RuntimeVal {
@@ -17994,6 +18152,15 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
 }
 
 /// The text of `val`. The digits of a large number count as steps.
+/// Whether `show` puts `val` in parentheses as a field of a constructor.
+fn is_compound(val: &RuntimeVal) -> bool {
+    match val {
+        RuntimeVal::Data { fields, .. } => !fields.is_empty(),
+        RuntimeVal::Bytes(_) | RuntimeVal::ByteString(_) => true,
+        _ => false,
+    }
+}
+
 fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, NumericError> {
     Ok(match val {
         RuntimeVal::Unit => "()".to_owned(),
@@ -18055,14 +18222,13 @@ fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, 
             } else {
                 let parts: Vec<String> = fields
                     .iter()
-                    .map(|f| match f {
-                        RuntimeVal::Data { fields: fs, .. } if !fs.is_empty() => {
-                            Ok(format!("({})", show_metered(f, meter)?))
-                        }
-                        RuntimeVal::Bytes(_) | RuntimeVal::ByteString(_) => {
-                            Ok(format!("({})", show_metered(f, meter)?))
-                        }
-                        _ => show_metered(f, meter),
+                    .map(|f| {
+                        let shown = show_metered(f, meter)?;
+                        Ok(if is_compound(f) {
+                            format!("({shown})")
+                        } else {
+                            shown
+                        })
                     })
                     .collect::<Result<_, _>>()?;
                 format!("{ctor_name} {}", parts.join(" "))

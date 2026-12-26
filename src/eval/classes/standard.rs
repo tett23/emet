@@ -4,6 +4,9 @@ use super::*;
 use crate::diagnostic::RelatedSpan;
 use crate::standard_classes::{self, CheckedModule};
 
+/// A function that has only the body of the standard library.
+const SHOW_FIELD: &str = "builtin.showField";
+
 impl ClassRuntime {
     /// Whether the program writes an instance of a standard class other than `Eq` and `Ord`.
     pub(in super::super) const fn has_written_standard(&self) -> bool {
@@ -20,7 +23,14 @@ impl ClassRuntime {
                     .insert((key.clone(), at), Declared::Class(class.clone()));
             }
         }
-        for checked in modules {
+        let instances = standard_classes::checked_instances();
+        for decl in self.instances.bodies() {
+            self.declared.insert(
+                (decl.id.module.clone(), decl.declaration),
+                Declared::Instance(decl.id.clone()),
+            );
+        }
+        for checked in modules.iter().chain(instances) {
             self.define_standard(checked);
         }
         self
@@ -35,17 +45,7 @@ impl ClassRuntime {
         } = checked;
         let mut names = BTreeMap::new();
         let mut exports = crate::stdlib::prelude_exports();
-        for decl in &module.decls {
-            if let Decl::Import {
-                target: ImportTarget::ModulePath(segments),
-                empty: false,
-                ..
-            } = &decl.node
-                && segments.len() > 1
-            {
-                exports.extend(crate::stdlib::module_exports(&segments[1..].join(".")));
-            }
-        }
+        exports.extend(standard_classes::imported_exports(module));
         // The names of the module hide those that it imports.
         exports.extend(crate::stdlib::module_exports(name));
         for export in exports {
@@ -67,7 +67,7 @@ impl ClassRuntime {
         let env = Env::module_scope(BTreeMap::new(), key.clone());
         self.define(key, &module.decls, &ctx, Some(&env));
         for function in standard_classes::constrained_functions(module) {
-            let Some(export) = crate::stdlib::lookup_qualified(name, function) else {
+            let Some(export) = standard_classes::body_export(name, function) else {
                 continue;
             };
             if !standard_classes::has_body(export.canonical) {
@@ -90,7 +90,7 @@ impl ClassRuntime {
     }
 
     /// The constraints of the standard classes at `span`.
-    fn standard_goals(
+    pub(super) fn standard_goals(
         &self,
         sites: &ResolvedClassSites,
         span: ByteRange,
@@ -118,13 +118,10 @@ impl ClassRuntime {
         span: ByteRange,
     ) -> Option<MethodRef> {
         let goals = self.standard_goals(sites, span);
+        let all = goals.clone();
         let (name, subject) = match standard_classes::method_of(canonical) {
             Some((class, method)) => {
                 let (class, args) = goals.into_iter().find(|goal| goal.0 == class)?;
-                // The builtins implement a class without a written instance.
-                if self.instances.of_class(&class).is_empty() {
-                    return None;
-                }
                 (method.to_owned(), Subject::Method { class, args })
             }
             None if standard_classes::has_body(canonical) && !goals.is_empty() => {
@@ -139,6 +136,7 @@ impl ClassRuntime {
             vars: vars.into_iter().collect(),
             cache: RefCell::new(None),
             fallback: None,
+            goals: all,
             builtin: None,
             site: Site::new(sites, span),
         })
@@ -149,23 +147,32 @@ impl ClassRuntime {
     pub(in super::super) fn standard_expr(
         &self,
         mut reference: MethodRef,
+        joined: Option<&Rc<ComparisonRef>>,
         sites: &ResolvedClassSites,
         canonical: &str,
         span: ByteRange,
         fallback: EvalExprRef,
     ) -> EvalExprRef {
-        let builtin = self.builtin_expr(sites, canonical, span, &fallback);
+        // Without a written instance of its class, a method keeps its present path.
+        let builtin = match &reference.subject {
+            Subject::Method { class, .. } if self.instances.of_class(class).is_empty() => {
+                fallback.clone()
+            }
+            _ => self.builtin_expr(sites, canonical, span, &fallback),
+        };
+        let builtin = or_joined(joined, builtin);
+        let fallback = or_joined(joined, fallback);
         let is_closed = {
             let types = self.types.borrow();
-            let is_closed = |args: &[TypeId]| !args.iter().any(|&arg| types.is_open(arg));
-            match &reference.subject {
-                Subject::Method { args, .. } => is_closed(args),
-                Subject::Function(goals) => goals.iter().all(|(_, args)| is_closed(args)),
-            }
+            // The constraints of the method itself select what a builtin instance runs too.
+            let args = reference.goals.iter().flat_map(|(_, args)| args);
+            args.into_iter().all(|&arg| !types.is_open(arg))
         };
         if is_closed && matches!(self.select(&reference, None), Selected::Builtin) {
             return builtin;
         }
+        // The methods that the program writes may not be there yet.
+        reference.cache.take();
         reference.builtin = Some(builtin);
         EvalExprRef::new(EvalExpr::DeclaredMethod(Rc::new(
             reference.or_else(fallback),
@@ -209,15 +216,7 @@ impl ClassRuntime {
         outer: Option<&Rc<Evidence>>,
     ) -> Selected {
         let mut types = self.types.borrow_mut();
-        let goals: Vec<Constraint<TypeId>> = goals
-            .iter()
-            .map(|(class, args)| {
-                let args = args
-                    .iter()
-                    .map(|&ty| outer.map_or(ty, |outer| types.substitute(ty, outer)));
-                (class.clone(), args.collect())
-            })
-            .collect();
+        let goals = close(goals, outer, &mut types);
         let is_open = goals
             .iter()
             .flat_map(|(_, args)| args)
@@ -226,12 +225,16 @@ impl ClassRuntime {
             .instances
             .reaches_written(&mut types, &self.plans.borrow(), goals);
         drop(types);
-        if !is_written {
+        // The evaluator implements the other functions too.
+        if !is_written && function.name != SHOW_FIELD {
             return if is_open {
                 Selected::Open
             } else {
                 Selected::Builtin
             };
+        }
+        if is_written && standard_classes::operator_of(&function.name).is_some() {
+            return Selected::Lacking;
         }
         match self.functions.borrow().get(&function.name) {
             Some(body) => {
@@ -285,8 +288,13 @@ impl ClassRuntime {
         method: &MethodRef,
         outer: Option<&Rc<Evidence>>,
     ) -> Diagnostic {
-        let Subject::Method { class, args } = &method.subject else {
-            unreachable!("only an instance lacks a method");
+        let (class, args) = match &method.subject {
+            Subject::Method { class, args } => (class, args),
+            // Every number class has one argument, the type of the numbers.
+            Subject::Function(goals) => match goals.first() {
+                Some((class, args)) => (class, args),
+                None => unreachable!("a function without a constraint lacks nothing"),
+            },
         };
         let mut types = self.types.borrow_mut();
         let closed: Vec<TypeId> = args
@@ -301,7 +309,12 @@ impl ClassRuntime {
         let diagnostic = Diagnostic::error(
             DiagnosticCode::from_static("E02114"),
             method.site.span(),
-            standard_classes::lacking_method(class, &shown, &method.name),
+            match standard_classes::operator_of(&method.name) {
+                Some(operator) => {
+                    standard_classes::lacking_operator(&method.name, operator, &shown)
+                }
+                None => standard_classes::lacking_method(class, &shown, &method.name),
+            },
         );
         let Some((var, ty, shown)) = fixed else {
             return diagnostic;

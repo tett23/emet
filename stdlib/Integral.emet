@@ -10,9 +10,13 @@ pub class (Real a, Enum a) => Integral a where {
 }
 
 pub gcd :: Integral a => a -> a -> a
+gcd x y = toInteger y == 0 ? abs x : gcd y (rem x y)
 
 pub lcm :: Integral a => a -> a -> a
+lcm x y = toInteger x == 0 || toInteger y == 0 ? x * y : abs (quot x (gcd x y)) * abs y
 
 pub quotRem :: Integral a => a -> a -> (a, a)
+quotRem x y = (quot x y, rem x y)
 
 pub divMod :: Integral a => a -> a -> (a, a)
+divMod x y = (div x y, mod x y)
