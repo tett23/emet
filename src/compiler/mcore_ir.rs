@@ -1922,6 +1922,28 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             })
             .collect()
     };
+    // The instance bodies of Emet ADR 0156 add these constructors to the compiler's table.
+    // Keep the output of a program that uses none of them byte-for-byte unchanged.
+    let mut used_wrappers = BTreeSet::new();
+    for func in &funcs {
+        visit_frontend_expr(&func.body, &mut |expr| match expr {
+            FrontendExpr::MakeCon { ctor_name, .. } => {
+                used_wrappers.insert(ctor_name.clone());
+            }
+            FrontendExpr::Case { alts, .. } => {
+                used_wrappers.extend(alts.iter().map(|alt| alt.ctor_name.clone()));
+            }
+            _ => {}
+        });
+    }
+    ctx.ctors.retain(|name, _| {
+        !matches!(name.as_str(), "Sum" | "Product" | "Generically")
+            || program
+                .ctors
+                .get(name)
+                .is_none_or(|meta| meta.type_module.is_some())
+            || used_wrappers.contains(name)
+    });
     let mut module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION,
         source_lang: Some("emet".to_owned()),

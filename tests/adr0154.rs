@@ -597,7 +597,8 @@ fn adr0154_i5_builtin_in_a_dictionary_shows_the_type_variable() {
     for (backend, res) in backends::results("show", &src) {
         match (backend, res) {
             ("tree", res) => assert_eq!(res, Ok(1)),
-            ("vm", Err(e)) => assert!(e.contains("E02102"), "{e}"),
+            // Emet ADR 0156 gives the VM the body of Show (List item).
+            ("vm", res) => assert_eq!(res, Ok(1)),
             (_, Err(e)) => {
                 let message = "`show` for `List item` is not supported on this target";
                 assert!(
