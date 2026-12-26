@@ -14,6 +14,12 @@ yq=${YQ:-yq}
 [ "$("$yq" '.jobs.report.permissions | to_entries | sort_by(.key) | map(.key + "=" + .value) | join(",")' "$workflow")" = 'contents=read,issues=write' ]
 [ "$("$yq" '.jobs.report.if' "$workflow")" = '${{ always() && !cancelled() }}' ]
 [ "$("$yq" '.jobs.report.needs' "$workflow")" = measure ]
+[ "$("$yq" '.jobs.measure.steps[] | select(.id == "cache-peg-hs") | .uses' "$workflow")" = 'actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9' ]
+[ "$("$yq" '.jobs.measure.steps[] | select(.name == "Install ghcup on peg-hs cache miss") | .if' "$workflow")" = "steps.cache-peg-hs.outputs.cache-hit != 'true'" ]
+"$yq" '.jobs.measure.steps[] | select(.name == "Install ghcup on peg-hs cache miss") | .run' "$workflow" |
+    grep -qF 'BOOTSTRAP_HASKELL_NONINTERACTIVE=1 BOOTSTRAP_HASKELL_MINIMAL=1 sh'
+"$yq" '.jobs.measure.steps[] | select(.name == "Install ghcup on peg-hs cache miss") | .run' "$workflow" |
+    grep -qF 'echo "$HOME/.ghcup/bin" >> "$GITHUB_PATH"'
 
 checkouts='.jobs.report.steps[] | select(.uses != null and (.uses | test("^actions/checkout@")))'
 [ "$("$yq" "[$checkouts] | length" "$workflow")" = 1 ]

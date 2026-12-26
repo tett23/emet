@@ -52,9 +52,21 @@ jobs:
           test "$(git -C before rev-parse HEAD)" = "$BEFORE_SHA"
           test "$(git -C after rev-parse HEAD)" = "$AFTER_SHA"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: cache-peg-hs
         with:
           path: ~/.cache/emet-peg-hs
           key: ${{ runner.os }}-${{ runner.arch }}-peg-hs-${{ hashFiles('current/scripts/setup-peg-hs.sh', 'current/scripts/ci/peg-hs-env.sh') }}
+      - name: Install ghcup on peg-hs cache miss
+        if: steps.cache-peg-hs.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          if ! command -v ghcup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -fsSL https://get-ghcup.haskell.org \
+              | BOOTSTRAP_HASKELL_NONINTERACTIVE=1 BOOTSTRAP_HASKELL_MINIMAL=1 sh
+          fi
+          export PATH="$HOME/.ghcup/bin:$PATH"
+          command -v ghcup
+          echo "$HOME/.ghcup/bin" >> "$GITHUB_PATH"
       - name: Set up the pinned peg-hs
         run: sh current/scripts/ci/peg-hs-env.sh all "$HOME/.cache/emet-peg-hs" >> "$GITHUB_ENV"
       - name: Build both revisions and the native programs
