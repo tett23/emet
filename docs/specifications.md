@@ -1367,7 +1367,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）
 - [ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える](adr/0170-record-the-size-of-shared-haskell-values.md)（`accepted`）
 - [ADR 0175: wasm32-wasip1 で Haskell の出力を WASI に書く](adr/0175-write-haskell-output-through-wasi.md)（`accepted`）
-- [ADR 0176: peg-hs を HEAD（b4d5179）へ更新し、`emet check` のメモリーを減らす](adr/0176-sync-peg-hs-b4d5179.md)（`accepted-pending`）
-- [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted-pending`）
-- [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted-pending`）
+- [ADR 0176: peg-hs を HEAD（b4d5179）へ更新し、`emet check` のメモリーを減らす](adr/0176-sync-peg-hs-b4d5179.md)（`accepted`）
+- [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted`）
+- [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted`）
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
