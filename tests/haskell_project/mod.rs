@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -81,6 +81,20 @@ impl Project {
     pub fn with_module(self, name: &str, source: &str) -> Self {
         fs::write(self.0.join("src").join(format!("{name}.emet")), source).expect("write module");
         self
+    }
+
+    /// Writes files at paths from the root of the project.
+    pub fn with_files(self, files: &[(&str, &str)]) -> Self {
+        for (path, text) in files {
+            let path = self.0.join(path);
+            fs::create_dir_all(path.parent().expect("a file")).expect("create the directory");
+            fs::write(path, text).expect("write the file");
+        }
+        self
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.0
     }
 
     pub fn diagnostics(&self) -> Vec<emet::diagnostic::Diagnostic> {
@@ -169,6 +183,31 @@ impl Project {
         let mut cmd = Command::new(wasmtime());
         cmd.arg("run").arg(&wasm);
         vec![("native", native), ("wasm", output_within(cmd, limit))]
+    }
+
+    /// The least size in bytes of the linear memory in which the program succeeds on
+    /// wasm32-wasip1.
+    pub fn least_wasm_memory(&self) -> u64 {
+        const PAGE: u64 = 1 << 16;
+        let wasm = self.build(TargetTriple::Wasm32WasiP1, EmitKind::Auto, "out.wasm");
+        let succeeds = |pages: u64| {
+            let mut cmd = Command::new(wasmtime());
+            cmd.args(["run", "-W"])
+                .arg(format!("max-memory-size={}", pages * PAGE))
+                .arg(&wasm);
+            output_within(cmd, TIME_LIMIT).is_some_and(|out| out.status.success())
+        };
+        let (mut fails, mut enough) = (0, (4 << 30) / PAGE);
+        assert!(succeeds(enough), "the program fails in 4 GiB");
+        while fails + 1 < enough {
+            let pages = u64::midpoint(fails, enough);
+            if succeeds(pages) {
+                enough = pages;
+            } else {
+                fails = pages;
+            }
+        }
+        enough * PAGE
     }
 
     /// Checks, builds, and runs the program on both targets, and compares its output.

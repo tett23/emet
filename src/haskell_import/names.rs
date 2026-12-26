@@ -56,7 +56,7 @@ pub(crate) fn builtin_type(segs: &[String]) -> Option<Ty> {
     let string = || app(con(LIST), [con("Prelude.Char")]);
     match (module.join(".").as_str(), name.as_str()) {
         // The synonyms of mimoid's `Prelude`.
-        ("Prelude", "Rational") => Some(con("Prelude.Double")),
+        ("Prelude", "Rational") => Some(app(con("Prelude.Ratio"), [con("Prelude.Integer")])),
         ("Prelude", "String" | "FilePath") => Some(string()),
         ("Prelude", "ShowS") => Some(app(con(FN), [string(), string()])),
         ("Prelude", _) => {
