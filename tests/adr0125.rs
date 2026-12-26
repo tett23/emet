@@ -1,4 +1,4 @@
-//! Emet ADR 0125: sync peg-hs to upstream HEAD (`758ba17ac10421e1ed44ac19466b00e566a635e8`).
+//! Emet ADR 0125 and 0176: the pinned peg-hs.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -9,10 +9,10 @@ use emet::cst::{GRAMMAR_SOURCE, cst_to_module, cst_to_recovered_module};
 use emet::diagnostic::DiagnosticBag;
 use emet::peg_json::{LibPegHs, PegHsConfig, PegParseOutput, run_peg_hs_parse_cbor};
 
-const EXPECTED_PEG_HS_REV: &str = "758ba17ac10421e1ed44ac19466b00e566a635e8";
-const EXPECTED_PEG_HS_SHORT: &str = "758ba17";
-const OLD_PEG_HS_REV: &str = "3ec8b813e6fa09bebc828864abd2239418058e99";
-const OLD_PEG_HS_SHORT: &str = "3ec8b81";
+const EXPECTED_PEG_HS_REV: &str = "b4d51798e4fbe344ccf54e8e5231fa6a3d793d49";
+const EXPECTED_PEG_HS_SHORT: &str = "b4d5179";
+const OLD_PEG_HS_REV: &str = "758ba17ac10421e1ed44ac19466b00e566a635e8";
+const OLD_PEG_HS_SHORT: &str = "758ba17";
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -61,7 +61,7 @@ impl Drop for TempDir {
 }
 
 #[test]
-fn adr0125_i1_pinned_peg_hs_rev_matches_setup_docs_and_revision_file() {
+fn adr0176_i1_pinned_peg_hs_rev_matches_setup_docs_and_revision_file() {
     let setup_script =
         fs::read_to_string(repo_root().join("scripts/setup-peg-hs.sh")).expect("read setup script");
     assert!(
@@ -85,7 +85,8 @@ fn adr0125_i1_pinned_peg_hs_rev_matches_setup_docs_and_revision_file() {
             "{rel} must not still reference {OLD_PEG_HS_REV}"
         );
         for (idx, line) in content.lines().enumerate() {
-            if line.contains("0108-sync-mimoid-and-peg-hs-head.md") {
+            if line.contains("0125-sync-peg-hs-758ba17.md") {
+                // The previous pin is part of the ADR's historical title and filename.
                 continue;
             }
             assert!(
@@ -198,7 +199,7 @@ fn check_parse_and_recovery(
 }
 
 #[test]
-fn adr0125_i2_peg_hs_758ba17_cli_and_libpeghs_parse_and_recover() {
+fn adr0125_i2_peg_hs_cli_and_libpeghs_parse_and_recover() {
     let lib_path = non_empty_env("LIBPEGHS");
     let lib_dir = non_empty_env("PEGHS_LIB_DIR");
     let cli_path = non_empty_env("PEG_HS");

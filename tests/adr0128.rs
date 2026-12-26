@@ -67,7 +67,7 @@ fn find_peg_hs_bin() -> Option<PathBuf> {
         }
     }
     if let Some(home) = std::env::var_os("HOME") {
-        let p = PathBuf::from(home).join(".local/opt/emet-peg-hs-758ba17/bin/peg-hs");
+        let p = PathBuf::from(home).join(".local/opt/emet-peg-hs-b4d5179/bin/peg-hs");
         if p.is_file() {
             return Some(p);
         }
