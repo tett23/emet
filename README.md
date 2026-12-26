@@ -39,10 +39,10 @@ The build needs Git, Cabal and the GHC version selected by the upstream project.
 The Linux build also needs `patchelf`.
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-758ba17"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-b4d5179"
 ```
 
-The script builds the CLI and libpeghs from `758ba17ac10421e1ed44ac19466b00e566a635e8` and records the commit in `REVISION`.
+The script builds the CLI and libpeghs from `b4d51798e4fbe344ccf54e8e5231fa6a3d793d49` and records the commit in `REVISION`.
 Set `LIBPEGHS` to the shared library under `lib/shared/` (`libpeghs.so`, or `libpeghs.dylib` on macOS), or set `PEG_HS` to the installed `bin/peg-hs`.
 Callers of `emet::peg_json` can also select either path in `PegHsConfig`.
 
@@ -109,6 +109,7 @@ The `emet` command follows a Rust-toolchain-style subcommand layout with project
 
 - `emet build`: compiles `.emet` sources and links `.mcor` modules (`--link-mcor`) via the integrated `mimoid` backend (`MCOR` v1/v2 -> Wasm, Component, native executables, objects, and static/shared libraries; `--concurrency single-thread|multi-thread`) or an optional external driver (`--mimoid` / `--emetc`).
 - `emet check`: checks whether `.emet` sources or an `emet.toml` project compile through `mCore` and `mcore-ir` lowering without invoking `mimoid` or writing artifacts ([ADR 0101](docs/adr/0101-add-check-subcommand.md)).
+  When lowering to mcore-ir, Emet omits unused private functions with unresolved operator types and their unused private callers ([ADR 0177](docs/adr/0177-judge-comparison-cost-by-instructions.md)).
 - `emet test`: runs standard library, golden (`--accept` / `--no-create`), property (`SampleTree` internal shrinking, `Selective`, `Fun`, LIA refinement and GADT derivation, `--falsify-replay`), `StateMachine` parallel linearizability, and `-- >>>` doc tests in parallel with `IsTest` / `Ingredient` / `localOption` / lazy `WithResource` and a binary timing cache (`--timeout`, `emet test timings`), resolving the imports of a project like `emet check` ([ADR 0145](docs/adr/0145-resolve-project-modules-in-emet-test.md)) ([ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)).
 - `emet repl`: starts an interactive evaluation session.
 - `emet lint`: runs static lint checks.

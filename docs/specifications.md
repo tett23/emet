@@ -225,7 +225,7 @@ CBOR データ項目を一つ復号した後に EOF と子プロセスの終了�
 既定の Unix 非 `musl` ビルドおよび Windows ビルドでは実行時に `libpeghs`（`dlopen` または `LoadLibraryW`）を動的ロードし、Unix で任意 feature `peghs` 有効時（`musl` と `wasm32` は `build.rs` で拒否）は `PEGHS_LIB_DIR`（`PEGHS_STATIC=1` 時は静的リンク）へ直接リンクする一方、`musl` と `wasm32` の既定ビルドでは `LibPegHs::open` が `E01014` を返し既存の外部 CLI 経路と静的リンク契約を維持する（[ADR 0105](adr/0105-windows-native-and-slash-import-paths.md)）。
 `run_peg_hs_parse_cbor` は `--libpeghs` 明示時にインプロセス実行のみを行い、`peg_hs_path` 明示時は外部 CLI を呼び出し、両方未指定時は `LibPegHs::open(None)`（`feature = "peghs"` の直接リンク、次いで `LIBPEGHS`、`PEGHS_LIB_DIR`、実行ファイル隣と `shared/`、`$HOME/.local/lib`、macOS の `/opt/homebrew/lib`、`/usr/local/lib`、標準検索）を試みて環境変数明示設定の失敗はフォールバックせず `E01014` とし、未設定かつ未発見時のみ外部 CLI へフォールバックする。
 インプロセス読み込み時は文法内の `%import` を `/` 区切りの相対パス（先頭 `/`、`.`、`..`、およびシンボリックリンク経由を禁止し各要素が `[A-Za-z0-9_.-]+` かつ末尾 `.hpeg`）に限定してルート文法ディレクトリ配下から収集し、`peghs_grammar_load` と `peghs_parse` の全終了コード（`0`、`1`、`2`、`-1`、`-2`）と非 UTF-8 位置エラーを `E01014` として処理する。
-外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `758ba17ac10421e1ed44ac19466b00e566a635e8` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)、[ADR 0096](adr/0096-sync-peg-hs-head-and-highlight-generation.md)、[ADR 0100](adr/0100-sync-peg-hs-3ed752b.md)、[ADR 0104](adr/0104-sync-peg-hs-15f8709.md)、[ADR 0106](adr/0106-sync-peg-hs-7b924e0.md)、[ADR 0108](adr/0108-sync-mimoid-and-peg-hs-head.md)、[ADR 0125](adr/0125-sync-peg-hs-758ba17.md)）。
+外部 PEG 解析を使う場合は、`scripts/setup-peg-hs.sh <PREFIX>` で peg-hs の `b4d51798e4fbe344ccf54e8e5231fa6a3d793d49` から CLI と libpeghs をビルドできる。スクリプトは未使用の配置先に `bin/peg-hs`、ヘッダーと静的・共有ライブラリ、および `REVISION` を置く。配置先は `emet::peg_json` の `PegHsConfig` か既存の環境変数で選ぶ（[Emet ADR 0062](adr/0062-sync-peg-hs-and-mimoid-head.md)、[ADR 0096](adr/0096-sync-peg-hs-head-and-highlight-generation.md)、[ADR 0100](adr/0100-sync-peg-hs-3ed752b.md)、[ADR 0104](adr/0104-sync-peg-hs-15f8709.md)、[ADR 0106](adr/0106-sync-peg-hs-7b924e0.md)、[ADR 0108](adr/0108-sync-mimoid-and-peg-hs-head.md)、[ADR 0125](adr/0125-sync-peg-hs-758ba17.md)、[ADR 0176](adr/0176-sync-peg-hs-b4d5179.md)）。
 
 `.emet` のソースは、実行ファイルに埋め込んだ文法 `grammar/Emet.hpeg` で peg-hs が解析し、`cst_to_module`（`src/cst.rs`）がその構文木を `Module` と診断に変える（[ADR 0063](adr/0063-parse-sources-with-peg-hs.md)）。
 コマンド、埋め込みライブラリ、C ABI、標準ライブラリの読み込み、整形器、および LSP は、どれも同じ解析の手段（`src/parser_backend.rs`）で解析する。
@@ -523,6 +523,7 @@ mSSA VM は、呼び出しを `E02102` にする。
 辞書は、上位のクラスの辞書と、メソッドのクロージャを持つ値である。
 増える型変数だけを辞書で渡し、同じ関数のほかの型変数は、具体的な型のまま複製する。
 `Ord` の辞書は、`>` と `>=` の関数と、等しい二つの値から `max` と `min` が後の値を返すかも持つ。
+型が決まらない演算を持ち、入口から使われず公開もされていない関数は、mcore-ir に出さない。除いた関数を直接または間接に呼ぶ非公開の未使用関数も出さない（[ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)）。
 NaN を含む浮動小数点数では `compare` が `1` を返し、`>` は `False` になるので、これらは `compare` から決まらない（[ADR 0146](adr/0146-add-float-and-double-types.md)）。
 標準のクラスの辞書のメソッドは、組み込みが手書きのインスタンスに届くときと、組み込みの無いターゲットがあるときに、標準ライブラリか `deriving` の本体を使う（[ADR 0156](adr/0156-use-standard-class-instances-everywhere.md)）。
 `Show` の辞書は、フィールドの値を括弧で囲む関数も持つ。
@@ -1349,7 +1350,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0115: peg-runtime 無改造取り込みのための非ボックス化拡張と RankNTypes の許可および境界エクスポート制御](adr/0115-peg-runtime-unboxed-extensions-and-boundary-export.md)（`accepted`）
 - [ADR 0116: mimoid（PatternGuards、PatternSynonyms、ViewPatterns 対応）への Emet 追従と統合検証](adr/0116-mimoid-peg-hs-haskell-syntax-and-pattern-guards.md)（`accepted`）
 - [ADR 0117: mimoid（System.Directory と System.IO.Error 補完）への Emet 追従と制約記録](adr/0117-mimoid-system-directory-io-error-for-peg-grammar.md)（`accepted`）
-- [ADR 0125: peg-hs を HEAD（758ba17）へ更新する](adr/0125-sync-peg-hs-758ba17.md)（`accepted`）
+- [ADR 0125: peg-hs を HEAD（758ba17）へ更新する](adr/0125-sync-peg-hs-758ba17.md)（`superseded`、不変条件の I1）
 - [ADR 0147: ネイティブと wasm の比較を、型ごとの比較関数で計算する](adr/0147-compare-structured-values-natively.md)（`superseded`）
 - [ADR 0152: 比較の演算子と標準ライブラリの比較に、`Eq` と `Ord` のインスタンスを使う](adr/0152-use-instances-in-comparison-operators.md)（`superseded-pending`）
 - [ADR 0157: 標準ライブラリの純粋な関数を、全ての経路で動かす](adr/0157-run-standard-functions-on-every-backend.md)（`accepted-pending`）
@@ -1361,3 +1362,5 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0169: 単一スレッドの wasm のメモリーの上限は、ホストが決める](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)（`accepted`）
 - [ADR 0170: Haskell の値を一度だけ評価するときの大きさを、合否の条件から記録に変える](adr/0170-record-the-size-of-shared-haskell-values.md)（`accepted`）
 - [ADR 0175: wasm32-wasip1 で Haskell の出力を WASI に書く](adr/0175-write-haskell-output-through-wasi.md)（`accepted`）
+- [ADR 0176: peg-hs を HEAD（b4d5179）へ更新し、`emet check` のメモリーを減らす](adr/0176-sync-peg-hs-b4d5179.md)（`accepted-pending`）
+- [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted-pending`）

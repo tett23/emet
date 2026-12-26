@@ -42,10 +42,10 @@ Emet で検証する peg-hs を用意するには、まだ存在しない配置�
 Linux では `patchelf` も必要になる。
 
 ```sh
-scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-758ba17"
+scripts/setup-peg-hs.sh "$HOME/.local/opt/emet-peg-hs-b4d5179"
 ```
 
-スクリプトは `758ba17ac10421e1ed44ac19466b00e566a635e8` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
+スクリプトは `b4d51798e4fbe344ccf54e8e5231fa6a3d793d49` から CLI と libpeghs をビルドし、そのコミットを `REVISION` に記録する。
 `LIBPEGHS` に `lib/shared/` にある共有ライブラリ（`libpeghs.so`、macOS では `libpeghs.dylib`）を、または `PEG_HS` に配置先の `bin/peg-hs` を設定する。
 `emet::peg_json` を呼び出す側は、どちらのパスも `PegHsConfig` で選べる。
 
@@ -115,6 +115,7 @@ Emet は、組版システム [tett23/golem](https://github.com/tett23/golem) �
 
 - `emet build`：内蔵 `mimoid` バックエンド（`MCOR` v1/v2 経由で Wasm、Component、ネイティブ実行形式、オブジェクト、および静的および共有ライブラリを生成、`--concurrency single-thread|multi-thread` に対応）または任意の外部ドライバ（`--mimoid` / `--emetc`）を用いて `.emet` ソースおよび `--link-mcor` で指定した `.mcor` モジュール群をビルドする。
 - `emet check`：`.emet` ソースまたは `emet.toml` プロジェクトが `mCore` および `mcore-ir` 降下までコンパイルできるかを、`mimoid` によるコード生成と成果物ファイルの書き出しなしで検査する（[ADR 0101](docs/adr/0101-add-check-subcommand.md)）。
+  mcore-ir に下ろすときは、演算の型が決まらない未使用の非公開関数と、それを呼ぶ未使用の非公開関数を除く（[ADR 0177](docs/adr/0177-judge-comparison-cost-by-instructions.md)）。
 - `emet test`：標準テスト、ゴールデンテスト（`--accept` / `--no-create`）、プロパティテスト（`SampleTree` 内部統合縮小、`Selective`、`Fun`、LIA 精製型および GADT 導出、`--falsify-replay`）、`StateMachine` 並列線形化検査、および `-- >>>` ドキュメントテストを、`IsTest` / `Ingredient` / `localOption` / 遅延 `WithResource` とバイナリ実行履歴最適化付きのマルチスレッド（`--timeout`、`emet test timings`）で実行する。プロジェクトの `import` は `emet check` と同じ規則で解決する（[ADR 0145](docs/adr/0145-resolve-project-modules-in-emet-test.md)、[ADR 0084](docs/adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)）。
 - `emet repl`：対話的な評価セッションを起動する。
 - `emet lint`：静的 lint 検査を実行する。
