@@ -162,7 +162,7 @@ git config core.hooksPath .githooks
 WASI コア検査は単独の Rust テストバイナリで実行し、LSP の予算はリリースバイナリで検査する。
 ネイティブ CI は静的 `musl`、`wasm32-wasip1` の `libemet.a`、および Windows（`x86_64-pc-windows-gnu` の `libemet.a` と `x86_64-pc-windows-msvc` の `emet.lib`）のビルドも検証する（[CI ワークフロー](.github/workflows/ci.yml)）。
 
-Budget CI は、LSP の応答中央値 16 ms と PR CI の第 95 百分位 300 s の予算に対して収集、計測、報告を行う（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[docs/budgets.md](docs/budgets.md)）。
+Budget CI は、LSP の応答中央値 16 ms、PR CI の第 95 百分位 300 s、および `emet check` の最大常駐メモリー 1,000,000,000 バイトの予算に対して収集、計測、報告を行い、毎日実行する。手動起動した CI は全試験を動かし、失敗したジョブは Issue に報告する（[Budget CI ワークフロー](.github/workflows/budget-ci.yml)、[CI 失敗の報告ワークフロー](.github/workflows/ci-failure.yml)、[docs/budgets.md](docs/budgets.md)）。
 
 Docs ワークフローは文書と ADR を検査する。
 Formal CI は文書限定でないプルリクエストと夜間実行で Lean 4 の証明と TLC のモデルを検査する。
