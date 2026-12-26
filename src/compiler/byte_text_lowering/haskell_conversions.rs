@@ -17,6 +17,8 @@ const HS_CONS: (u32, &str) = (101, "__HsCons");
 const HS_TUPLE2: (u32, &str) = (105, "_Tuple2");
 const HS_TUPLE3: (u32, &str) = (106, "_Tuple3");
 const HS_TEXT: &str = "Data.Text.Internal.Text";
+/// The bytes, the position of the first byte, and the number of bytes (Emet ADR 0160).
+const HS_BYTE_STRING: &str = "Data.ByteString.Internal.BytesSlice";
 
 /// The helper that stops on a number that is not a Unicode scalar value, by calling
 /// `INVALID_CHAR`, a builtin of mimoid (mimoid ADR 0191).
@@ -28,8 +30,11 @@ pub(super) fn helper(name: &str) -> Option<(&'static str, usize)> {
     Some(match name.strip_prefix("Haskell.")? {
         // The two representations are the same.
         "fromInt" | "toInt" | "fromInteger" | "toInteger" | "fromDouble" | "toDouble"
-        | "fromFloat" | "toFloat" | "fromChar" | "fromBool" | "toBool" | "fromUnit" | "toUnit"
-        | "fromByteString" | "toByteString" => ("__emet_hs_force", 1),
+        | "fromFloat" | "toFloat" | "fromChar" | "fromBool" | "toBool" | "fromUnit" | "toUnit" => {
+            ("__emet_hs_force", 1)
+        }
+        "fromByteString" => ("__emet_hs_from_byte_string", 1),
+        "toByteString" => ("__emet_hs_to_byte_string", 1),
         "fromOrdering" => ("__emet_hs_from_ordering", 1),
         "toOrdering" => ("__emet_hs_to_ordering", 1),
         "toChar" => (TO_CHAR, 1),
@@ -105,6 +110,7 @@ pub(super) fn constructors() -> impl Iterator<Item = (u32, &'static str, usize)>
         ("Prelude.EQ", 0),
         ("Prelude.GT", 0),
         (HS_TEXT, 3),
+        (HS_BYTE_STRING, 3),
     ];
     fixed.into_iter().chain(
         hashed
@@ -354,6 +360,49 @@ pub(super) fn build(name: &str) -> Option<FrontendFunc> {
             }],
             default: None,
         },
+        "__emet_hs_from_byte_string" => let_(
+            "b",
+            force(var("x")),
+            let_(
+                "n",
+                prim(FrontendPrimOp::BytesLen, vec![var("b")]),
+                hs_con(hs(HS_BYTE_STRING), vec![var("b"), int(0), var("n")]),
+            ),
+        ),
+        // Copies the bytes only when the value is a part of them.
+        "__emet_hs_to_byte_string" => {
+            let part = app(
+                "__emet_bytes_slice",
+                vec![var("start"), add(var("start"), var("n")), var("b")],
+            );
+            let is_all = eq(var("n"), prim(FrontendPrimOp::BytesLen, vec![var("b")]));
+            FrontendExpr::Case {
+                scrutinee: Box::new(force(var("x"))),
+                alts: vec![FrontendAlt {
+                    tag: haskell_ctor_tag(HS_BYTE_STRING),
+                    ctor_name: HS_BYTE_STRING.to_owned(),
+                    bindings: vec!["bytes".to_owned(), "off".to_owned(), "len".to_owned()],
+                    body: let_(
+                        "b",
+                        force(var("bytes")),
+                        let_(
+                            "start",
+                            force(var("off")),
+                            let_(
+                                "n",
+                                force(var("len")),
+                                if_(
+                                    eq(var("start"), int(0)),
+                                    if_(is_all, var("b"), part.clone()),
+                                    part,
+                                ),
+                            ),
+                        ),
+                    ),
+                }],
+                default: None,
+            }
+        }
         "__emet_hs_from_fun" => closure("__emet_hs_call_emet", &["x"]),
         "__emet_hs_from_fun2" => closure("__emet_hs_call_emet2_first", &["x"]),
         "__emet_hs_call_emet2_first" => {
