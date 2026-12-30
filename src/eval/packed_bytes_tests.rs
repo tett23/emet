@@ -6,8 +6,8 @@ fn int(n: i64) -> RuntimeVal {
 
 fn public_bytes(bytes: &[u8]) -> Value {
     Value::Data {
-        type_name: Name::of(&"Bytes"),
-        ctor_name: Name::of(&"Bytes"),
+        type_name: "Bytes".to_owned(),
+        ctor_name: "Bytes".to_owned(),
         type_module: None,
         fields: vec![Value::List(
             bytes
@@ -94,8 +94,8 @@ fn adr0051_i3_a2_public_round_trip() {
         assert_eq!(public_value(&inverted), public_bytes(&[]));
     }
     let imported = Value::Data {
-        type_name: Name::of(&"Bytes"),
-        ctor_name: Name::of(&"Bytes"),
+        type_name: "Bytes".to_owned(),
+        ctor_name: "Bytes".to_owned(),
         type_module: Some("package::Other".to_owned()),
         fields: vec![Value::List(vec![Value::Nat(BigNat::from_u64(42))])],
         field_names: None,
@@ -105,8 +105,8 @@ fn adr0051_i3_a2_public_round_trip() {
     assert_eq!(public_value(&other_type), imported);
 
     let malformed = Value::Data {
-        type_name: Name::of(&"Bytes"),
-        ctor_name: Name::of(&"Bytes"),
+        type_name: "Bytes".to_owned(),
+        ctor_name: "Bytes".to_owned(),
         type_module: None,
         fields: vec![Value::List(vec![Value::Nat(BigNat::from_u64(256))])],
         field_names: None,

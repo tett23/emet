@@ -1,0 +1,98 @@
+//! A step that does the work of several steps counts each of them, so that a run stops at the
+//! same step limit, with the same value or the same diagnostic, as a run of single steps.
+
+use super::*;
+
+/// What a run of `main` gives, and the steps that it counted.
+fn outcome(program: &Program, step_limit: u64, merges_steps: bool) -> (String, u64) {
+    let config = EvalConfig {
+        step_limit,
+        ..EvalConfig::default()
+    };
+    let mut machine = Machine::new(program, &config, None);
+    machine.merges_steps = merges_steps;
+    let main = Rc::clone(&program.functions["main"]);
+    let given = match machine.run_function(main, vec![]) {
+        Ok(val) => format!("{val:?}"),
+        Err(error) => format!("{}: {}", error.code().as_str(), error.message()),
+    };
+    (given, machine.order.meter.steps())
+}
+
+fn steps_agree(src: &str) {
+    let mut diagnostics = DiagnosticBag::new();
+    let module = parse_module("merged-steps.emet", src, &mut diagnostics)
+        .unwrap_or_else(|| panic!("{:?}", diagnostics.resolve()));
+    let program = Program::from_module(&module);
+    let (given, steps) = outcome(&program, 100_000, false);
+    assert!((1..2_000).contains(&steps), "{steps} steps, {given}: {src}");
+    for limit in 0..=steps {
+        assert_eq!(
+            outcome(&program, limit, true),
+            outcome(&program, limit, false),
+            "limit {limit}: {src}"
+        );
+    }
+}
+
+#[test]
+fn merged_steps_stop_at_every_limit_as_single_steps() {
+    for src in [
+        // Operators, calls, and conditions.
+        "
+main :: Int
+main = go 6 1
+go :: Int -> Int -> Int
+go n acc = n <= 1 ? acc : go (n - 1) (acc * n + (n - 2) * (n + 3))
+",
+        // Lazy bindings that are used twice, once, and never.
+        "
+main :: Int
+main = area 3 4
+area :: Int -> Int -> Int
+area w h = twice + twice * once
+  where
+    twice = w * h
+    once = w + h
+    never = 1 `div` 0
+",
+        // Constructors, matches with guards, and fields.
+        "
+data Shape = Dot | Box Int Int
+data Point = Point { px :: Int, py :: Int }
+main :: [Int]
+main = [size Dot, size (Box 2 3), size (Box (1 + 1) (2 * 3)), (Point { px = 4, py = 5 }).py]
+size :: Shape -> Int
+size s = case s of
+  Dot -> 0
+  Box a b | a == b -> a
+          | a * b > 8 -> a * b + 1
+          | otherwise -> a - b
+",
+        // Tuples, logic, and functions that are values.
+        "
+main :: (Bool, Int, [Int])
+main = (1 < 2 && not (3 == 4) || 1 `div` 0 == 1, apply (add 2) 5, [1 + 2, add 3 4, 7])
+apply :: (Int -> Int) -> Int -> Int
+apply f x = f x
+add :: Int -> Int -> Int
+add a b = a + b
+",
+        // An error on the right of a nested operator.
+        "
+main :: Int
+main = 1 + (2 * (3 - bad 0))
+bad :: Int -> Int
+bad n = 1 + 7 `div` n
+",
+        // More operators inside one another than one step merges.
+        "
+main :: Int
+main = deep 1
+deep :: Int -> Int
+deep x = x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+x)))))))))))))))))))))
+",
+    ] {
+        steps_agree(src);
+    }
+}

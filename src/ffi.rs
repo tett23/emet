@@ -2654,6 +2654,48 @@ mod tests {
     }
 
     #[test]
+    fn a_value_is_written_as_its_json_value_is_encoded() {
+        let big = BigNat::from_u64(u64::MAX);
+        let data = |field_names| Value::Data {
+            type_name: "Point".to_owned(),
+            ctor_name: "P".to_owned(),
+            type_module: field_names,
+            fields: vec![Value::Unit, Value::Bool(true), Value::Char('あ')],
+            field_names: None,
+        };
+        let mut values = vec![
+            Value::Nat(BigNat::from_u64(23)),
+            Value::Nat(big.clone()),
+            Value::Int(BigInt::from_nat(big)),
+            Value::Symbol("ink".to_owned()),
+            Value::Text("text".to_owned()),
+            Value::ByteString(vec![0, 171]),
+            Value::Function("f".to_owned()),
+            Value::Tuple(vec![Value::String("a".repeat(300)), Value::List(vec![])]),
+            data(None),
+            data(Some("Main".to_owned())),
+            Value::from(Floating::from(0.1f64)),
+        ];
+        values.extend([0, -1, i64::MIN, i64::MAX].map(|n| Value::Int(BigInt::from_i64(n))));
+        values.push(Value::Data {
+            type_name: "Named".to_owned(),
+            ctor_name: "N".to_owned(),
+            type_module: None,
+            fields: values.clone(),
+            field_names: Some(vec!["one".to_owned(), "two".to_owned()]),
+        });
+        // The depth at which the encoder of JSON values stops is the same.
+        for depth in [250, 255, 256, 257] {
+            values.push((0..depth).fold(Value::Unit, |inner, _| Value::List(vec![inner])));
+        }
+        for value in values {
+            let mut to = CborWriter::default();
+            let written = write_value(&value, &mut to).map(|()| to.into_bytes());
+            assert_eq!(written.ok(), encode_cbor(&value_to_json(&value)).ok());
+        }
+    }
+
+    #[test]
     fn mimoid_val_type_str_maps_float64() {
         assert_eq!(mimoid_val_type_str(MimoidValType::Float64), "float64");
         let abi = AbiManifest {

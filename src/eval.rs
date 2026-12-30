@@ -22017,3 +22017,6 @@ mod shared_fields_tests;
 
 #[cfg(test)]
 mod tail_call_hints_tests;
+
+#[cfg(test)]
+mod merged_steps_tests;
