@@ -195,7 +195,7 @@ impl ClassRuntime {
             return fallback.clone();
         };
         let builtin = EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
-            canonical: Rc::from(export.canonical),
+            canonical: Name::from(export.canonical),
             arity: export.arity,
         }));
         let params = self.standard_params(sites, span);
@@ -203,7 +203,7 @@ impl ClassRuntime {
             return builtin;
         }
         EvalExprRef::new(EvalExpr::EvidenceMethod {
-            canonical: Rc::from(canonical),
+            canonical: Name::from(canonical),
             params: Rc::from(params),
             fallback: builtin,
         })
