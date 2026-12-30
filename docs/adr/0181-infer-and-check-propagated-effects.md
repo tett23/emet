@@ -1,6 +1,6 @@
 # ADR 0181: 呼び出し元へのエフェクト伝播を推論して閉鎖境界で検査する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
