@@ -495,6 +495,50 @@ pub unsafe extern "C" fn emet_program_free(program: *mut EmetProgram) {
     }));
 }
 
+/// Writes the exports of the entry module of `program`, in the form of the `exports` query
+/// of [`emet_ide_query_cbor`]. They were found when the program was loaded, so nothing is
+/// parsed or checked again. The diagnostics are the warnings and notices of that check
+/// (Emet ADR 0180).
+///
+/// # Safety
+///
+/// `program` must be null, which gives 2, or a valid pointer to [`EmetProgram`], and
+/// `out_resp_cbor` must be null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_program_exports_cbor(
+    program: *const EmetProgram,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_resp_cbor.is_null() {
+            unsafe {
+                *out_resp_cbor = EmetBytes::empty();
+            }
+        }
+        if program.is_null() {
+            write_err_cbor(out_resp_cbor, "null program pointer", None);
+            return 2;
+        }
+        let program = unsafe { &(*program).inner };
+        let resp = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            (
+                "result".into(),
+                exports_to_json(program.exports(), program.diagnostics()),
+            ),
+        ]);
+        write_json_as_cbor(out_resp_cbor, &resp);
+        0
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_resp_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
 /// Invokes a function in `program` with CBOR-encoded request and response payloads.
 ///
 /// # Safety
@@ -1016,13 +1060,7 @@ fn dispatch_ide_query(
             } else {
                 return Err((2, "missing `source` or matching file".to_owned(), None));
             };
-            Ok(JsonValue::Object(vec![
-                (
-                    "exports".into(),
-                    JsonValue::Array(exports.iter().map(export_info_to_json).collect()),
-                ),
-                ("diagnostics".into(), diagnostics_to_json(&bag)),
-            ]))
+            Ok(exports_to_json(&exports, &bag))
         }
         "imports" => {
             let clean = file.trim_start_matches("./").trim_start_matches('/');
@@ -1860,6 +1898,16 @@ fn type_struct_to_json(ts: &TypeStruct) -> JsonValue {
             ),
         ]),
     }
+}
+
+fn exports_to_json(exports: &[ExportInfo], bag: &DiagnosticBag) -> JsonValue {
+    JsonValue::Object(vec![
+        (
+            "exports".into(),
+            JsonValue::Array(exports.iter().map(export_info_to_json).collect()),
+        ),
+        ("diagnostics".into(), diagnostics_to_json(bag)),
+    ])
 }
 
 fn export_info_to_json(exp: &ExportInfo) -> JsonValue {

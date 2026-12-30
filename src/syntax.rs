@@ -887,14 +887,37 @@ pub(crate) fn parse_module_recover(
     source: &str,
     bag: &mut DiagnosticBag,
 ) -> Option<Module> {
+    parse_module_shared(file, source, bag).map(std::sync::Arc::unwrap_or_clone)
+}
+
+/// [`parse_module_recover`] without a copy of a module that the parser callback of the host
+/// gave before.
+pub(crate) fn parse_module_shared(
+    file: &str,
+    source: &str,
+    bag: &mut DiagnosticBag,
+) -> Option<std::sync::Arc<Module>> {
     if source.starts_with('\u{FEFF}') || source.contains('\r') {
         let _ = validate_source_bytes(file, source.as_bytes(), bag);
         return None;
     }
-    crate::cst::try_parse_module(file, source, bag).unwrap_or_else(|errors| {
-        bag.extend_bag(errors);
-        None
-    })
+    let kept = crate::parser_backend::callback_modules();
+    if let Some(module) = kept.as_ref().and_then(|modules| modules.get(source)) {
+        return Some(module);
+    }
+    let reported = bag.len();
+    let module = crate::cst::try_parse_module(file, source, bag)
+        .unwrap_or_else(|errors| {
+            bag.extend_bag(errors);
+            None
+        })
+        .map(std::sync::Arc::new)?;
+    if let Some(modules) = kept
+        && bag.len() == reported
+    {
+        modules.insert(source, std::sync::Arc::clone(&module));
+    }
+    Some(module)
 }
 
 pub(crate) const CORE_KEYWORDS: &[&str] = &[

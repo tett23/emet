@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use emet::haskell_import::validate_haskell_safe_sugar_source;
@@ -52,6 +54,20 @@ fn write_project(dir: &Path, emet_toml: &str, main_emet: &str, hs_files: &[(&str
     }
 }
 
+/// Runs `command`. On Linux a program that this process has just written is busy while a child
+/// that another test forked still has the file open.
+fn output(command: &mut Command) -> Output {
+    for _ in 0..500 {
+        match command.output() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            output => return output.expect("run native exe"),
+        }
+    }
+    panic!("the program stays busy: {command:?}");
+}
+
 fn run_native_exe_stdout(dir: &Path) -> String {
     let cfg = BuildConfig {
         target: host_target(),
@@ -68,7 +84,7 @@ fn run_native_exe_stdout(dir: &Path) -> String {
         perms.set_mode(0o755);
         fs::set_permissions(&exe_path, perms).expect("chmod +x");
     }
-    let out = Command::new(&exe_path).output().expect("run native exe");
+    let out = output(&mut Command::new(&exe_path));
     assert!(
         out.status.success(),
         "native exe failed (status {:?}): {}",

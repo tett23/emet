@@ -11,6 +11,7 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::cst::{GRAMMAR_SOURCE, source_hash};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
+use crate::module_cache::ModuleCache;
 use crate::peg_json::{
     LibPegHs, LoadedPegGrammar, PegHsConfig, PegParseOutput, decode_peg_cbor,
     run_peg_hs_cli_on_file,
@@ -132,7 +133,14 @@ fn backend_error(message: impl Into<String>) -> DiagnosticBag {
     bag
 }
 
-struct CallbackSlot(RwLock<Option<HostParser>>);
+/// A registered callback and the modules that it gave.
+#[derive(Debug, Clone)]
+struct Registered {
+    host: HostParser,
+    modules: Arc<ModuleCache>,
+}
+
+struct CallbackSlot(RwLock<Option<Registered>>);
 
 impl CallbackSlot {
     const fn new() -> Self {
@@ -144,7 +152,10 @@ impl CallbackSlot {
             .0
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *slot = Some(host);
+        *slot = Some(Registered {
+            host,
+            modules: Arc::default(),
+        });
     }
 
     fn clear(&self) {
@@ -155,11 +166,11 @@ impl CallbackSlot {
         *slot = None;
     }
 
-    fn get(&self) -> Option<HostParser> {
-        *self
-            .0
+    fn get(&self) -> Option<Registered> {
+        self.0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn with_callback<R>(&self, f: impl FnOnce(&HostParser) -> R) -> Option<R> {
@@ -167,7 +178,7 @@ impl CallbackSlot {
             .0
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.as_ref().map(f)
+        guard.as_ref().map(|registered| f(&registered.host))
     }
 }
 
@@ -192,7 +203,12 @@ pub fn clear_parser_callback() {
 }
 
 fn registered_callback() -> Option<HostParser> {
-    CALLBACK.get()
+    CALLBACK.get().map(|registered| registered.host)
+}
+
+/// The modules that the registered callback gave, or `None` without a callback.
+pub(crate) fn callback_modules() -> Option<Arc<ModuleCache>> {
+    CALLBACK.get().map(|registered| registered.modules)
 }
 
 /// Loads the embedded grammar into `libpeghs` at `path` (or the default search).
@@ -432,7 +448,7 @@ mod tests {
         });
 
         assert!(set_done.load(Ordering::Acquire));
-        assert_eq!(slot.get().map(|h| h.user.addr()), Some(2));
+        assert_eq!(slot.get().map(|r| r.host.user.addr()), Some(2));
     }
 
     #[test]
