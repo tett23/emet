@@ -91,3 +91,21 @@ fn adr0183_a4_names_of_a_reloaded_source_stay_small() {
     assert!(after.bytes - before.bytes <= 16 << 20, "{after:?}");
     println!("{before:?} to {after:?}");
 }
+
+/// A name that is no builtin gives the diagnostic of the version before the ADR, 03351bf.
+#[test]
+fn adr0183_i6_an_unknown_builtin_gives_the_same_diagnostic() {
+    let mut diagnostics = DiagnosticBag::new();
+    let module = parse_module("lazy-lists.emet", LAZY_LISTS, &mut diagnostics)
+        .unwrap_or_else(|| panic!("{:?}", diagnostics.resolve()));
+    let program = Program::from_module(&module);
+    let config = EvalConfig::default();
+    let mut machine = Machine::new(&program, &config, None);
+    for name in ["Main.other", "Maybe.bind2", "maybe.bind"] {
+        let error = machine
+            .eval_builtin_fn(name, &[RuntimeVal::Unit])
+            .expect_err(name);
+        assert_eq!(error.code().as_str(), "E02102");
+        assert_eq!(error.message(), format!("unknown builtin `{name}`"));
+    }
+}
