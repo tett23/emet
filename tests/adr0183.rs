@@ -323,22 +323,3 @@ fn adr0183_i1_i4_a_response_that_is_too_deep_is_empty() {
         emet_engine_free(engine);
     }
 }
-
-/// Writes the outcomes of [`RECORDED`]. It ran once, on 9a51fd4.
-#[test]
-#[ignore = "records the outcomes of the version that it runs on"]
-fn adr0183_record_the_outcomes() {
-    let program = load();
-    for name in NAMES {
-        let mut first = 0;
-        let mut outcome = call(&program, name, 0);
-        for limit in 1..=700 {
-            let next = call(&program, name, limit);
-            if next != outcome {
-                println!("{name}\t{first}\t{}\t{outcome}", limit - 1);
-                (first, outcome) = (limit, next);
-            }
-        }
-        println!("{name}\t{first}\t700\t{outcome}");
-    }
-}
