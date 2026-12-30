@@ -1,0 +1,20 @@
+emt1 emet-generative-art exit=0  27.38 real 4.97 user 0.45 sys  1216135168 maximum resident set size  35981604190 instructions retired 
+68b7bfd0ef55
+emt8 emet-generative-art exit=0  27.97 real 5.41 user 0.49 sys  1033666560 maximum resident set size  32112195624 instructions retired 
+68b7bfd0ef55
+emt1 emet-generative-art exit=0  30.76 real 5.63 user 0.33 sys  1212366848 maximum resident set size  36067928187 instructions retired 
+68b7bfd0ef55
+emt8 emet-generative-art exit=0  28.96 real 5.41 user 0.26 sys  1039302656 maximum resident set size  32536407432 instructions retired 
+68b7bfd0ef55
+emt1 emet-book exit=0  67.26 real 12.05 user 0.70 sys  2165899264 maximum resident set size  75383449743 instructions retired 
+92eb352cd3c6
+emt8 emet-book exit=0  49.23 real 10.65 user 0.77 sys  2161803264 maximum resident set size  72471810967 instructions retired 
+92eb352cd3c6
+emt1 regex-engine exit=0  47.07 real 12.77 user 0.91 sys  2032041984 maximum resident set size  71313524729 instructions retired 
+bffe879afc86
+emt8 regex-engine exit=0  70.47 real 16.09 user 1.45 sys  2042462208 maximum resident set size  74279098778 instructions retired 
+bffe879afc86
+emt1 chemistry exit=0  434.11 real 66.02 user 2.41 sys  2433908736 maximum resident set size  463489474551 instructions retired 
+1b0a29b2908c
+emt8 chemistry exit=0  581.30 real 60.42 user 2.63 sys  2291499008 maximum resident set size  411066654362 instructions retired 
+1b0a29b2908c

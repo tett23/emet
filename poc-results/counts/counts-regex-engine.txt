@@ -1,0 +1,120 @@
+/private/tmp/claude-clones/ps-logs/emet-ir/rec/regex-engine/75380.rec: loads=2 4456842973 calls=18 820766302 different=0
+  cover                        calls=     1 instructions=     288808885
+  hardcover                    calls=     1 instructions=     271174203
+  opener                       calls=    11 instructions=     148778464
+  states                       calls=     5 instructions=     112004750
+made: 2735
+           762  27.9%  VarLocal
+           323  11.8%  Nat
+           276  10.1%  VarGlobal
+           255   9.3%  AppFn
+           231   8.4%  BinOp
+           223   8.2%  Con
+           165   6.0%  AppCon
+           118   4.3%  Qualified
+           117   4.3%  List
+            76   2.8%  AppBuiltin
+            76   2.8%  String
+            37   1.4%  AppOther
+            27   1.0%  Case
+            22   0.8%  Rat
+            12   0.4%  Perform
+             6   0.2%  AppLocal
+             4   0.1%  Unit
+             2   0.1%  Bool
+             2   0.1%  Symbol
+             1   0.0%  Record
+executed: 332202
+         68977  20.8%  VarLocal
+         57848  17.4%  <AppArg
+         33843  10.2%  <BinOpLhs
+         33843  10.2%  <BinOpRhs
+         33843  10.2%  BinOp
+         13047   3.9%  <AppHead
+         12712   3.8%  Nat
+          8918   2.7%  InvokeFn
+          8918   2.7%  MatchEqs
+          8709   2.6%  Con
+          7558   2.3%  AppCon
+          7355   2.2%  <CallReturn
+          6351   1.9%  Qualified
+          5936   1.8%  Rat
+          5712   1.7%  <MakeList
+          4570   1.4%  AppOther
+          3400   1.0%  AppFn
+          3030   0.9%  MatchCase
+          1601   0.5%  <CaseScrutinee
+          1601   0.5%  Case
+          1371   0.4%  List
+           980   0.3%  <StdHo
+           919   0.3%  AppBuiltin
+           498   0.1%  String
+           320   0.1%  <MakeRecord
+           208   0.1%  VarGlobal
+            80   0.0%  Record
+            36   0.0%  <ForceThunk
+            18   0.0%  <ForceTopResult
+pairs: 332184
+         30144   9.1%  VarLocal > <AppArg
+         22555   6.8%  <AppArg > VarLocal
+         21308   6.4%  BinOp > VarLocal
+         21308   6.4%  VarLocal > <BinOpLhs
+         19205   5.8%  <BinOpRhs > <AppArg
+         17365   5.2%  <BinOpLhs > VarLocal
+         17365   5.2%  VarLocal > <BinOpRhs
+         14201   4.3%  <AppArg > BinOp
+          9253   2.8%  <BinOpLhs > BinOp
+          9253   2.8%  <BinOpRhs > <BinOpRhs
+          8918   2.7%  InvokeFn > MatchEqs
+          8106   2.4%  <AppArg > InvokeFn
+          7558   2.3%  AppCon > Con
+          7558   2.3%  Con > <AppHead
+          7047   2.1%  <BinOpLhs > Nat
+          7047   2.1%  Nat > <BinOpRhs
+          5828   1.8%  BinOp > Rat
+          5828   1.8%  Rat > <BinOpLhs
+          5489   1.7%  Qualified > <AppHead
+          5421   1.6%  MatchEqs > AppCon
+          5405   1.6%  <AppArg > <CallReturn
+          5382   1.6%  <AppHead > VarLocal
+          4570   1.4%  AppOther > Qualified
+          4509   1.4%  <CallReturn > <MakeList
+          4284   1.3%  <AppHead > BinOp
+          3231   1.0%  BinOp > Nat
+          3231   1.0%  Nat > <BinOpLhs
+          3227   1.0%  <MakeList > AppOther
+          2792   0.8%  <BinOpRhs > <BinOpLhs
+          2792   0.8%  BinOp > BinOp
+triples: 332166
+         22555   6.8%  <AppArg > VarLocal > <AppArg
+         21308   6.4%  BinOp > VarLocal > <BinOpLhs
+         17365   5.2%  <BinOpLhs > VarLocal > <BinOpRhs
+         17058   5.1%  VarLocal > <AppArg > VarLocal
+         12743   3.8%  <AppArg > BinOp > VarLocal
+         11783   3.5%  <BinOpRhs > <AppArg > BinOp
+          9701   2.9%  VarLocal > <BinOpLhs > VarLocal
+          9464   2.8%  VarLocal > <BinOpRhs > <AppArg
+          8106   2.4%  <AppArg > InvokeFn > MatchEqs
+          7558   2.3%  AppCon > Con > <AppHead
+          7320   2.2%  <BinOpRhs > <BinOpRhs > <AppArg
+          7047   2.1%  <BinOpLhs > Nat > <BinOpRhs
+          6392   1.9%  VarLocal > <BinOpRhs > <BinOpRhs
+          6324   1.9%  VarLocal > <BinOpLhs > BinOp
+          5828   1.8%  <BinOpLhs > BinOp > Rat
+          5828   1.8%  BinOp > Rat > <BinOpLhs
+          5824   1.8%  Rat > <BinOpLhs > VarLocal
+          5421   1.6%  InvokeFn > MatchEqs > AppCon
+          5421   1.6%  MatchEqs > AppCon > Con
+          5382   1.6%  <AppHead > VarLocal > <AppArg
+          5284   1.6%  VarLocal > <AppArg > <CallReturn
+          5281   1.6%  Con > <AppHead > VarLocal
+          5270   1.6%  VarLocal > <BinOpLhs > Nat
+          4570   1.4%  AppOther > Qualified > <AppHead
+          4509   1.4%  <AppArg > <CallReturn > <MakeList
+          4269   1.3%  <BinOpRhs > <AppArg > VarLocal
+          4266   1.3%  Qualified > <AppHead > BinOp
+          3785   1.1%  <AppHead > BinOp > VarLocal
+          3637   1.1%  VarLocal > <AppArg > InvokeFn
+          3231   1.0%  BinOp > Nat > <BinOpLhs
+scopes passed by a lookup: 68977
+         68977 100.0%  0

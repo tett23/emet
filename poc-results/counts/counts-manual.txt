@@ -1,0 +1,146 @@
+/private/tmp/claude-clones/ps-logs/emet-ir/rec/manual/6997.rec: loads=14 12620168402 calls=49 155741287 different=0
+  yen                          calls=     1 instructions=      12105139
+  tex                          calls=     9 instructions=      12022054
+  authors                      calls=     2 instructions=      10845142
+  pagesOf                      calls=     2 instructions=      10782310
+  shifts                       calls=     1 instructions=      10755661
+  sample                       calls=     1 instructions=      10752133
+  label                        calls=     1 instructions=      10613514
+  signatures                   calls=     2 instructions=      10607934
+  total                        calls=     1 instructions=      10566605
+  fits                         calls=     2 instructions=      10495756
+  chapter                      calls=     1 instructions=      10436690
+  remaining                    calls=     1 instructions=      10423596
+made: 9112
+          3033  33.3%  VarLocal
+          1244  13.7%  Con
+           949  10.4%  AppCon
+           924  10.1%  VarGlobal
+           831   9.1%  AppFn
+           556   6.1%  List
+           434   4.8%  String
+           305   3.3%  Qualified
+           290   3.2%  AppBuiltin
+           199   2.2%  BinOp
+            99   1.1%  Case
+            84   0.9%  Perform
+            46   0.5%  AppLocal
+            30   0.3%  Nat
+            28   0.3%  Unit
+            19   0.2%  AppOther
+            19   0.2%  Symbol
+            14   0.2%  Bool
+             4   0.0%  Ternary
+             1   0.0%  LocalEvidence
+             1   0.0%  Neg
+             1   0.0%  Record
+             1   0.0%  ShortCircuit
+executed: 2289
+           291  12.7%  <AppArg
+           199   8.7%  VarLocal
+           182   8.0%  <AppHead
+           153   6.7%  MatchEqs
+           147   6.4%  InvokeFn
+           109   4.8%  <BinOpLhs
+           109   4.8%  <BinOpRhs
+           109   4.8%  BinOp
+           101   4.4%  Con
+            97   4.2%  String
+            95   4.2%  <MakeList
+            88   3.8%  AppCon
+            83   3.6%  <CallReturn
+            81   3.5%  Qualified
+            70   3.1%  List
+            61   2.7%  Nat
+            52   2.3%  AppBuiltin
+            49   2.1%  <ForceTopResult
+            38   1.7%  <StdHo
+            37   1.6%  AppOther
+            30   1.3%  AppFn
+            23   1.0%  Symbol
+            15   0.7%  <GuardCond
+            14   0.6%  VarGlobal
+            13   0.6%  <TernaryCond
+            13   0.6%  Ternary
+             5   0.2%  AppLocal
+             3   0.1%  <MakeRecord
+             3   0.1%  MatchCase
+             2   0.1%  <CaseScrutinee
+             2   0.1%  <ForceThunk
+             2   0.1%  <ShortCircuit
+             2   0.1%  Case
+             2   0.1%  ShortCircuit
+             1   0.0%  <LocalEvidence
+             1   0.0%  <PerformArgs
+             1   0.0%  <SubcallStop
+             1   0.0%  <UnaryNeg
+             1   0.0%  Bool
+             1   0.0%  LocalEvidence
+             1   0.0%  Neg
+             1   0.0%  Perform
+             1   0.0%  Record
+pairs: 2239
+           147   6.6%  InvokeFn > MatchEqs
+           114   5.1%  VarLocal > <AppArg
+            88   3.9%  AppCon > Con
+            88   3.9%  Con > <AppHead
+            81   3.6%  <AppArg > <MakeList
+            80   3.6%  Qualified > <AppHead
+            73   3.3%  <AppArg > InvokeFn
+            68   3.0%  <AppHead > VarLocal
+            60   2.7%  List > AppCon
+            56   2.5%  BinOp > VarLocal
+            56   2.5%  VarLocal > <BinOpLhs
+            52   2.3%  AppBuiltin > Qualified
+            47   2.1%  String > <AppArg
+            46   2.1%  <AppHead > String
+            42   1.9%  MatchEqs > List
+            41   1.8%  MatchEqs > BinOp
+            40   1.8%  <BinOpLhs > Nat
+            40   1.8%  Nat > <BinOpRhs
+            35   1.6%  <CallReturn > <StdHo
+            32   1.4%  <AppArg > VarLocal
+            28   1.3%  AppOther > Qualified
+            27   1.2%  <BinOpRhs > <CallReturn
+            25   1.1%  <MakeList > <CallReturn
+            24   1.1%  <StdHo > InvokeFn
+            23   1.0%  <AppArg > <CallReturn
+            23   1.0%  <AppArg > List
+            23   1.0%  <AppHead > Symbol
+            23   1.0%  BinOp > String
+            23   1.0%  String > <BinOpLhs
+            23   1.0%  Symbol > <AppArg
+triples: 2189
+            88   4.0%  AppCon > Con > <AppHead
+            73   3.3%  <AppArg > InvokeFn > MatchEqs
+            68   3.1%  <AppHead > VarLocal > <AppArg
+            60   2.7%  List > AppCon > Con
+            56   2.6%  BinOp > VarLocal > <BinOpLhs
+            52   2.4%  AppBuiltin > Qualified > <AppHead
+            46   2.1%  <AppHead > String > <AppArg
+            42   1.9%  InvokeFn > MatchEqs > List
+            40   1.8%  <BinOpLhs > Nat > <BinOpRhs
+            39   1.8%  Qualified > <AppHead > VarLocal
+            38   1.7%  VarLocal > <AppArg > InvokeFn
+            37   1.7%  MatchEqs > List > AppCon
+            36   1.6%  InvokeFn > MatchEqs > BinOp
+            35   1.6%  VarLocal > <BinOpLhs > Nat
+            32   1.5%  <AppArg > VarLocal > <AppArg
+            32   1.5%  Con > <AppHead > String
+            32   1.5%  String > <AppArg > <MakeList
+            28   1.3%  AppOther > Qualified > <AppHead
+            25   1.1%  VarLocal > <AppArg > <MakeList
+            24   1.1%  <CallReturn > <StdHo > InvokeFn
+            24   1.1%  <StdHo > InvokeFn > MatchEqs
+            23   1.1%  <AppHead > Symbol > <AppArg
+            23   1.1%  BinOp > String > <BinOpLhs
+            23   1.1%  Con > <AppHead > Symbol
+            22   1.0%  <AppArg > <MakeList > <AppArg
+            22   1.0%  <AppArg > List > AppCon
+            22   1.0%  <MakeList > <AppArg > <MakeList
+            22   1.0%  Symbol > <AppArg > List
+            21   1.0%  <AppArg > <MakeList > AppCon
+            21   1.0%  <MakeList > AppCon > Con
+scopes passed by a lookup: 199
+           189  95.0%  0
+            10   5.0%  1

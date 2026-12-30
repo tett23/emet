@@ -1,0 +1,4 @@
+on emet rc=101 test result: FAILED. 136 passed; 1 failed; 0 ignored; 0 measured; 16 filtered out; finished in 319.18s
+on adr0001 rc=0 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 169.01s
+on adr0004 rc=0 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 193.11s
+on adr0006 rc=0 test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 205.25s
