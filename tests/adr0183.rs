@@ -17,8 +17,8 @@ use emet::numeric::BigInt;
 const MANIFEST: &str = "[package]\nname = \"adr0183\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
 
 const SOURCE: &str = "\
-import std::Typeclass (Foldable (..))
-import Host (again)
+import std::Foldable
+import Host
 
 data Shape = Dot | Box Int Int
 
@@ -27,6 +27,9 @@ data Id a = Id a
 instance Foldable Id where {
   foldMap g (Id x) = g x
 }
+
+one :: Int
+one = 1
 
 size :: Shape -> Int
 size Dot = 0
@@ -44,14 +47,14 @@ pub shapes :: List Int
 shapes = [size Dot, size (Box 2 3), size (Box (1 + 1) 2)]
 
 pub unused :: Int
-unused = kept + kept
+unused = loop == 0 ? never : kept + kept
   where {
     kept = 3 * 4
     never = div 1 0
   }
 
 pub failing :: Int
-failing = 1 + (2 * (3 + div 7 (go 1 0)))
+failing = 1 + (2 * (3 + div one (go 1 0)))
 
 pub sixteen :: Int -> Int
 sixteen x = x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+x)))))))))))))))
@@ -80,19 +83,19 @@ pub stream :: List Int
 stream = tk 4 (nats 3)
 
 total :: Foldable t => t Int -> Int
-total xs = foldr (\\x acc -> x + acc) 0 xs
+total xs = foldr (\\x acc -> x + acc) one xs
 
 other :: Foldable t => t Int -> Int
-other xs = foldr (\\x acc -> x * acc) 1 xs
+other xs = foldr (\\x acc -> x * acc) one xs
 
 pub lacking :: Int
-lacking = total (Id 1)
+lacking = total (Id one)
 
 pub lackingToo :: Int
-lackingToo = other (Id 1)
+lackingToo = other (Id one)
 
 pub nested :: Int
-nested = again 0 + loop
+nested = Host.again 0 + loop
 ";
 
 fn files() -> BTreeMap<String, String> {
@@ -113,7 +116,9 @@ fn load() -> LoadedProgram {
             arity: 1,
             required_effect: None,
             callback: Arc::new(|ctx: &mut HostCallContext<'_>, _: &[Value]| {
-                Ok(ctx.call_function("loop", vec![]).expect("loop").value)
+                ctx.call_function("loop", vec![])
+                    .map(|result| result.value)
+                    .map_err(|bag| Box::new(bag.resolve().remove(0)))
             }),
         }],
         ..HostModuleSpec::default()
@@ -158,7 +163,8 @@ const NAMES: &[&str] = &[
 
 const LIMIT: u64 = 100_000;
 
-/// The outcomes that 03351bf, the version before this ADR, gives at every step limit. A line
+/// The outcomes that 9a51fd4, whose evaluator is that of 03351bf, gives at every step limit before
+/// this ADR. A line
 /// has the name of the function, the first and the last limit, and their outcome.
 const RECORDED: &str = include_str!("fixtures/adr0183/outcomes.tsv");
 
@@ -319,7 +325,7 @@ fn adr0183_i1_i4_a_response_that_is_too_deep_is_empty() {
     }
 }
 
-/// Writes the outcomes of [`RECORDED`]. It ran once, on 03351bf.
+/// Writes the outcomes of [`RECORDED`]. It ran once, on 9a51fd4.
 #[test]
 #[ignore = "records the outcomes of the version that it runs on"]
 fn adr0183_record_the_outcomes() {
