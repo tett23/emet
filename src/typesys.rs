@@ -17730,8 +17730,16 @@ fn check_fun_group_with_ambient_and_allowed(
         }
     }
 
+    let named_effect_metas: BTreeMap<usize, Ty> = engine
+        .named_metas
+        .iter()
+        .map(|(id, name)| (*id, Ty::Var(name.clone())))
+        .collect();
     for (span, ty) in std::mem::take(&mut engine.pending_effect_labels) {
-        let resolved = normalize_display_ty(&engine, &ty);
+        let resolved = engine.resolve(&ty);
+        let resolved =
+            replace_metas_with_vars_and_rows(&resolved, &named_effect_metas, &BTreeMap::new());
+        let resolved = normalize_display_ty(&engine, &resolved);
         engine
             .resolved_class_sites
             .effect_labels

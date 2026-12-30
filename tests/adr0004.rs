@@ -663,6 +663,38 @@ stateOut = runState 10 counterProg
 }
 
 #[test]
+fn adr0004_a1_state_handler_catches_where_function_operation() {
+    let source = r#"
+effect State s { get :: Unit -> s; put :: s -> Unit }
+counterProg :: Unit -> <State Int> Int
+counterProg () = incThenRead (perform put (perform get () + 5))
+  where { incThenRead _ = perform get () }
+runState :: Int -> (Unit -> <State Int> Int) -> Int
+runState init act = (handle (act ()) with {
+  return x -> constFn x
+  get () -> getStep resume
+  put v -> putStep resume v
+}) init
+  where {
+    constFn x _ = x
+    getStep k s = k s s
+    putStep k v _ = k () v
+  }
+stateOut :: Int
+stateOut = runState 10 counterProg
+"#;
+    let result = compile_and_eval(
+        "state.emet",
+        source,
+        "stateOut",
+        vec![],
+        &EvalConfig::default(),
+    )
+    .expect("the where function's get uses the installed State Int handler");
+    assert_eq!(result.value, Value::Int(BigInt::from_i64(15)));
+}
+
+#[test]
 fn adr0004_a2_effect_error_diagnostics_use_option2_format_and_expected_spans() {
     let src = "\
 effect Log {
@@ -678,7 +710,7 @@ logOne x = doLog (perform Log.log \"x\") x
     doLog _ v = v
   }
 
-pureCaller :: Int -> Int
+pureCaller :: Int -> <> Int
 pureCaller x = needLog logOne x
 ";
     let bag = check_source("diag_format.emet", src);

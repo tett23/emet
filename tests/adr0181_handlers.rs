@@ -59,6 +59,14 @@ main = handle (handle (intAsk () * 1000 + stringAsk ()) with {
 }
 "#;
 
+const WHERE_EFFECT_HANDLER: &str = r#"
+effect Tagged tag { ask :: Unit -> Int }
+askLocal :: Unit -> <Tagged Int> Int
+askLocal () = inner () where { inner _ = perform ask () }
+pub main :: Int
+main = handle askLocal () with { ask () -> resume 15 }
+"#;
+
 const POLYMORPHIC_ARGUMENTS: &str = r#"
 effect Tagged tag { ask :: tag -> Int }
 
@@ -276,6 +284,7 @@ fn adr0181_a3_evaluator_native_and_wasm_select_the_same_handler() {
         ("callback", CALLBACK_ARGUMENTS, "101012"),
         ("closure", ESCAPING_CLOSURE, "101012"),
         ("recursive", RECURSIVE_ARGUMENTS, "101012"),
+        ("where-effect", WHERE_EFFECT_HANDLER, "15"),
     ] {
         fs::write(dir.join("src/main.emet"), source).expect("write module");
         for &(target, emit, name) in &targets {

@@ -903,6 +903,27 @@ fn unresolved_effect_arg(ty: &Ty, scope: &FnLowerScope) -> bool {
     }
 }
 
+fn effect_arg_vars(ty: &Ty, out: &mut BTreeSet<String>) {
+    match ty {
+        Ty::Var(name) | Ty::Skolem { name, .. } => {
+            out.insert(name.clone());
+        }
+        Ty::App(f, a) => {
+            effect_arg_vars(f, out);
+            effect_arg_vars(a, out);
+        }
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
+            effect_arg_vars(a, out);
+        }
+        Ty::Tuple(xs) => {
+            for x in xs {
+                effect_arg_vars(x, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn unresolved_effect_key(ty: &Ty, scope: &FnLowerScope) -> bool {
     match ty {
         Ty::App(f, a) => unresolved_effect_key(f, scope) || unresolved_effect_arg(a, scope),
@@ -1152,8 +1173,13 @@ impl LowerCtx {
         let Some(vars) = self.fn_effect_vars.get(name) else {
             return Vec::new();
         };
-        let call_types =
-            span.and_then(|site| self.class_sites.get(&scope.module_id)?.calls.get(&site));
+        let call_types = span.and_then(|site| {
+            let sites = self.class_sites.get(&scope.module_id)?;
+            sites
+                .local_instances
+                .get(&site)
+                .or_else(|| sites.calls.get(&site))
+        });
         vars.iter()
             .map(|var| {
                 let ty = call_types
@@ -2946,10 +2972,15 @@ fn lower_function_body(
     if let Some(last_eq) = eqs.last() {
         let mut thunk_names: BTreeSet<String> = BTreeSet::new();
         let mut local_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
+        let mut local_spans: BTreeMap<String, Vec<ByteRange>> = BTreeMap::new();
         let mut local_order: Vec<String> = Vec::new();
         for block in &last_eq.where_clauses {
             for item in &block.node {
                 if let WhereItem::Eq(weq) = &item.node {
+                    local_spans
+                        .entry(weq.name.clone())
+                        .or_default()
+                        .push(item.span);
                     if !local_eqs.contains_key(&weq.name) {
                         local_order.push(weq.name.clone());
                     }
@@ -2974,6 +3005,30 @@ fn lower_function_body(
             } else {
                 let lifted_name = format!("{name}__where_{wname}_{}", ctx.next_id);
                 ctx.next_id += 1;
+                let prefix = format!("{}:{wname}/", local_spans[wname][0].start);
+                let mut used_effect_vars = BTreeSet::new();
+                if let Some(sites) = ctx.class_sites.get(&fn_scope.module_id) {
+                    for (site_span, label) in &sites.effect_labels {
+                        if local_spans[wname].iter().any(|range| {
+                            range.start <= site_span.start && site_span.end <= range.end
+                        }) {
+                            effect_arg_vars(label, &mut used_effect_vars);
+                        }
+                    }
+                }
+                let local_effect_vars: BTreeSet<String> = ctx
+                    .class_sites
+                    .get(&fn_scope.module_id)
+                    .into_iter()
+                    .flat_map(|sites| sites.local_instances.values())
+                    .flat_map(|instance| instance.keys())
+                    .filter(|var| var.starts_with(&prefix) && used_effect_vars.contains(*var))
+                    .cloned()
+                    .collect();
+                if !local_effect_vars.is_empty() {
+                    ctx.fn_effect_vars
+                        .insert(lifted_name.clone(), local_effect_vars.into_iter().collect());
+                }
                 let fv = collect_free_vars_fun_eqs(weqs);
                 let mut witness_names: Vec<_> = parent_scope.effect_witnesses.iter().collect();
                 witness_names.sort_by_key(|(_, index)| **index);
@@ -2997,8 +3052,9 @@ fn lower_function_body(
                         .copied()
                         .unwrap_or(u32::MAX)
                 });
+                let witness_count = ctx.fn_effect_vars.get(&lifted_name).map_or(0, Vec::len);
                 ctx.fn_arities
-                    .insert(lifted_name.clone(), warity + captures.len());
+                    .insert(lifted_name.clone(), warity + captures.len() + witness_count);
                 fn_scope.locals.remove(wname);
                 fn_scope.where_fns.insert(
                     wname.clone(),
@@ -3048,6 +3104,14 @@ fn lower_function_body(
         // Third pass: lower lifted local functions with captured prefix params.
         for (lifted_name, weqs, captures) in pending_local_fns {
             let mut sub_scope = fn_scope.clone();
+            if let Some(vars) = ctx.fn_effect_vars.get(&lifted_name) {
+                for (index, var) in vars.iter().enumerate() {
+                    sub_scope.effect_witnesses.insert(
+                        var.clone(),
+                        u32::try_from(captures.len() + index).unwrap_or(u32::MAX),
+                    );
+                }
+            }
             sub_scope.var_types.clear();
             sub_scope.var_type_exprs.clear();
             ctx.add_local_body(&lifted_name, &weqs, &captures, &sub_scope);
@@ -4131,9 +4195,11 @@ fn lower_expr(
     match expr {
         Expr::Var(v) => {
             if let Some(wf) = scope.where_fns.get(v) {
-                let captures: Vec<_> = wf.captures.iter().cloned().map(CoreExpr::Var).collect();
+                let mut captures: Vec<_> = wf.captures.iter().cloned().map(CoreExpr::Var).collect();
                 let func = wf.lifted_name.clone();
-                let arity = wf.own_arity + captures.len();
+                let witnesses = ctx.effect_witness_args(&func, span, scope, bag);
+                let arity = wf.own_arity + captures.len() + witnesses.len();
+                captures.extend(witnesses);
                 let func = ctx.where_fn_name(&func, span, scope);
                 return Ok(ctx.saturated(func, captures, arity, tail_pos));
             }
@@ -5274,9 +5340,11 @@ fn lower_app_chain(
             if let Some(wf) = scope.where_fns.get(name) {
                 let mut full_args: Vec<CoreExpr> =
                     wf.captures.iter().cloned().map(CoreExpr::Var).collect();
-                full_args.extend(args);
                 let lifted_name = wf.lifted_name.clone();
-                let arity = wf.own_arity + wf.captures.len();
+                let witnesses = ctx.effect_witness_args(&lifted_name, head_span, scope, bag);
+                let arity = wf.own_arity + wf.captures.len() + witnesses.len();
+                full_args.extend(witnesses);
+                full_args.extend(args);
                 let func = ctx.where_fn_name(&lifted_name, head_span, scope);
                 return Ok(ctx.saturated(func, full_args, arity, tail_pos));
             }

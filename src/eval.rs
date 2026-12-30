@@ -3185,6 +3185,16 @@ fn lower_unwritten_expr(
     ctx: &LowerCtx<'_>,
 ) -> EvalExprRef {
     if let Some(sites) = ctx.class_sites {
+        if let Expr::Var(name) = &expr.node
+            && locals.contains(name)
+            && let Some(instance) = sites.local_instances.get(&expr.span)
+            && !instance.is_empty()
+        {
+            return EvalExprRef::new(EvalExpr::LocalEvidence {
+                function: lower_expr_node(expr, locals, ctx),
+                types: Rc::new(ctx.classes.passed_types(instance)),
+            });
+        }
         if let Some(classes) = sites.concrete.get(&expr.span)
             && let Some((canonical, arity)) =
                 typed_standard_target(&expr.node, locals, ctx, classes)
