@@ -1233,7 +1233,24 @@ pub fn detect_peg_payload_format(bytes: &[u8]) -> PegPayloadFormat {
 /// Decodes a `peg-hs` rc8 CBOR payload into [`PegParseOutput`], reporting errors with `E01014`.
 ///
 /// The payload is read without recursion and without a nesting limit (Emet ADR 0068).
+///
+/// A payload without syntax errors in the form that peg-hs writes is read straight into the
+/// syntax tree. Every other payload, including each malformed one, is read by way of
+/// [`JsonValue`], which also gives the diagnostics.
 pub fn decode_peg_cbor(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
+    if let Some(cst) = crate::cst_cbor::decode_clean_cst(bytes) {
+        return Ok(PegParseOutput {
+            cst,
+            ast: None,
+            errors: Vec::new(),
+        });
+    }
+    decode_peg_cbor_generally(bytes)
+}
+
+/// [`decode_peg_cbor`] by way of [`JsonValue`]: any order of members, an AST, syntax
+/// errors, and the diagnostics of a malformed payload.
+pub(crate) fn decode_peg_cbor_generally(bytes: &[u8]) -> Result<PegParseOutput, DiagnosticBag> {
     decode_cbor_root(parse_unbounded_cbor(bytes))
 }
 

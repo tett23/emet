@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 use crate::diagnostic::{
     ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, RelatedSpan, SourceMap, Span,
@@ -18,7 +19,7 @@ use crate::embed::HostModuleSpec;
 use crate::haskell_import::{HaskellDepSources, collect_haskell_dep_sources};
 use crate::manifest::{DependencyLang, EmetManifest, find_manifest_root_with_provider};
 use crate::scope::ExportedModuleSymbols;
-use crate::syntax::{Decl, ImportTarget, Module, parse_module_recover};
+use crate::syntax::{Decl, ImportTarget, Module, parse_module_shared};
 use crate::vfs::{
     OsSourceProvider, SourceProvider, display_path_slashes, has_windows_drive_prefix,
     normalize_fs_path,
@@ -404,7 +405,7 @@ pub struct ModuleUnit {
     pub imports: Vec<ImportDecl>,
     pub decls: Vec<ModuleDecl>,
     pub accesses: Vec<SymbolAccess>,
-    pub(crate) ast: Option<Module>,
+    pub(crate) ast: Option<Arc<Module>>,
 }
 
 /// Directed module dependency graph with deterministic sorted edges.
@@ -1491,7 +1492,7 @@ impl<'a> ProjectLoader<'a> {
             self.root_load.parsed_modules += 1;
             self.root_load.parse_us = self.root_load.parse_us.saturating_add(timer.elapsed_us());
             if clean && let Some(ast) = &unit.ast {
-                self.root_load.asts.insert(id.clone(), ast.clone());
+                self.root_load.asts.insert(id.clone(), (**ast).clone());
             }
         }
         self.module_files.insert(id.clone(), rel_path);
@@ -2170,7 +2171,7 @@ impl<'a> ProjectLoader<'a> {
                                 .packages
                                 .get(&target_mod.package)
                                 .and_then(|p| p.modules.get(&target_mod));
-                            match target_unit.and_then(|tu| tu.ast.as_ref()) {
+                            match target_unit.and_then(|tu| tu.ast.as_deref()) {
                                 Some(ast) => ExportedModuleSymbols::from_module_for_caller(
                                     &target_mod,
                                     &unit.id,
@@ -2797,7 +2798,7 @@ fn parse_module_unit(
 ) -> (ModuleUnit, bool) {
     let mut imports = Vec::new();
     let mut syn_bag = DiagnosticBag::new();
-    let ast = parse_module_recover(file_path, source, &mut syn_bag);
+    let ast = parse_module_shared(file_path, source, &mut syn_bag);
     let clean = !syn_bag.has_errors(false);
     if let Some(ref parsed_mod) = ast {
         for diag in syn_bag.resolve() {
