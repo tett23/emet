@@ -1586,6 +1586,8 @@ pub(crate) struct ResolvedClassSites {
     pub(crate) effect_wide_handlers: BTreeSet<ByteRange>,
     /// Generalized type variables used by a top-level function's resolved effect rows.
     pub(crate) function_effect_vars: BTreeMap<String, Vec<String>>,
+    /// Inferred effect variables of each generalized `where` function.
+    pub(crate) local_effect_vars: BTreeMap<String, Vec<String>>,
     /// Method references whose standard instances are known concretely.
     pub(crate) concrete: BTreeMap<ByteRange, ClassSite>,
     /// Method references: the classes, by the [`declared_name`] unless they are of the
@@ -1638,6 +1640,7 @@ impl ResolvedClassSites {
         self.effect_labels.is_empty()
             && self.effect_wide_handlers.is_empty()
             && self.function_effect_vars.is_empty()
+            && self.local_effect_vars.is_empty()
             && self.concrete.is_empty()
             && self.methods.is_empty()
             && self.calls.is_empty()
@@ -1653,6 +1656,7 @@ impl ResolvedClassSites {
         self.effect_labels.extend(other.effect_labels);
         self.effect_wide_handlers.extend(other.effect_wide_handlers);
         self.function_effect_vars.extend(other.function_effect_vars);
+        self.local_effect_vars.extend(other.local_effect_vars);
         self.concrete.extend(other.concrete);
         self.methods.extend(other.methods);
         self.calls.extend(other.calls);
@@ -8542,6 +8546,28 @@ impl<'a> TypeEngine<'a> {
                 .or_insert_with(|| format!("{id}/{var}"));
             names.insert(var, shared.clone());
         }
+        let mut effect_metas = BTreeSet::new();
+        let mut current = ty;
+        loop {
+            let (row, next) = match current {
+                Ty::Fun { effect, ret, .. } => (effect, ret.as_ref()),
+                Ty::Eff(row, inner) => (row, inner.as_ref()),
+                _ => break,
+            };
+            for effect in &row.effects {
+                self.collect_metas(effect, &mut effect_metas);
+            }
+            current = next;
+        }
+        let effect_vars: Vec<String> = effect_metas
+            .difference(env_metas)
+            .filter_map(|meta| self.named_metas.get(meta).cloned())
+            .collect();
+        if !effect_vars.is_empty() {
+            self.resolved_class_sites
+                .local_effect_vars
+                .insert(id.to_owned(), effect_vars);
+        }
         self.generalized_locals.insert(name.to_owned(), names);
     }
 
@@ -12894,11 +12920,18 @@ impl<'a> TypeEngine<'a> {
             }
         }
 
+        let named_call_metas: BTreeMap<usize, Ty> = self
+            .named_metas
+            .iter()
+            .map(|(id, name)| (*id, Ty::Var(name.clone())))
+            .collect();
         for (span, vars) in std::mem::take(&mut self.pending_calls) {
             let resolved: BTreeMap<String, Ty> = vars
                 .iter()
                 .map(|(var, ty)| {
                     let ty = self.resolve(ty);
+                    let ty =
+                        replace_metas_with_vars_and_rows(&ty, &named_call_metas, &BTreeMap::new());
                     (
                         var.clone(),
                         with_declared_names(&ty, &self.env.type_modules),

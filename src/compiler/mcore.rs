@@ -903,27 +903,6 @@ fn unresolved_effect_arg(ty: &Ty, scope: &FnLowerScope) -> bool {
     }
 }
 
-fn effect_arg_vars(ty: &Ty, out: &mut BTreeSet<String>) {
-    match ty {
-        Ty::Var(name) | Ty::Skolem { name, .. } => {
-            out.insert(name.clone());
-        }
-        Ty::App(f, a) => {
-            effect_arg_vars(f, out);
-            effect_arg_vars(a, out);
-        }
-        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
-            effect_arg_vars(a, out);
-        }
-        Ty::Tuple(xs) => {
-            for x in xs {
-                effect_arg_vars(x, out);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn unresolved_effect_key(ty: &Ty, scope: &FnLowerScope) -> bool {
     match ty {
         Ty::App(f, a) => unresolved_effect_key(f, scope) || unresolved_effect_arg(a, scope),
@@ -2972,15 +2951,12 @@ fn lower_function_body(
     if let Some(last_eq) = eqs.last() {
         let mut thunk_names: BTreeSet<String> = BTreeSet::new();
         let mut local_eqs: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
-        let mut local_spans: BTreeMap<String, Vec<ByteRange>> = BTreeMap::new();
+        let mut local_spans: BTreeMap<String, ByteRange> = BTreeMap::new();
         let mut local_order: Vec<String> = Vec::new();
         for block in &last_eq.where_clauses {
             for item in &block.node {
                 if let WhereItem::Eq(weq) = &item.node {
-                    local_spans
-                        .entry(weq.name.clone())
-                        .or_default()
-                        .push(item.span);
+                    local_spans.entry(weq.name.clone()).or_insert(item.span);
                     if !local_eqs.contains_key(&weq.name) {
                         local_order.push(weq.name.clone());
                     }
@@ -3005,29 +2981,16 @@ fn lower_function_body(
             } else {
                 let lifted_name = format!("{name}__where_{wname}_{}", ctx.next_id);
                 ctx.next_id += 1;
-                let prefix = format!("{}:{wname}/", local_spans[wname][0].start);
-                let mut used_effect_vars = BTreeSet::new();
-                if let Some(sites) = ctx.class_sites.get(&fn_scope.module_id) {
-                    for (site_span, label) in &sites.effect_labels {
-                        if local_spans[wname].iter().any(|range| {
-                            range.start <= site_span.start && site_span.end <= range.end
-                        }) {
-                            effect_arg_vars(label, &mut used_effect_vars);
-                        }
-                    }
-                }
-                let local_effect_vars: BTreeSet<String> = ctx
+                let id = format!("{}:{wname}", local_spans[wname].start);
+                let local_effect_vars = ctx
                     .class_sites
                     .get(&fn_scope.module_id)
-                    .into_iter()
-                    .flat_map(|sites| sites.local_instances.values())
-                    .flat_map(|instance| instance.keys())
-                    .filter(|var| var.starts_with(&prefix) && used_effect_vars.contains(*var))
+                    .and_then(|sites| sites.local_effect_vars.get(&id))
                     .cloned()
-                    .collect();
+                    .unwrap_or_default();
                 if !local_effect_vars.is_empty() {
                     ctx.fn_effect_vars
-                        .insert(lifted_name.clone(), local_effect_vars.into_iter().collect());
+                        .insert(lifted_name.clone(), local_effect_vars);
                 }
                 let fv = collect_free_vars_fun_eqs(weqs);
                 let mut witness_names: Vec<_> = parent_scope.effect_witnesses.iter().collect();

@@ -67,6 +67,16 @@ pub main :: Int
 main = handle askLocal () with { ask () -> resume 15 }
 "#;
 
+const WHERE_FORWARD_EFFECT: &str = r#"
+effect Tagged tag { ask :: tag -> Int }
+askOnce :: a -> <Tagged a> Int
+askOnce tag = perform ask tag
+forward :: a -> <Tagged a> Int
+forward tag = inner tag where { inner value = askOnce value }
+pub main :: Int
+main = handle forward 1 with { ask _ -> resume 42 }
+"#;
+
 const POLYMORPHIC_ARGUMENTS: &str = r#"
 effect Tagged tag { ask :: tag -> Int }
 
@@ -285,6 +295,7 @@ fn adr0181_a3_evaluator_native_and_wasm_select_the_same_handler() {
         ("closure", ESCAPING_CLOSURE, "101012"),
         ("recursive", RECURSIVE_ARGUMENTS, "101012"),
         ("where-effect", WHERE_EFFECT_HANDLER, "15"),
+        ("where-forward", WHERE_FORWARD_EFFECT, "42"),
     ] {
         fs::write(dir.join("src/main.emet"), source).expect("write module");
         for &(target, emit, name) in &targets {
@@ -389,6 +400,12 @@ fn adr0181_i6_mcore_ir_distinguishes_concrete_effect_arguments() {
             _ => false,
         })), "the program must install the structured {type_name} handler");
     }
+}
+
+#[test]
+fn adr0181_i6_where_function_forwards_polymorphic_effect() {
+    compile_source_to_mcore_ir("main.emet", WHERE_FORWARD_EFFECT, &BuildConfig::default())
+        .unwrap_or_else(|bag| panic!("{:#?}", bag.resolve()));
 }
 
 #[test]
