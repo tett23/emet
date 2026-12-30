@@ -884,10 +884,21 @@ pub(crate) fn parse_module_recover(
         let _ = validate_source_bytes(file, source.as_bytes(), bag);
         return None;
     }
-    crate::cst::try_parse_module(file, source, bag).unwrap_or_else(|errors| {
+    let kept = crate::parser_backend::callback_modules();
+    if let Some(module) = kept.as_ref().and_then(|modules| modules.get(source)) {
+        return Some((*module).clone());
+    }
+    let reported = bag.len();
+    let module = crate::cst::try_parse_module(file, source, bag).unwrap_or_else(|errors| {
         bag.extend_bag(errors);
         None
-    })
+    });
+    if let (Some(modules), Some(module)) = (kept, &module)
+        && bag.len() == reported
+    {
+        modules.insert(source, std::sync::Arc::new(module.clone()));
+    }
+    module
 }
 
 pub(crate) const CORE_KEYWORDS: &[&str] = &[

@@ -26,6 +26,7 @@ pub mod lint;
 pub mod lsp;
 pub mod manifest;
 pub mod module;
+mod module_cache;
 pub mod numeric;
 mod packed;
 pub mod parser_backend;
