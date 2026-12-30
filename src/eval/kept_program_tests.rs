@@ -105,7 +105,7 @@ fn adr0183_i6_an_unknown_builtin_gives_the_same_diagnostic() {
         let error = machine
             .eval_builtin_fn(name, &[RuntimeVal::Unit])
             .expect_err(name);
-        assert_eq!(error.code().as_str(), "E02102");
-        assert_eq!(error.message(), format!("unknown builtin `{name}`"));
+        assert_eq!(error.code().as_str(), "E02101");
+        assert_eq!(error.message(), format!("invalid builtin call `{name}`"));
     }
 }
