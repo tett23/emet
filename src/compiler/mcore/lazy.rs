@@ -255,6 +255,7 @@ pub(crate) fn visit(expr: &CoreExpr, f: &mut impl FnMut(&CoreExpr)) {
 pub(crate) fn push_children<'e>(expr: &'e CoreExpr, out: &mut Vec<&'e CoreExpr>) {
     match expr {
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::MakeEffectWitness { arg } => arg.visit_values(&mut |value| out.push(value)),
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
             out.push(value);
             out.push(body);
@@ -544,6 +545,37 @@ fn force_value(expr: CoreExpr) -> CoreExpr {
 
 /// Rebuilds an expression with `f` applied to each direct child.
 fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> CoreExpr {
+    fn map_effect_arg(
+        arg: super::CoreEffectKeyArg,
+        f: &mut impl FnMut(CoreExpr) -> CoreExpr,
+    ) -> super::CoreEffectKeyArg {
+        match arg {
+            super::CoreEffectKeyArg::Type { origin, name, args } => super::CoreEffectKeyArg::Type {
+                origin,
+                name,
+                args: args.into_iter().map(|a| map_effect_arg(a, f)).collect(),
+            },
+            super::CoreEffectKeyArg::Tuple(items) => super::CoreEffectKeyArg::Tuple(
+                items.into_iter().map(|a| map_effect_arg(a, f)).collect(),
+            ),
+            super::CoreEffectKeyArg::FromValue { value, kind } => {
+                super::CoreEffectKeyArg::FromValue {
+                    value: Box::new(f(*value)),
+                    kind,
+                }
+            }
+            other => other,
+        }
+    }
+    fn map_effect_key(
+        key: super::CoreEffectKey,
+        f: &mut impl FnMut(CoreExpr) -> CoreExpr,
+    ) -> super::CoreEffectKey {
+        super::CoreEffectKey {
+            effect: key.effect,
+            args: key.args.into_iter().map(|a| map_effect_arg(a, f)).collect(),
+        }
+    }
     #[allow(clippy::boxed_local)]
     fn boxed(e: Box<CoreExpr>, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Box<CoreExpr> {
         Box::new(f(*e))
@@ -698,10 +730,19 @@ fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Cor
             args: args.into_iter().map(&mut *f).collect(),
             is_tail,
         },
-        CoreExpr::Perform { effect, op, args } => CoreExpr::Perform {
+        CoreExpr::Perform {
             effect,
             op,
+            effect_key,
+            args,
+        } => CoreExpr::Perform {
+            effect,
+            op,
+            effect_key: effect_key.map(|key| map_effect_key(key, f)),
             args: args.into_iter().map(&mut *f).collect(),
+        },
+        CoreExpr::MakeEffectWitness { arg } => CoreExpr::MakeEffectWitness {
+            arg: map_effect_arg(arg, f),
         },
         CoreExpr::Handle {
             body,
@@ -713,6 +754,12 @@ fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Cor
                 .into_iter()
                 .map(|h| CoreHandler {
                     effect: h.effect.clone(),
+                    effect_match: h.effect_match.map(|m| match m {
+                        super::CoreEffectMatch::Exact(key) => {
+                            super::CoreEffectMatch::Exact(map_effect_key(key, f))
+                        }
+                        other => other,
+                    }),
                     op: h.op,
                     params: h.params,
                     kind: h.kind,

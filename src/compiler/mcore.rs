@@ -27,6 +27,9 @@ pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
 pub(crate) use self::numbers::{split_typed_name, to_fixed_target, without_rat};
 use crate::comparison::{CompareKind, PlanId};
+use crate::compiler::mcore_ir::{
+    EffectKeyArgExpr, EffectKeyExpr, EffectKeyMatchExpr, LiteralIdentity, LiteralKind,
+};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 pub use crate::effects::HandlerKind;
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, classify_handler_clause};
@@ -36,13 +39,15 @@ use crate::floating::{self, Floating};
 use crate::haskell_import::CompiledHaskellBundle;
 use crate::instances::Evidence;
 use crate::numeric::{BigInt, BigNat, BigRat};
+use crate::syntax::TypeLit;
 use crate::syntax::{
     BinOp, CtorKind, Decl, EqBody, Expr, FunEq, GuardCond, ImportTarget, Module, Multiplicity,
     Pattern, Spanned, TypeConstraint, TypeExpr, VisibilitySpec, WhereItem, declared_lazy_params,
 };
 use crate::type_table::TypeId;
+use crate::typesys::Ty;
 use crate::typesys::numbers::Signature;
-use crate::typesys::{RecordSite, RecordTarget, ResolvedClassSites};
+use crate::typesys::{RecordSite, RecordTarget, ResolvedClassSites, bare_name};
 
 /// Four-tier purity lattice governing DCE, speculation, and CSE safety.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -292,11 +297,16 @@ pub struct CoreAlt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoreHandler {
     pub effect: Option<String>,
+    pub effect_match: Option<CoreEffectMatch>,
     pub op: String,
     pub params: Vec<String>,
     pub kind: HandlerKind,
     pub body: CoreExpr,
 }
+
+pub type CoreEffectKey = EffectKeyExpr<CoreExpr>;
+pub type CoreEffectKeyArg = EffectKeyArgExpr<CoreExpr>;
+pub type CoreEffectMatch = EffectKeyMatchExpr<CoreExpr>;
 
 /// One recursive binding inside [`CoreExpr::LetRec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -409,7 +419,11 @@ pub enum CoreExpr {
     Perform {
         effect: Option<String>,
         op: String,
+        effect_key: Option<CoreEffectKey>,
         args: Vec<CoreExpr>,
+    },
+    MakeEffectWitness {
+        arg: CoreEffectKeyArg,
     },
     Handle {
         body: Box<CoreExpr>,
@@ -430,6 +444,11 @@ impl CoreExpr {
     pub fn purity(&self) -> Purity {
         match self {
             Self::Var(_) | Self::Lit(_) | Self::Erased => Purity::TotalPure,
+            Self::MakeEffectWitness { arg } => {
+                let mut purity = Purity::TotalPure;
+                arg.visit_values(&mut |value| purity = purity.join(value.purity()));
+                purity
+            }
             Self::Let {
                 value,
                 body,
@@ -522,6 +541,11 @@ impl CoreExpr {
     pub fn size(&self) -> usize {
         match self {
             Self::Var(_) | Self::Lit(_) | Self::Erased | Self::MatchFail => 1,
+            Self::MakeEffectWitness { arg } => {
+                let mut size = 1;
+                arg.visit_values(&mut |value| size += value.size());
+                size
+            }
             Self::Force(e)
             | Self::Resume(e)
             | Self::FieldGet { target: e, .. }
@@ -761,6 +785,218 @@ struct FnLowerScope {
     growth_of: Option<Rc<CopySource>>,
     /// The functions whose copies are being lowered, with the names of these copies.
     current_copies: BTreeMap<String, String>,
+    effect_witnesses: BTreeMap<String, u32>,
+}
+
+fn effect_arg(ty: &Ty, scope: &FnLowerScope) -> CoreEffectKeyArg {
+    fn nominal(name: &str, args: Vec<CoreEffectKeyArg>) -> CoreEffectKeyArg {
+        let (name, origin) = name.split_once('@').unwrap_or((name, "std"));
+        let origin = if origin.is_empty() { "package" } else { origin };
+        CoreEffectKeyArg::Type {
+            origin: origin.to_owned(),
+            name: name.to_owned(),
+            args,
+        }
+    }
+    fn literal(ty: &Ty) -> Option<LiteralIdentity> {
+        match ty {
+            Ty::IntLit(n) => Some(LiteralIdentity::Int(n.to_string())),
+            Ty::Lit(TypeLit::Str(s)) => Some(LiteralIdentity::String(s.clone())),
+            Ty::Lit(TypeLit::Char(c)) => Some(LiteralIdentity::Char(*c)),
+            Ty::Lit(TypeLit::Symbol(s)) => Some(LiteralIdentity::Symbol(s.clone())),
+            Ty::Lit(TypeLit::Rat(r)) => Some(r.to_integer().map_or_else(
+                || LiteralIdentity::Rational(r.to_string()),
+                |n| LiteralIdentity::Int(n.to_string()),
+            )),
+            _ => None,
+        }
+    }
+    match ty {
+        Ty::Var(name) => {
+            if let Some(index) = scope.effect_witnesses.get(name) {
+                CoreEffectKeyArg::EvidenceParam(*index)
+            } else if scope.locals.contains(name) {
+                let kind = match scope.var_types.get(name).map(String::as_str) {
+                    Some("Int" | "Nat") => LiteralKind::Int,
+                    Some("Rat") => LiteralKind::Rational,
+                    Some("Char") => LiteralKind::Char,
+                    Some("Symbol") => LiteralKind::Symbol,
+                    _ => LiteralKind::String,
+                };
+                CoreEffectKeyArg::FromValue {
+                    value: Box::new(CoreExpr::Var(name.clone())),
+                    kind,
+                }
+            } else {
+                CoreEffectKeyArg::Type {
+                    origin: String::new(),
+                    name: name.clone(),
+                    args: vec![],
+                }
+            }
+        }
+        Ty::Skolem { name, .. } => scope.effect_witnesses.get(name).copied().map_or_else(
+            || CoreEffectKeyArg::Type {
+                origin: String::new(),
+                name: name.clone(),
+                args: vec![],
+            },
+            CoreEffectKeyArg::EvidenceParam,
+        ),
+        Ty::IntLit(n) => CoreEffectKeyArg::Literal(LiteralIdentity::Int(n.to_string())),
+        Ty::Lit(TypeLit::Str(s)) => CoreEffectKeyArg::Literal(LiteralIdentity::String(s.clone())),
+        Ty::Lit(TypeLit::Char(c)) => CoreEffectKeyArg::Literal(LiteralIdentity::Char(*c)),
+        Ty::Lit(TypeLit::Rat(r)) => r.to_integer().map_or_else(
+            || CoreEffectKeyArg::Literal(LiteralIdentity::Rational(r.to_string())),
+            |integer| CoreEffectKeyArg::Literal(LiteralIdentity::Int(integer.to_string())),
+        ),
+        Ty::Lit(TypeLit::Symbol(s)) => {
+            CoreEffectKeyArg::Literal(LiteralIdentity::Symbol(s.clone()))
+        }
+        Ty::App(_, _) => {
+            let mut args = Vec::new();
+            let mut head = ty;
+            while let Ty::App(f, a) = head {
+                args.push(effect_arg(a, scope));
+                head = f;
+            }
+            args.reverse();
+            nominal(&head.to_string(), args)
+        }
+        Ty::List(a) => CoreEffectKeyArg::Type {
+            origin: "std".into(),
+            name: "List".into(),
+            args: vec![effect_arg(a, scope)],
+        },
+        Ty::Maybe(a) => CoreEffectKeyArg::Type {
+            origin: "std".into(),
+            name: "Maybe".into(),
+            args: vec![effect_arg(a, scope)],
+        },
+        Ty::Tuple(xs) => xs
+            .iter()
+            .map(literal)
+            .collect::<Option<Vec<_>>>()
+            .map_or_else(
+                || CoreEffectKeyArg::Type {
+                    origin: "std".into(),
+                    name: format!("Tuple{}", xs.len()),
+                    args: xs.iter().map(|x| effect_arg(x, scope)).collect(),
+                },
+                |values| CoreEffectKeyArg::Literal(LiteralIdentity::Tuple(values)),
+            ),
+        _ => nominal(&ty.to_string(), vec![]),
+    }
+}
+
+fn unresolved_effect_arg(ty: &Ty, scope: &FnLowerScope) -> bool {
+    match ty {
+        Ty::Var(name) => !scope.effect_witnesses.contains_key(name) && !scope.locals.contains(name),
+        Ty::Skolem { name, .. } => !scope.effect_witnesses.contains_key(name),
+        Ty::Meta { .. } => true,
+        Ty::App(f, a) => unresolved_effect_arg(f, scope) || unresolved_effect_arg(a, scope),
+        Ty::List(a) | Ty::Maybe(a) | Ty::Lazy(a) | Ty::Refined { base: a, .. } => {
+            unresolved_effect_arg(a, scope)
+        }
+        Ty::Tuple(xs) => xs.iter().any(|x| unresolved_effect_arg(x, scope)),
+        _ => false,
+    }
+}
+
+fn unresolved_effect_key(ty: &Ty, scope: &FnLowerScope) -> bool {
+    match ty {
+        Ty::App(f, a) => unresolved_effect_key(f, scope) || unresolved_effect_arg(a, scope),
+        Ty::Con(_) => false,
+        _ => true,
+    }
+}
+
+fn effect_key_diagnostic(module: &str, span: ByteRange, ty: &Ty) -> Diagnostic {
+    Diagnostic::error(
+        DiagnosticCode::from_static("E09008"),
+        Span::new(module, 1, 1, span),
+        format!("effect type `{ty}` has an unresolved argument at the compilation boundary"),
+    )
+}
+
+fn effect_key(ty: &Ty, scope: &FnLowerScope) -> Option<CoreEffectKey> {
+    let mut args = Vec::new();
+    let mut head = ty;
+    while let Ty::App(f, a) = head {
+        args.push(effect_arg(a, scope));
+        head = f;
+    }
+    args.reverse();
+    let Ty::Con(effect) = head else { return None };
+    Some(CoreEffectKey {
+        effect: bare_name(effect).to_owned(),
+        args,
+    })
+}
+
+fn effect_type_vars(ty: &TypeExpr) -> Vec<String> {
+    fn collect_vars(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+        match ty {
+            TypeExpr::Var(name) => {
+                out.insert(name.clone());
+            }
+            TypeExpr::App(f, a) | TypeExpr::Arith { lhs: f, rhs: a, .. } => {
+                collect_vars(&f.node, out);
+                collect_vars(&a.node, out);
+            }
+            TypeExpr::Tuple(xs) => {
+                for x in xs {
+                    collect_vars(&x.node, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk(ty: &TypeExpr, out: &mut BTreeSet<String>) {
+        let row = match ty {
+            TypeExpr::Fun {
+                param, effect, ret, ..
+            }
+            | TypeExpr::DepFun {
+                param, effect, ret, ..
+            } => {
+                walk(&param.node, out);
+                walk(&ret.node, out);
+                effect.as_ref()
+            }
+            TypeExpr::EffectAnnotated { effect, ty } => {
+                walk(&ty.node, out);
+                Some(effect)
+            }
+            TypeExpr::App(f, a) | TypeExpr::Arith { lhs: f, rhs: a, .. } => {
+                walk(&f.node, out);
+                walk(&a.node, out);
+                None
+            }
+            TypeExpr::Tuple(xs) => {
+                for x in xs {
+                    walk(&x.node, out);
+                }
+                None
+            }
+            TypeExpr::Constrained { ty, .. }
+            | TypeExpr::Forall { ty, .. }
+            | TypeExpr::Refined { base: ty, .. }
+            | TypeExpr::Lazy(ty) => {
+                walk(&ty.node, out);
+                None
+            }
+            _ => None,
+        };
+        if let Some(row) = row {
+            for eff in &row.effects {
+                collect_vars(&eff.node, out);
+            }
+        }
+    }
+    let mut vars = BTreeSet::new();
+    walk(ty, &mut vars);
+    vars.into_iter().collect()
 }
 
 impl FnLowerScope {
@@ -800,6 +1036,7 @@ struct LowerCtx {
     ctors: BTreeMap<String, CtorMeta>,
     module_ctors: BTreeMap<(String, String), CtorMeta>,
     fn_arities: BTreeMap<String, usize>,
+    fn_effect_vars: BTreeMap<String, Vec<String>>,
     fn_erased_params: BTreeMap<String, Vec<bool>>,
     /// The parameters of each top-level function declared `lazy`, by source
     /// position; only functions with at least one are listed (Emet ADR 0137).
@@ -905,6 +1142,37 @@ fn ctor_arity_and_fields(kind: &CtorKind) -> (usize, Option<Vec<String>>) {
 }
 
 impl LowerCtx {
+    fn effect_witness_args(
+        &self,
+        name: &str,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+        bag: &mut DiagnosticBag,
+    ) -> Vec<CoreExpr> {
+        let Some(vars) = self.fn_effect_vars.get(name) else {
+            return Vec::new();
+        };
+        let call_types =
+            span.and_then(|site| self.class_sites.get(&scope.module_id)?.calls.get(&site));
+        vars.iter()
+            .map(|var| {
+                let ty = call_types
+                    .and_then(|types| types.get(var))
+                    .cloned()
+                    .unwrap_or_else(|| Ty::Var(var.clone()));
+                if unresolved_effect_arg(&ty, scope) {
+                    bag.push(effect_key_diagnostic(
+                        &scope.module_id,
+                        span.unwrap_or(ByteRange::new(0, 0)),
+                        &ty,
+                    ));
+                }
+                CoreExpr::MakeEffectWitness {
+                    arg: effect_arg(&ty, scope),
+                }
+            })
+            .collect()
+    }
     /// Records that the user refers to the function `callee` at `range`
     /// (Emet ADR 0157).
     fn record_reference(&mut self, callee: &str, range: Option<ByteRange>, scope: &FnLowerScope) {
@@ -1208,6 +1476,7 @@ fn lower_modules_with(
         ctors: BTreeMap::new(),
         module_ctors: BTreeMap::new(),
         fn_arities: BTreeMap::new(),
+        fn_effect_vars: BTreeMap::new(),
         fn_erased_params: BTreeMap::new(),
         fn_lazy_params: BTreeMap::new(),
         fn_ret_types: BTreeMap::new(),
@@ -1637,6 +1906,16 @@ fn lower_modules_with(
                 .as_ref()
                 .map(extract_type_constraints)
                 .unwrap_or_default();
+            let vars = ctx
+                .class_sites
+                .get(&m_in.module_id)
+                .and_then(|sites| sites.function_effect_vars.get(&name))
+                .cloned()
+                .or_else(|| full_sig.as_ref().map(effect_type_vars))
+                .unwrap_or_default();
+            if !vars.is_empty() {
+                ctx.fn_effect_vars.insert(core_name.clone(), vars);
+            }
 
             let pfn = PendingTopFn {
                 core_name: core_name.clone(),
@@ -1689,6 +1968,7 @@ fn lower_modules_with(
             without_evidence: false,
             growth_of: None,
             current_copies: BTreeMap::new(),
+            effect_witnesses: BTreeMap::new(),
         };
         let func = lower_function(
             &mut ctx,
@@ -1729,6 +2009,9 @@ fn lower_modules_with(
         }
 
         if pfn.constraints.is_empty() {
+            // A polymorphic effect witness belongs to Emet's internal calling convention.
+            // The source-level `pub` scheme remains available to Emet importers.
+            let runtime_pub = pfn.is_pub && !ctx.fn_effect_vars.contains_key(&pfn.core_name);
             // A top-level 0-arity binding of a plain value type is a CAF
             // (Emet ADR 0134); its cycle reports its name (Emet ADR 0135).
             let caf_origin = (arity == 0
@@ -1744,6 +2027,14 @@ fn lower_modules_with(
             ctx.current_origin = caf_origin;
             let is_open = ctx.open_fns.contains_key(&pfn.core_name);
             let growth_of = ctx.copies.first_open_version(&pfn.core_name, is_open);
+            let effect_witnesses = ctx
+                .fn_effect_vars
+                .get(&pfn.core_name)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), i as u32))
+                .collect();
             let scope = FnLowerScope {
                 module_id: pfn.module_id,
                 module_renames: pfn.module_renames,
@@ -1759,11 +2050,12 @@ fn lower_modules_with(
                 without_evidence: false,
                 growth_of,
                 current_copies: BTreeMap::new(),
+                effect_witnesses,
             };
             let func = lower_function(
                 &mut ctx,
                 &pfn.core_name,
-                pfn.is_pub,
+                runtime_pub,
                 return_type,
                 &pfn.eqs,
                 &scope,
@@ -1771,6 +2063,7 @@ fn lower_modules_with(
             )?;
             funcs.push(func);
         } else {
+            let runtime_pub = pfn.is_pub && !ctx.fn_effect_vars.contains_key(&pfn.core_name);
             let growth_of = ctx.copies.first_version(&pfn.core_name);
             let mut dict_param_names = Vec::new();
             let mut dict_params = BTreeMap::new();
@@ -1781,6 +2074,14 @@ fn lower_modules_with(
                     .or_insert_with(|| dname.clone());
                 dict_param_names.push(dname);
             }
+            let effect_witnesses = ctx
+                .fn_effect_vars
+                .get(&pfn.core_name)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(i, name)| (name.clone(), i as u32))
+                .collect();
             let scope = FnLowerScope {
                 module_id: pfn.module_id,
                 module_renames: pfn.module_renames,
@@ -1796,18 +2097,22 @@ fn lower_modules_with(
                 without_evidence: true,
                 growth_of,
                 current_copies: BTreeMap::new(),
+                effect_witnesses,
             };
             let mut func = lower_function(
                 &mut ctx,
                 &pfn.core_name,
-                pfn.is_pub,
+                runtime_pub,
                 return_type,
                 &pfn.eqs,
                 &scope,
                 &mut bag,
             )?;
-            let mut new_params = dict_param_names;
-            new_params.extend(func.params);
+            let witness_count = ctx.fn_effect_vars.get(&pfn.core_name).map_or(0, Vec::len);
+            let mut source_params = func.params.split_off(witness_count);
+            let mut new_params = func.params;
+            new_params.extend(dict_param_names);
+            new_params.append(&mut source_params);
             func.params = new_params;
             let _ = &pfn.source_name;
             funcs.push(func);
@@ -1875,6 +2180,9 @@ pub(super) fn visit_core_expr_mut(expr: &mut CoreExpr, f: &mut impl FnMut(&mut C
     f(expr);
     match expr {
         CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::MakeEffectWitness { arg } => {
+            arg.visit_values_mut(&mut |value| visit_core_expr_mut(value, f))
+        }
         CoreExpr::Let { value, body, .. } | CoreExpr::LetThunk { value, body, .. } => {
             visit_core_expr_mut(value, f);
             visit_core_expr_mut(body, f);
@@ -2572,10 +2880,19 @@ fn lower_function(
 ) -> Result<CoreFunc, DiagnosticBag> {
     let arity = eqs.first().map_or(0, |e| e.params.len());
     let erased = ctx.fn_erased_params.get(name).cloned().unwrap_or_default();
-    let params: Vec<String> = (0..arity)
-        .filter(|i| !erased.get(*i).copied().unwrap_or(false))
-        .map(|i| format!("_arg_{i}"))
+    let mut params: Vec<String> = ctx
+        .fn_effect_vars
+        .get(name)
+        .into_iter()
+        .flatten()
+        .map(|name| format!("$effect_witness:{name}"))
         .collect();
+    params.extend(
+        (0..arity)
+            .filter(|i| !erased.get(*i).copied().unwrap_or(false))
+            .map(|i| format!("_arg_{i}"))
+            .collect::<Vec<_>>(),
+    );
     let outer_fn = std::mem::replace(&mut ctx.current_fn, name.to_owned());
     let outer_module = std::mem::replace(&mut ctx.current_module, parent_scope.module_id.clone());
     // A `lazy` thunk in a function with parameters belongs to no 0-arity
@@ -2658,11 +2975,28 @@ fn lower_function_body(
                 let lifted_name = format!("{name}__where_{wname}_{}", ctx.next_id);
                 ctx.next_id += 1;
                 let fv = collect_free_vars_fun_eqs(weqs);
-                let captures: Vec<String> = fv
+                let mut witness_names: Vec<_> = parent_scope.effect_witnesses.iter().collect();
+                witness_names.sort_by_key(|(_, index)| **index);
+                let mut captures: Vec<String> = witness_names
                     .into_iter()
-                    .filter(|v| thunk_names.contains(v) || parent_scope.var_types.contains_key(v))
-                    .chain(parent_scope.dicts.iter().map(|dict| dict.var.clone()))
+                    .map(|(name, _)| format!("$effect_witness:{name}"))
                     .collect();
+                captures.extend(
+                    fv.into_iter()
+                        .filter(|v| {
+                            thunk_names.contains(v) || parent_scope.var_types.contains_key(v)
+                        })
+                        .chain(parent_scope.dicts.iter().map(|dict| dict.var.clone())),
+                );
+                captures.sort();
+                captures.dedup();
+                captures.sort_by_key(|name| {
+                    parent_scope
+                        .effect_witnesses
+                        .get(name.strip_prefix("$effect_witness:").unwrap_or(""))
+                        .copied()
+                        .unwrap_or(u32::MAX)
+                });
                 ctx.fn_arities
                     .insert(lifted_name.clone(), warity + captures.len());
                 fn_scope.locals.remove(wname);
@@ -3608,12 +3942,16 @@ fn extract_erased_params(mut ty: &TypeExpr) -> Vec<bool> {
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 fn lower_known_application(
     ctx: &mut LowerCtx,
     name: String,
     mut args: Vec<CoreExpr>,
     arity: usize,
     tail: bool,
+    span: Option<ByteRange>,
+    scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
 ) -> CoreExpr {
     if let Some(erased) = ctx.fn_erased_params.get(&name) {
         let mut kept = Vec::with_capacity(args.len());
@@ -3623,6 +3961,13 @@ fn lower_known_application(
             }
         }
         args = kept;
+    }
+    let witnesses = ctx.effect_witness_args(&name, span, scope, bag);
+    let witness_count = witnesses.len();
+    if witness_count > 0 {
+        let mut with_witnesses = witnesses;
+        with_witnesses.extend(args);
+        args = with_witnesses;
     }
     // Only the pure Category instance produces a directly callable value.
     if name == "Category.cid" && !args.is_empty() {
@@ -3638,7 +3983,7 @@ fn lower_known_application(
         }
     } else {
         ctx.ensure_typeclass_builtin(&name);
-        ctx.saturated(name, args, arity, tail)
+        ctx.saturated(name, args, arity + witness_count, tail)
     }
 }
 
@@ -3806,7 +4151,16 @@ fn lower_expr(
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
                 ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
-                Ok(ctx.saturated(resolved, Vec::new(), arity, tail_pos))
+                Ok(lower_known_application(
+                    ctx,
+                    resolved,
+                    Vec::new(),
+                    arity,
+                    tail_pos,
+                    span,
+                    scope,
+                    bag,
+                ))
             } else {
                 Ok(CoreExpr::Var(resolved))
             }
@@ -3854,7 +4208,16 @@ fn lower_expr(
             if let Some(arity) = arity_opt {
                 ctx.record_reference(&resolved, span, scope);
                 ctx.ensure_typeclass_builtin(&resolved);
-                Ok(ctx.saturated(resolved, Vec::new(), arity, tail_pos))
+                Ok(lower_known_application(
+                    ctx,
+                    resolved,
+                    Vec::new(),
+                    arity,
+                    tail_pos,
+                    span,
+                    scope,
+                    bag,
+                ))
             } else {
                 Ok(CoreExpr::Var(resolved))
             }
@@ -4261,9 +4624,32 @@ fn lower_expr(
                     }
                 })
             };
+            if let Some(site) = span
+                && let Some(ty) = ctx
+                    .class_sites
+                    .get(&scope.module_id)
+                    .and_then(|sites| sites.effect_labels.get(&site))
+                && unresolved_effect_key(ty, scope)
+            {
+                bag.push(effect_key_diagnostic(&scope.module_id, site, ty));
+            }
+            let effect_key = span
+                .and_then(|site| {
+                    ctx.class_sites
+                        .get(&scope.module_id)?
+                        .effect_labels
+                        .get(&site)
+                })
+                .filter(|_| {
+                    resolved_eff
+                        .as_deref()
+                        .is_some_and(|name| !crate::effects::is_protected_host_effect(name))
+                })
+                .and_then(|ty| effect_key(ty, scope));
             Ok(CoreExpr::Perform {
                 effect: resolved_eff,
                 op: op.clone(),
+                effect_key,
                 args: lowered_args,
             })
         }
@@ -4356,8 +4742,37 @@ fn lower_expr(
                     ctx.get_op_effects(&clause.node.op)
                         .and_then(|cands| (cands.len() == 1).then(|| cands[0].clone()))
                 });
+                if let Some(ty) = ctx
+                    .class_sites
+                    .get(&scope.module_id)
+                    .and_then(|sites| sites.effect_labels.get(&clause.span))
+                    && unresolved_effect_key(ty, scope)
+                {
+                    bag.push(effect_key_diagnostic(&scope.module_id, clause.span, ty));
+                }
+                let effect_match =
+                    ctx.class_sites
+                        .get(&scope.module_id)
+                        .and_then(|sites| sites.effect_labels.get(&clause.span))
+                        .filter(|_| {
+                            effect
+                                .as_deref()
+                                .is_some_and(|name| !crate::effects::is_protected_host_effect(name))
+                        })
+                        .and_then(|ty| effect_key(ty, scope))
+                        .map(|key| {
+                            let wide = ctx.class_sites.get(&scope.module_id).is_some_and(|sites| {
+                                sites.effect_wide_handlers.contains(&clause.span)
+                            });
+                            if wide && key.args.is_empty() {
+                                CoreEffectMatch::EffectWide(key.effect)
+                            } else {
+                                CoreEffectMatch::Exact(key)
+                            }
+                        });
                 handlers.push(CoreHandler {
                     effect,
+                    effect_match,
                     op: clause.node.op.clone(),
                     params,
                     kind,
@@ -4410,7 +4825,16 @@ fn lower_lambda(
     for a in &arg_names {
         free.remove(a);
     }
-    let captures: Vec<String> = free.into_iter().collect();
+    let mut witness_names: Vec<_> = scope.effect_witnesses.iter().collect();
+    witness_names.sort_by_key(|(_, index)| **index);
+    let mut captures: Vec<String> = witness_names
+        .iter()
+        .map(|(name, _)| format!("$effect_witness:{name}"))
+        .collect();
+    for name in &captures {
+        free.remove(name);
+    }
+    captures.extend(free);
     let mut lifted_params = captures.clone();
     lifted_params.extend(arg_names);
     ctx.fn_arities
@@ -4445,6 +4869,9 @@ fn collect_core_free_vars(expr: &CoreExpr, bound: &BTreeSet<String>, out: &mut B
             }
         }
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::MakeEffectWitness { arg } => {
+            arg.visit_values(&mut |value| collect_core_free_vars(value, bound, out))
+        }
         CoreExpr::Force(e)
         | CoreExpr::Resume(e)
         | CoreExpr::FieldGet { target: e, .. }
@@ -4942,7 +5369,7 @@ fn lower_app_chain(
             if let Some(&arity) = ctx.fn_arities.get(&resolved) {
                 ctx.record_reference(&resolved, head_span, scope);
                 return Ok(lower_known_application(
-                    ctx, resolved, args, arity, tail_pos,
+                    ctx, resolved, args, arity, tail_pos, head_span, scope, bag,
                 ));
             }
             let callee = CoreExpr::Var(resolved);
@@ -4995,7 +5422,7 @@ fn lower_app_chain(
             if let Some(arity) = arity_opt {
                 ctx.record_reference(&resolved, head_span, scope);
                 return Ok(lower_known_application(
-                    ctx, resolved, args, arity, tail_pos,
+                    ctx, resolved, args, arity, tail_pos, head_span, scope, bag,
                 ));
             }
             Ok(CoreExpr::CallClosure {
@@ -5500,6 +5927,11 @@ fn collect_fv_and_tail_calls(expr: &CoreExpr, out_fv: &mut BTreeSet<String>) -> 
             0
         }
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => 0,
+        CoreExpr::MakeEffectWitness { arg } => {
+            let mut total = 0;
+            arg.visit_values(&mut |value| total += collect_fv_and_tail_calls(value, out_fv));
+            total
+        }
         CoreExpr::Force(e)
         | CoreExpr::Resume(e)
         | CoreExpr::FieldGet { target: e, .. }
@@ -5641,6 +6073,11 @@ fn expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
     match expr {
         CoreExpr::Var(v) => v == target,
         CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::MakeEffectWitness { arg } => {
+            let mut found = false;
+            arg.visit_values(&mut |value| found |= expr_mentions_var(value, target));
+            found
+        }
         CoreExpr::Force(e)
         | CoreExpr::Resume(e)
         | CoreExpr::FieldGet { target: e, .. }
@@ -5759,6 +6196,9 @@ fn dump_expr(out: &mut String, expr: &CoreExpr, indent: usize) {
         }
         CoreExpr::Erased => {
             let _ = writeln!(out, "{pad}Erased");
+        }
+        CoreExpr::MakeEffectWitness { arg } => {
+            let _ = writeln!(out, "{pad}MakeEffectWitness({arg:?})");
         }
         CoreExpr::MatchFail => {
             let _ = writeln!(out, "{pad}MatchFail");
@@ -5933,7 +6373,9 @@ fn dump_expr(out: &mut String, expr: &CoreExpr, indent: usize) {
             let _ = writeln!(out, "{pad}{kind}({} args)", args.len());
             dump_expr(out, callee, indent + 2);
         }
-        CoreExpr::Perform { effect, op, args } => {
+        CoreExpr::Perform {
+            effect, op, args, ..
+        } => {
             let eff_label = effect.as_deref().unwrap_or("_");
             let _ = writeln!(out, "{pad}Perform {eff_label}.{op}({} args)", args.len());
             for a in args {

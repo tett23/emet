@@ -2260,6 +2260,8 @@ fn parse_compile_constraints(val: &JsonValue) -> Result<CompileConstraints, Stri
 }
 
 fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {
+    // Internal types introduced by newer backends have no public ABI representation.
+    #[allow(unreachable_patterns)]
     match vt {
         MimoidValType::Scalar => "scalar",
         MimoidValType::HeapPtr => "heap_ptr",
@@ -2271,6 +2273,7 @@ fn mimoid_val_type_str(vt: MimoidValType) -> &'static str {
         MimoidValType::Simd128 => "simd128",
         MimoidValType::Simd256 => "simd256",
         MimoidValType::TaggedImm63 => "tagged_imm63",
+        _ => "unknown",
     }
 }
 

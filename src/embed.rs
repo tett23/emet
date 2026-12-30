@@ -2235,31 +2235,72 @@ fn validate_entry_exports(
             "`entry_exports` must specify at least one public entry function",
         )));
     }
-    let pub_names: BTreeSet<&str> = program
+    let functions: BTreeMap<_, _> = program
         .funcs
         .iter()
-        .filter(|f| f.is_pub)
-        .map(|f| f.name.as_str())
+        .map(|function| (function.name.as_str(), function))
         .collect();
     let mut bag = DiagnosticBag::new();
     let mut roots = BTreeSet::new();
     for name in names {
-        if pub_names.contains(name.as_str()) {
+        let function = functions.get(name.as_str());
+        if function.is_some_and(|function| function.is_pub) {
             roots.insert(name.clone());
-        } else {
-            bag.push(Diagnostic::error(
-                CODE_INVALID_ENTRY_EXPORTS,
-                span.clone(),
-                format!(
-                    "`entry_exports` target `{name}` is not a public function in the entry module"
-                ),
-            ));
+            continue;
         }
+        let message = if function.is_some_and(|function| {
+            function.params.iter().any(|parameter| {
+                parameter.starts_with(crate::compiler::mcore_ir::EFFECT_WITNESS_PARAM_PREFIX)
+            })
+        }) {
+            format!(
+                "`entry_exports` target `{name}` requires effect type arguments at the public entry boundary"
+            )
+        } else {
+            format!("`entry_exports` target `{name}` is not a public function in the entry module")
+        };
+        bag.push(Diagnostic::error(
+            CODE_INVALID_ENTRY_EXPORTS,
+            span.clone(),
+            message,
+        ));
     }
     if bag.has_errors(false) {
         return Err(bag);
     }
     Ok(roots)
+}
+
+fn visit_core_effect_values(expr: &CoreExpr, visit: &mut impl FnMut(&CoreExpr)) {
+    use crate::compiler::mcore_ir::EffectKeyMatchExpr;
+
+    match expr {
+        CoreExpr::MakeEffectWitness { arg } => arg.visit_values(&mut |expr| visit(expr)),
+        CoreExpr::Perform {
+            effect_key: Some(key),
+            ..
+        } => {
+            key.args
+                .iter()
+                .for_each(|arg| arg.visit_values(&mut |expr| visit(expr)));
+        }
+        CoreExpr::Handle { handlers, .. } => {
+            for handler in handlers {
+                if let Some(EffectKeyMatchExpr::Exact(key)) = &handler.effect_match {
+                    key.args
+                        .iter()
+                        .for_each(|arg| arg.visit_values(&mut |expr| visit(expr)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn core_effect_value_matches(expr: &CoreExpr, predicate: impl Fn(&CoreExpr) -> bool) -> bool {
+    let mut found = false;
+    visit_core_effect_values(expr, &mut |value| found |= predicate(value));
+    found
 }
 
 fn collect_core_expr_refs(
@@ -2270,13 +2311,19 @@ fn collect_core_expr_refs(
     ctors: &mut BTreeSet<String>,
     accessed_fields: &mut BTreeSet<String>,
 ) {
+    visit_core_effect_values(expr, &mut |value| {
+        collect_core_expr_refs(value, defined_funcs, bound, funcs, ctors, accessed_fields)
+    });
     match expr {
         CoreExpr::Var(name) => {
             if !bound.contains(name) && defined_funcs.contains(name.as_str()) {
                 funcs.insert(name.clone());
             }
         }
-        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::Lit(_)
+        | CoreExpr::Erased
+        | CoreExpr::MatchFail
+        | CoreExpr::MakeEffectWitness { .. } => {}
         CoreExpr::Let {
             name, value, body, ..
         }
@@ -2830,6 +2877,9 @@ fn core_expr_check_host_and_effects(
     host_hit: &mut Option<String>,
     effect_hit: &mut Option<String>,
 ) {
+    visit_core_effect_values(expr, &mut |value| {
+        core_expr_check_host_and_effects(value, origin, host_modules, bound, host_hit, effect_hit)
+    });
     match expr {
         CoreExpr::Var(name) => {
             if !bound.contains(name)
@@ -2843,7 +2893,10 @@ fn core_expr_check_host_and_effects(
                 }
             }
         }
-        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => {}
+        CoreExpr::Lit(_)
+        | CoreExpr::Erased
+        | CoreExpr::MatchFail
+        | CoreExpr::MakeEffectWitness { .. } => {}
         CoreExpr::Let {
             name,
             value,
@@ -3210,7 +3263,9 @@ fn core_expr_check_host_and_effects(
                 );
             }
         }
-        CoreExpr::Perform { effect, op, args } => {
+        CoreExpr::Perform {
+            effect, op, args, ..
+        } => {
             if is_host_effect_perform(effect.as_deref(), op, host_modules) && host_hit.is_none() {
                 let eff_label = effect.as_deref().unwrap_or("<host>");
                 *host_hit = Some(format!("performs host effect `{eff_label}.{op}`"));
@@ -3304,9 +3359,15 @@ fn core_expr_check_host_and_effects(
 }
 
 fn core_expr_mentions_var(expr: &CoreExpr, target: &str) -> bool {
+    if core_effect_value_matches(expr, |value| core_expr_mentions_var(value, target)) {
+        return true;
+    }
     match expr {
         CoreExpr::Var(v) => v == target,
-        CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Lit(_)
+        | CoreExpr::Erased
+        | CoreExpr::MatchFail
+        | CoreExpr::MakeEffectWitness { .. } => false,
         CoreExpr::Let {
             name, value, body, ..
         }
@@ -3473,6 +3534,9 @@ fn find_cyclic_nodes(
 }
 
 fn core_expr_has_cyclic_letrec(expr: &CoreExpr) -> bool {
+    if core_effect_value_matches(expr, core_expr_has_cyclic_letrec) {
+        return true;
+    }
     match expr {
         CoreExpr::LetRec { bindings, body } => {
             let names: Vec<String> = bindings.iter().map(|b| b.name.clone()).collect();
@@ -3494,7 +3558,11 @@ fn core_expr_has_cyclic_letrec(expr: &CoreExpr) -> bool {
                 .any(|b| core_expr_has_cyclic_letrec(&b.value))
                 || core_expr_has_cyclic_letrec(body)
         }
-        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Var(_)
+        | CoreExpr::Lit(_)
+        | CoreExpr::Erased
+        | CoreExpr::MatchFail
+        | CoreExpr::MakeEffectWitness { .. } => false,
         CoreExpr::Let { value, body, .. }
         | CoreExpr::LetThunk { value, body, .. }
         | CoreExpr::Assume { cond: value, body } => {
@@ -3560,6 +3628,9 @@ fn core_expr_has_cyclic_letrec(expr: &CoreExpr) -> bool {
 }
 
 fn core_expr_has_lazy_thunk(expr: &CoreExpr) -> bool {
+    if core_effect_value_matches(expr, core_expr_has_lazy_thunk) {
+        return true;
+    }
     match expr {
         CoreExpr::Force(_) => true,
         CoreExpr::LetThunk {
@@ -3573,7 +3644,11 @@ fn core_expr_has_lazy_thunk(expr: &CoreExpr) -> bool {
                 || core_expr_has_lazy_thunk(value)
                 || core_expr_has_lazy_thunk(body)
         }
-        CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::MatchFail => false,
+        CoreExpr::Var(_)
+        | CoreExpr::Lit(_)
+        | CoreExpr::Erased
+        | CoreExpr::MatchFail
+        | CoreExpr::MakeEffectWitness { .. } => false,
         CoreExpr::Let { value, body, .. } | CoreExpr::Assume { cond: value, body } => {
             core_expr_has_lazy_thunk(value) || core_expr_has_lazy_thunk(body)
         }

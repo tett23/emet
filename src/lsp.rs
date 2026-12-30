@@ -4242,7 +4242,10 @@ fn collect_module_decl_hover(
             Decl::TypeSig {
                 name: dname, ty, ..
             } if dname == name && ns == Namespace::Value => {
-                hover_lines.push(format!("`{dname} :: {}`", render_type_expr(&ty.node)));
+                let signature = artifacts
+                    .and_then(|artifacts| artifacts.top_level_schemes.get(dname))
+                    .map_or_else(|| render_type_expr(&ty.node), format_scheme_for_hover);
+                hover_lines.push(format!("`{dname} :: {signature}`"));
                 found_explicit_sig = true;
             }
             Decl::Data {

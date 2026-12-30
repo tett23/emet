@@ -11,7 +11,7 @@ use emet::haskell_import::{HsModuleInput, attribute_hs_compile_error, module_imp
 use emet::typesys::check_project_dir;
 use wasmtime::wasmtime;
 
-const EXPECTED_MIMOID_REV: &str = "fb775e01a6c0bed3d04fa6cf4c68834269005757";
+const EXPECTED_MIMOID_REV: &str = "f28680bb5055e946e9e6539f94b9bf7962a99c63";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 

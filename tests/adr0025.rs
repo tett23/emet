@@ -625,6 +625,7 @@ fn adr0025_a2_mcor_v2_host_effects_host_opaque_and_4096_bit_roundtrip() {
                     words: vec![0, 1],
                 }),
                 body: Box::new(FrontendExpr::Perform {
+                    effect_key: None,
                     eff: Some("Setting".to_owned()),
                     op: "getId".to_owned(),
                     args: vec![FrontendExpr::HostOpaqueLit {

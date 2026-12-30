@@ -91,6 +91,7 @@ impl LowerCtx {
     }
 
     fn rewrite_expr(&mut self, expr: &mut FrontendExpr) {
+        super::mcore_ir::visit_effect_values_mut(expr, &mut |value| self.rewrite_expr(value));
         match expr {
             FrontendExpr::BuiltinCall { name, args } => {
                 for a in args.iter_mut() {
@@ -207,7 +208,8 @@ impl LowerCtx {
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
         }
     }
 
@@ -4508,6 +4510,7 @@ fn build_text_show() -> FrontendFunc {
 }
 
 fn collect_helper_deps(expr: &FrontendExpr, out: &mut BTreeSet<String>) {
+    super::mcore_ir::visit_effect_values(expr, &mut |value| collect_helper_deps(value, out));
     match expr {
         FrontendExpr::App { func, args, .. } => {
             if func.starts_with("__emet_") {
@@ -4622,11 +4625,13 @@ fn collect_helper_deps(expr: &FrontendExpr, out: &mut BTreeSet<String>) {
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => {}
     }
 }
 
 fn collect_used_ctors(expr: &FrontendExpr, out: &mut BTreeSet<String>) {
+    super::mcore_ir::visit_effect_values(expr, &mut |value| collect_used_ctors(value, out));
     match expr {
         FrontendExpr::MakeCon {
             ctor_name, fields, ..
@@ -4735,7 +4740,8 @@ fn collect_used_ctors(expr: &FrontendExpr, out: &mut BTreeSet<String>) {
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => {}
     }
 }
 

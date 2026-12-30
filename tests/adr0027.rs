@@ -8,12 +8,12 @@ use emet::compiler::mcore::{
 };
 use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendPrimOp, FrontendRecBinding,
-    FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_CAFS_V2, MCORE_BIN_FLAG_EXT_V2,
-    MCORE_BIN_FLAG_HOST_CALL_V2, MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2,
-    MCORE_BIN_FLAG_LETREC, MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_ORIGINS_V2,
-    MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION,
-    MCORE_IR_SCHEMA_VERSION_V2, MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir,
-    lower_core_to_mcore_ir,
+    FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_CAFS_V2,
+    MCORE_BIN_FLAG_EFFECT_KEYS_V2, MCORE_BIN_FLAG_EXT_V2, MCORE_BIN_FLAG_HOST_CALL_V2,
+    MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2, MCORE_BIN_FLAG_LETREC,
+    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_ORIGINS_V2, MCORE_BIN_FLAG_UNIQUE_V2,
+    MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
+    MCORE_MAX_EXPR_DEPTH, compile_source_to_mcore_ir, lower_core_to_mcore_ir,
 };
 use emet::compiler::mssa::lower_mcore_to_mssa;
 use emet::compiler::{
@@ -74,7 +74,7 @@ fn adr0098_a1_adr0090_i2_adr0062_i1_adr0061_i1_adr0038_i1_adr0027_i1_cargo_mimoi
  {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let cargo_toml = fs::read_to_string(root.join("Cargo.toml")).expect("read Cargo.toml");
-    let expected_rev = "fb775e01a6c0bed3d04fa6cf4c68834269005757";
+    let expected_rev = "f28680bb5055e946e9e6539f94b9bf7962a99c63";
 
     let deps_section = cargo_toml
         .split("[dependencies]")
@@ -195,10 +195,11 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
             | MCORE_BIN_FLAG_HOST_CALL_V2
             | MCORE_BIN_FLAG_ORIGINS_V2
             | MCORE_BIN_FLAG_CAFS_V2
+            | MCORE_BIN_FLAG_EFFECT_KEYS_V2
     );
     // Emet ADR 0135: the origins and CAF tables of mimoid root ADR 0161 and
     // 0162.
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x03FF);
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x07FF);
 
     // 1. Legacy module without v2 features stays schema_version = 1, flags = 0. A literal of
     //    `Int` is a v2 feature (Emet ADR 0144).
@@ -333,12 +334,12 @@ fn adr0027_i2_mcor_v2_flags_0x001f_tags_25_29_primop_58_roundtrip_and_rejects() 
     // FloatLit equality follows to_bits(): +0.0 != -0.0.
     assert_ne!(FrontendExpr::FloatLit(0.0), FrontendExpr::FloatLit(-0.0));
 
-    // 3. Unknown v2 header flag >= 0x0400 rejected with E09004 (0x0100 and
+    // 3. Unknown v2 header flag >= 0x0800 rejected with E09004 (0x0100 and
     // 0x0200 are the origins and CAF tables of Emet ADR 0135).
     let mut bad_flag_bytes = encoded.clone();
     bad_flag_bytes[6] = 0x00;
-    bad_flag_bytes[7] = 0x04;
-    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0400");
+    bad_flag_bytes[7] = 0x08;
+    let err = FrontendCoreModule::from_binary_bytes(&bad_flag_bytes).expect_err("reject 0x0800");
     assert!(
         err.resolve()
             .iter()

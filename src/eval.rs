@@ -547,6 +547,7 @@ enum EvalExpr {
     },
     Perform {
         effect: Option<Rc<str>>,
+        effect_label: Option<TypeId>,
         op: Rc<str>,
         args: Rc<[EvalExprRef]>,
     },
@@ -632,6 +633,7 @@ struct EvalReturnClause {
 #[derive(Debug, Clone)]
 struct EvalHandlerOp {
     effect: Option<Rc<str>>,
+    effect_label: Option<TypeId>,
     is_host_effect: bool,
     op: Rc<str>,
     params: Rc<[EvalPattern]>,
@@ -641,11 +643,15 @@ struct EvalHandlerOp {
 }
 
 impl EvalHandlerOp {
-    fn matches_op(&self, effect: Option<&str>, op: &str) -> bool {
+    fn matches_op(&self, effect: Option<&str>, effect_label: Option<TypeId>, op: &str) -> bool {
         self.op.as_ref() == op
             && match (effect, self.effect.as_deref()) {
                 (Some(e1), Some(e2)) => e1 == e2,
                 (None, _) | (_, None) => true,
+            }
+            && match (effect_label, self.effect_label) {
+                (Some(required), Some(handled)) => required == handled,
+                _ => true,
             }
     }
 }
@@ -690,8 +696,10 @@ struct HandlerFrame {
 }
 
 impl HandlerFrame {
-    fn matches_op(&self, effect: Option<&str>, op: &str) -> bool {
-        self.op_clauses.iter().any(|oc| oc.matches_op(effect, op))
+    fn matches_op(&self, effect: Option<&str>, effect_label: Option<TypeId>, op: &str) -> bool {
+        self.op_clauses
+            .iter()
+            .any(|oc| oc.matches_op(effect, effect_label, op))
     }
 }
 
@@ -3549,6 +3557,10 @@ fn lower_expr_node(
                 args.iter().map(|a| lower_expr(a, locals, ctx)).collect();
             EvalExpr::Perform {
                 effect: effect.as_deref().map(Rc::from),
+                effect_label: ctx
+                    .class_sites
+                    .and_then(|sites| sites.effect_labels.get(&expr.span))
+                    .map(|label| ctx.classes.effect_type(label)),
                 op: Rc::from(op.as_str()),
                 args: Rc::from(lowered_args),
             }
@@ -3598,6 +3610,10 @@ fn lower_expr_node(
                         .is_some_and(|e| ctx.is_host_effect(e));
                     EvalHandlerOp {
                         effect: resolved_eff,
+                        effect_label: ctx
+                            .class_sites
+                            .and_then(|sites| sites.effect_labels.get(&oc.span))
+                            .map(|label| ctx.classes.effect_type(label)),
                         is_host_effect,
                         op: Rc::from(oc.node.op.as_str()),
                         params: Rc::from(params),
@@ -4590,6 +4606,7 @@ enum Frame {
     },
     PerformArgs {
         effect: Option<Rc<str>>,
+        effect_label: Option<TypeId>,
         op: Rc<str>,
         evaluated: Vec<RuntimeVal>,
         args: Rc<[EvalExprRef]>,
@@ -4612,6 +4629,7 @@ enum Frame {
         call_return_count: usize,
         captured_hints: Vec<TypeHint>,
         resolved_effect: Option<Rc<str>>,
+        effect_label: Option<TypeId>,
         op: Rc<str>,
         clauses: Rc<[EvalHandlerOp]>,
         clause_idx: usize,
@@ -6588,10 +6606,21 @@ impl<'a> Machine<'a> {
                     })
                 }
             },
-            EvalExpr::Perform { effect, op, args } => {
+            EvalExpr::Perform {
+                effect,
+                effect_label,
+                op,
+                args,
+            } => {
+                let effect_label = effect_label.map(|label| {
+                    self.program
+                        .classes
+                        .resolve_effect_type(label, env.evidence())
+                });
                 if let Some(first) = args.first() {
                     self.kont.push(Frame::PerformArgs {
                         effect: effect.clone(),
+                        effect_label,
                         op: Rc::clone(op),
                         evaluated: Vec::with_capacity(args.len()),
                         args: Rc::clone(args),
@@ -6605,7 +6634,13 @@ impl<'a> Machine<'a> {
                         tail: false,
                     })
                 } else {
-                    self.dispatch_perform(effect.as_deref(), op, Vec::new(), tail)
+                    self.dispatch_perform_labeled(
+                        effect.as_deref(),
+                        effect_label,
+                        op,
+                        Vec::new(),
+                        tail,
+                    )
                 }
             }
             EvalExpr::Handle {
@@ -6633,7 +6668,20 @@ impl<'a> Machine<'a> {
                 }
                 let handler = HandlerFrame {
                     return_clause: return_clause.clone(),
-                    op_clauses: Rc::clone(op_clauses),
+                    op_clauses: Rc::from(
+                        op_clauses
+                            .iter()
+                            .map(|clause| {
+                                let mut resolved = clause.clone();
+                                resolved.effect_label = clause.effect_label.map(|label| {
+                                    self.program
+                                        .classes
+                                        .resolve_effect_type(label, env.evidence())
+                                });
+                                resolved
+                            })
+                            .collect::<Vec<_>>(),
+                    ),
                     env: env.clone(),
                 };
                 self.kont.push(Frame::Handle {
@@ -6963,6 +7011,17 @@ impl<'a> Machine<'a> {
         args: Vec<RuntimeVal>,
         tail: bool,
     ) -> EvalRes<Control> {
+        self.dispatch_perform_labeled(effect, None, op, args, tail)
+    }
+
+    fn dispatch_perform_labeled(
+        &mut self,
+        effect: Option<&str>,
+        effect_label: Option<TypeId>,
+        op: &str,
+        args: Vec<RuntimeVal>,
+        tail: bool,
+    ) -> EvalRes<Control> {
         let resolved_effect = self.resolve_effect_name(effect, op);
         if let Some(ref eff_name) = resolved_effect
             && self.is_host_effect(eff_name)
@@ -6982,7 +7041,9 @@ impl<'a> Machine<'a> {
         }
 
         let Some(handler_idx) = self.kont.iter().rposition(|frame| match frame {
-            Frame::Handle { handler, .. } => handler.matches_op(resolved_effect.as_deref(), op),
+            Frame::Handle { handler, .. } => {
+                handler.matches_op(resolved_effect.as_deref(), effect_label, op)
+            }
             Frame::StdEffectHandler { kind, .. } => kind.matches_op(resolved_effect.as_deref(), op),
             _ => false,
         }) else {
@@ -7057,6 +7118,7 @@ impl<'a> Machine<'a> {
             call_return_count,
             captured_hints,
             resolved_eff_rc,
+            effect_label,
             op_rc,
             clauses,
             0,
@@ -7081,6 +7143,7 @@ impl<'a> Machine<'a> {
         call_return_count: usize,
         captured_hints: Vec<TypeHint>,
         resolved_effect: Option<Rc<str>>,
+        effect_label: Option<TypeId>,
         op: Rc<str>,
         clauses: Rc<[EvalHandlerOp]>,
         mut clause_idx: usize,
@@ -7090,7 +7153,7 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<Control> {
         while clause_idx < clauses.len() {
             let clause = &clauses[clause_idx];
-            if !clause.matches_op(resolved_effect.as_deref(), op.as_ref())
+            if !clause.matches_op(resolved_effect.as_deref(), effect_label, op.as_ref())
                 || clause.params.len() != args.len()
             {
                 clause_idx += 1;
@@ -7125,6 +7188,7 @@ impl<'a> Machine<'a> {
                             call_return_count,
                             captured_hints,
                             resolved_effect,
+                            effect_label,
                             op,
                             clauses,
                             clause_idx,
@@ -8444,6 +8508,7 @@ impl<'a> Machine<'a> {
             )?)),
             Frame::PerformArgs {
                 effect,
+                effect_label,
                 op,
                 mut evaluated,
                 args,
@@ -8456,6 +8521,7 @@ impl<'a> Machine<'a> {
                     let next_expr = next_expr.clone();
                     self.kont.push(Frame::PerformArgs {
                         effect,
+                        effect_label,
                         op,
                         evaluated,
                         args,
@@ -8469,8 +8535,9 @@ impl<'a> Machine<'a> {
                         tail: false,
                     }))
                 } else {
-                    Ok(StepResult::Next(self.dispatch_perform(
+                    Ok(StepResult::Next(self.dispatch_perform_labeled(
                         effect.as_deref(),
+                        effect_label,
                         &op,
                         evaluated,
                         perf_tail,
@@ -8514,6 +8581,7 @@ impl<'a> Machine<'a> {
                 call_return_count,
                 captured_hints,
                 resolved_effect,
+                effect_label,
                 op,
                 clauses,
                 clause_idx,
@@ -8531,6 +8599,7 @@ impl<'a> Machine<'a> {
                     call_return_count,
                     captured_hints,
                     resolved_effect,
+                    effect_label,
                     op,
                     clauses,
                     clause_idx,
