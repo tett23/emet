@@ -1497,18 +1497,18 @@ impl CtorDef {
     fn value(&self) -> RuntimeVal {
         if self.arity == 0 {
             RuntimeVal::Data {
-                type_name: self.type_name.clone(),
-                ctor_name: self.ctor_name.clone(),
-                type_module: self.type_module.clone(),
+                type_name: self.type_name,
+                ctor_name: self.ctor_name,
+                type_module: self.type_module,
                 fields: Fields::default(),
                 field_names: self.field_names.clone(),
                 test_registration: None,
             }
         } else {
             RuntimeVal::PartialCtor {
-                type_name: self.type_name.clone(),
-                ctor_name: self.ctor_name.clone(),
-                type_module: self.type_module.clone(),
+                type_name: self.type_name,
+                ctor_name: self.ctor_name,
+                type_module: self.type_module,
                 arity: self.arity,
                 field_names: self.field_names.clone(),
                 args: Fields::default(),
@@ -2668,7 +2668,7 @@ fn data_ctor_defs(
             CtorDef {
                 type_name: Name::from(type_name),
                 ctor_name: Name::from(&*c.node.name),
-                type_module: Some(Name::from(module_key)).map(Name::from),
+                type_module: Some(Name::from(module_key)),
                 arity: fields.field_types.len(),
                 field_names,
                 fields,
@@ -4639,6 +4639,25 @@ struct GuardFallbackCase {
     env: Env,
 }
 
+/// A match of the arguments of an operation against the clauses of a handler that waits for a
+/// thunk.
+#[derive(Debug, Clone)]
+struct OpMatch {
+    handler: HandlerFrame,
+    saved_hint_len: usize,
+    handle_tail: bool,
+    captured_frames: Vec<Frame>,
+    call_return_count: usize,
+    captured_hints: Vec<TypeHint>,
+    resolved_effect: Option<Rc<str>>,
+    op: Rc<str>,
+    clauses: Rc<[EvalHandlerOp]>,
+    clause_idx: usize,
+    args: Vec<RuntimeVal>,
+    arg_idx: usize,
+    acc_bindings: Vec<(Rc<str>, RuntimeVal)>,
+}
+
 #[derive(Debug, Clone)]
 enum Frame {
     CallReturn {
@@ -4816,21 +4835,7 @@ enum Frame {
         idx: usize,
         tail: bool,
     },
-    ResumeOpMatch {
-        handler: HandlerFrame,
-        saved_hint_len: usize,
-        handle_tail: bool,
-        captured_frames: Vec<Frame>,
-        call_return_count: usize,
-        captured_hints: Vec<TypeHint>,
-        resolved_effect: Option<Rc<str>>,
-        op: Rc<str>,
-        clauses: Rc<[EvalHandlerOp]>,
-        clause_idx: usize,
-        args: Vec<RuntimeVal>,
-        arg_idx: usize,
-        acc_bindings: Vec<(Rc<str>, RuntimeVal)>,
-    },
+    ResumeOpMatch(Box<OpMatch>),
     TailResumptiveResume {
         handler: HandlerFrame,
         handle_tail: bool,
@@ -4845,7 +4850,7 @@ enum Frame {
         idx: usize,
         tail: bool,
     },
-    StdHo(StdHoState),
+    StdHo(Box<StdHoState>),
     StdEffectHandler {
         kind: StdEffectKind,
         saved_hint_len: usize,
@@ -4867,6 +4872,14 @@ impl Control {
             Self::Exit(_) => "Exit",
         }
     }
+}
+
+/// Every push and pop copies a frame, so the large and rare ones are behind a box.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(size_of::<Frame>() <= 144);
+
+fn std_ho(state: StdHoState) -> Frame {
+    Frame::StdHo(Box::new(state))
 }
 
 impl Frame {
@@ -7718,7 +7731,7 @@ impl<'a> Machine<'a> {
                     }
                     MatchIntoStep::NeedForce(cell) => {
                         acc_bindings.truncate(saved_len);
-                        self.kont.push(Frame::ResumeOpMatch {
+                        self.kont.push(Frame::ResumeOpMatch(Box::new(OpMatch {
                             handler,
                             saved_hint_len,
                             handle_tail,
@@ -7732,7 +7745,7 @@ impl<'a> Machine<'a> {
                             args,
                             arg_idx,
                             acc_bindings,
-                        });
+                        })));
                         return self.force_or_continue(RuntimeVal::Thunk(cell), false);
                     }
                 }
@@ -7882,7 +7895,7 @@ impl<'a> Machine<'a> {
                 tail: handle_tail,
             }),
             StdEffectKind::BracketExcept { resource, release } => {
-                self.kont.push(Frame::StdHo(StdHoState::BracketReturn {
+                self.kont.push(std_ho(StdHoState::BracketReturn {
                     result: val,
                     tail: handle_tail,
                 }));
@@ -8028,7 +8041,7 @@ impl<'a> Machine<'a> {
                         self.apply_saturated_ctrl(handler, vec![err], handle_tail)
                     }
                     StdEffectKind::BracketExcept { resource, release } => {
-                        self.kont.push(Frame::StdHo(StdHoState::BracketRethrow {
+                        self.kont.push(std_ho(StdHoState::BracketRethrow {
                             err,
                             tail: handle_tail,
                         }));
@@ -8646,9 +8659,9 @@ impl<'a> Machine<'a> {
                     }
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: cdef.type_name.clone(),
+                            type_name: cdef.type_name,
                             ctor_name: Name::from(ctor_name),
-                            type_module: cdef.type_module.clone(),
+                            type_module: cdef.type_module,
                             fields: ordered_vals.into(),
                             field_names: Some(ordered_names.clone()),
                             test_registration: None,
@@ -9048,21 +9061,22 @@ impl<'a> Machine<'a> {
                     ))
                 }
             }
-            Frame::ResumeOpMatch {
-                handler,
-                saved_hint_len,
-                handle_tail,
-                captured_frames,
-                call_return_count,
-                captured_hints,
-                resolved_effect,
-                op,
-                clauses,
-                clause_idx,
-                mut args,
-                arg_idx,
-                acc_bindings,
-            } => {
+            Frame::ResumeOpMatch(waiting) => {
+                let OpMatch {
+                    handler,
+                    saved_hint_len,
+                    handle_tail,
+                    captured_frames,
+                    call_return_count,
+                    captured_hints,
+                    resolved_effect,
+                    op,
+                    clauses,
+                    clause_idx,
+                    mut args,
+                    arg_idx,
+                    acc_bindings,
+                } = *waiting;
                 args[arg_idx] =
                     value_after_force(std::mem::replace(&mut args[arg_idx], RuntimeVal::Unit));
                 Ok(StepResult::Next(self.step_match_op_clauses(
@@ -9131,7 +9145,7 @@ impl<'a> Machine<'a> {
                     ))
                 }
             }
-            Frame::StdHo(state) => self.step_std_ho(state, val),
+            Frame::StdHo(state) => self.step_std_ho(*state, val),
             Frame::SubcallStop => Ok(StepResult::Done(val)),
         }
     }
@@ -10158,8 +10172,7 @@ impl<'a> Machine<'a> {
                         ..
                     } if ctor_name == "Just" && fields.len() == 1 => {
                         let v = fields.pop().unwrap();
-                        self.kont
-                            .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                        self.kont.push(std_ho(StdHoState::WrapJustTail { tail }));
                         self.apply_saturated_ctrl(f, vec![v], false)
                     }
                     RuntimeVal::Data {
@@ -10181,8 +10194,7 @@ impl<'a> Machine<'a> {
                         ..
                     } if ctor_name == "Right" && fields.len() == 1 => {
                         let v = fields.pop().unwrap();
-                        self.kont
-                            .push(Frame::StdHo(StdHoState::WrapRightTail { tail }));
+                        self.kont.push(std_ho(StdHoState::WrapRightTail { tail }));
                         self.apply_saturated_ctrl(f, vec![v], false)
                     }
                     RuntimeVal::Data {
@@ -10192,7 +10204,7 @@ impl<'a> Machine<'a> {
                     } if type_name == "NonEmpty" && fields.len() == 2 => {
                         let t = fields.pop().unwrap();
                         let h = fields.pop().unwrap();
-                        self.kont.push(Frame::StdHo(StdHoState::WrapNonEmptyHead {
+                        self.kont.push(std_ho(StdHoState::WrapNonEmptyHead {
                             f: f.clone(),
                             tail_list: t,
                             tail,
@@ -10210,7 +10222,7 @@ impl<'a> Machine<'a> {
                     }
                     RuntimeVal::Tuple(mut elems) if !elems.is_empty() => {
                         let last = elems.pop().unwrap();
-                        self.kont.push(Frame::StdHo(StdHoState::WrapTupleLast {
+                        self.kont.push(std_ho(StdHoState::WrapTupleLast {
                             prefix: elems.into_vec(),
                             tail,
                         }));
@@ -10225,15 +10237,14 @@ impl<'a> Machine<'a> {
                         ..
                     } if self.program.derived_functors.contains(type_name.as_str()) => {
                         if let Some(last) = fields.pop() {
-                            self.kont
-                                .push(Frame::StdHo(StdHoState::WrapDerivedDataTail {
-                                    type_name,
-                                    ctor_name,
-                                    type_module,
-                                    prefix: fields.into_vec(),
-                                    field_names,
-                                    tail,
-                                }));
+                            self.kont.push(std_ho(StdHoState::WrapDerivedDataTail {
+                                type_name,
+                                ctor_name,
+                                type_module,
+                                prefix: fields.into_vec(),
+                                field_names,
+                                tail,
+                            }));
                             self.apply_saturated_ctrl(f, vec![last], false)
                         } else {
                             Ok(Control::ApplyVal {
@@ -10317,8 +10328,7 @@ impl<'a> Machine<'a> {
                     ) if c1 == "Just" && f1.len() == 1 && c2 == "Just" && f2.len() == 1 => {
                         let f = f1.pop().unwrap();
                         let a = f2.pop().unwrap();
-                        self.kont
-                            .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                        self.kont.push(std_ho(StdHoState::WrapJustTail { tail }));
                         self.apply_saturated_ctrl(f, vec![a], false)
                     }
                     (
@@ -10353,8 +10363,7 @@ impl<'a> Machine<'a> {
                     ) if c1 == "Right" && f1.len() == 1 && c2 == "Right" && f2.len() == 1 => {
                         let f = f1.pop().unwrap();
                         let a = f2.pop().unwrap();
-                        self.kont
-                            .push(Frame::StdHo(StdHoState::WrapRightTail { tail }));
+                        self.kont.push(std_ho(StdHoState::WrapRightTail { tail }));
                         self.apply_saturated_ctrl(f, vec![a], false)
                     }
                     (RuntimeVal::List(cf), RuntimeVal::List(cx)) => {
@@ -10363,7 +10372,7 @@ impl<'a> Machine<'a> {
                         if let Some(cur_f) = fs.pop_front() {
                             let mut rem_xs: VecDeque<RuntimeVal> = xs.clone().into();
                             if let Some(first_x) = rem_xs.pop_front() {
-                                self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                                self.kont.push(std_ho(StdHoState::ListAp {
                                     fs,
                                     orig_xs: xs,
                                     cur_f: cur_f.clone(),
@@ -10399,7 +10408,7 @@ impl<'a> Machine<'a> {
                         let cur_f = fs.pop_front().unwrap();
                         let mut rem_xs: VecDeque<RuntimeVal> = xs.clone().into();
                         let first_x = rem_xs.pop_front().unwrap();
-                        self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                        self.kont.push(std_ho(StdHoState::ListAp {
                             fs,
                             orig_xs: xs,
                             cur_f: cur_f.clone(),
@@ -10470,8 +10479,7 @@ impl<'a> Machine<'a> {
                     ) if c1 == "Just" && f1.len() == 1 && c2 == "Just" && f2.len() == 1 => {
                         let a = f1.pop().unwrap();
                         let b = f2.pop().unwrap();
-                        self.kont
-                            .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                        self.kont.push(std_ho(StdHoState::WrapJustTail { tail }));
                         self.apply_saturated_ctrl(f, vec![a, b], false)
                     }
                     (
@@ -10506,8 +10514,7 @@ impl<'a> Machine<'a> {
                     ) if c1 == "Right" && f1.len() == 1 && c2 == "Right" && f2.len() == 1 => {
                         let a = f1.pop().unwrap();
                         let b = f2.pop().unwrap();
-                        self.kont
-                            .push(Frame::StdHo(StdHoState::WrapRightTail { tail }));
+                        self.kont.push(std_ho(StdHoState::WrapRightTail { tail }));
                         self.apply_saturated_ctrl(f, vec![a, b], false)
                     }
                     (RuntimeVal::List(ca), RuntimeVal::List(cb)) => {
@@ -10516,7 +10523,7 @@ impl<'a> Machine<'a> {
                         if let Some(cur_a) = rem_a.pop_front() {
                             let mut rem_b: VecDeque<RuntimeVal> = orig_b.clone().into();
                             if let Some(first_b) = rem_b.pop_front() {
-                                self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                                self.kont.push(std_ho(StdHoState::ListLiftA2 {
                                     f: f.clone(),
                                     rem_a,
                                     orig_b,
@@ -10553,7 +10560,7 @@ impl<'a> Machine<'a> {
                         let cur_a = rem_a.pop_front().unwrap();
                         let mut rem_b: VecDeque<RuntimeVal> = orig_b.clone().into();
                         let first_b = rem_b.pop_front().unwrap();
-                        self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                        self.kont.push(std_ho(StdHoState::ListLiftA2 {
                             f: f.clone(),
                             rem_a,
                             orig_b,
@@ -10613,7 +10620,7 @@ impl<'a> Machine<'a> {
                     RuntimeVal::Data { ref type_name, .. } if type_name == "NonEmpty" => {
                         let mut rem: VecDeque<RuntimeVal> = unpack_non_empty(&m)?.into();
                         let first = rem.pop_front().unwrap();
-                        self.kont.push(Frame::StdHo(StdHoState::NonEmptyBind {
+                        self.kont.push(std_ho(StdHoState::NonEmptyBind {
                             f: f.clone(),
                             rem,
                             acc: Vec::new(),
@@ -10691,7 +10698,7 @@ impl<'a> Machine<'a> {
                     extract_foldable_elems_with(&container, &self.program.derived_foldables)?
                         .into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::FoldMap {
+                    self.kont.push(std_ho(StdHoState::FoldMap {
                         f: f.clone(),
                         rem,
                         acc: None,
@@ -10713,7 +10720,7 @@ impl<'a> Machine<'a> {
                 let mut rem =
                     extract_foldable_elems_with(&container, &self.program.derived_foldables)?;
                 if let Some(last) = rem.pop() {
-                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                    self.kont.push(std_ho(StdHoState::Foldr {
                         f: f.clone(),
                         rem,
                         tail,
@@ -10731,7 +10738,7 @@ impl<'a> Machine<'a> {
                     extract_foldable_elems_with(&container, &self.program.derived_foldables)?
                         .into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                    self.kont.push(std_ho(StdHoState::Foldl {
                         f: f.clone(),
                         rem,
                         tail,
@@ -10775,7 +10782,7 @@ impl<'a> Machine<'a> {
                         )?;
                         let mut rem: VecDeque<RuntimeVal> = elems.into();
                         if let Some(first) = rem.pop_front() {
-                            self.kont.push(Frame::StdHo(StdHoState::Traverse {
+                            self.kont.push(std_ho(StdHoState::Traverse {
                                 f: f.clone(),
                                 kind,
                                 rem,
@@ -10846,7 +10853,7 @@ impl<'a> Machine<'a> {
                     extract_foldable_elems_with(&container, &self.program.derived_foldables)?
                         .into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapM_ {
+                    self.kont.push(std_ho(StdHoState::MapM_ {
                         f: f.clone(),
                         rem,
                         kind: None,
@@ -10882,7 +10889,7 @@ impl<'a> Machine<'a> {
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let p = args.pop().unwrap();
-                self.kont.push(Frame::StdHo(StdHoState::UntilPred {
+                self.kont.push(std_ho(StdHoState::UntilPred {
                     p: p.clone(),
                     f,
                     cur: x.clone(),
@@ -10900,7 +10907,7 @@ impl<'a> Machine<'a> {
                 let g = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 self.kont
-                    .push(Frame::StdHo(StdHoState::ApplyOuter { outer: f, tail }));
+                    .push(std_ho(StdHoState::ApplyOuter { outer: f, tail }));
                 self.apply_saturated_ctrl(g, vec![x], false)
             }
             (names::FUNCTION_FLIP, [_, _, _]) => {
@@ -10914,7 +10921,7 @@ impl<'a> Machine<'a> {
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let op = args.pop().unwrap();
-                self.kont.push(Frame::StdHo(StdHoState::OnStep1 {
+                self.kont.push(std_ho(StdHoState::OnStep1 {
                     op,
                     f: f.clone(),
                     y,
@@ -10973,7 +10980,7 @@ impl<'a> Machine<'a> {
                         ..
                     } if ctor_name == "Just" && fields.len() == 1 => {
                         let x = fields.pop().unwrap();
-                        self.kont.push(Frame::StdHo(StdHoState::WrapJust));
+                        self.kont.push(std_ho(StdHoState::WrapJust));
                         self.apply_saturated_ctrl(f, vec![x], false)
                     }
                     _ => Err(Self::err("E02101", "Maybe.map expects Maybe")),
@@ -11008,7 +11015,7 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Map {
+                    self.kont.push(std_ho(StdHoState::Map {
                         f: f.clone(),
                         rem,
                         acc: Vec::new(),
@@ -11029,7 +11036,7 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<char> = s.chars().collect();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::StringMap {
+                    self.kont.push(std_ho(StdHoState::StringMap {
                         f: f.clone(),
                         rem,
                         acc: String::with_capacity(s.len()),
@@ -11049,7 +11056,7 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                    self.kont.push(std_ho(StdHoState::Foldl {
                         f: f.clone(),
                         rem,
                         tail,
@@ -11064,7 +11071,7 @@ impl<'a> Machine<'a> {
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 if let Some(last) = rem.pop() {
-                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                    self.kont.push(std_ho(StdHoState::Foldr {
                         f: f.clone(),
                         rem,
                         tail,
@@ -11079,7 +11086,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Select {
+                    self.kont.push(std_ho(StdHoState::Select {
                         p: p.clone(),
                         cur: first.clone(),
                         rem,
@@ -11099,7 +11106,7 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::ConcatMap {
+                    self.kont.push(std_ho(StdHoState::ConcatMap {
                         f: f.clone(),
                         rem,
                         acc: Vec::new(),
@@ -11118,7 +11125,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Any {
+                    self.kont.push(std_ho(StdHoState::Any {
                         p: p.clone(),
                         rem,
                         tail,
@@ -11136,7 +11143,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::All {
+                    self.kont.push(std_ho(StdHoState::All {
                         p: p.clone(),
                         rem,
                         tail,
@@ -11154,7 +11161,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Find {
+                    self.kont.push(std_ho(StdHoState::Find {
                         p: p.clone(),
                         cur: first.clone(),
                         rem,
@@ -11173,7 +11180,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::TakeWhile {
+                    self.kont.push(std_ho(StdHoState::TakeWhile {
                         p: p.clone(),
                         cur: first.clone(),
                         rem,
@@ -11193,7 +11200,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::DropWhile {
+                    self.kont.push(std_ho(StdHoState::DropWhile {
                         p: p.clone(),
                         cur: first.clone(),
                         rem,
@@ -11214,7 +11221,7 @@ impl<'a> Machine<'a> {
                 let mut rem_a: VecDeque<RuntimeVal> = xs.into();
                 let mut rem_b: VecDeque<RuntimeVal> = ys.into();
                 if let (Some(a), Some(b)) = (rem_a.pop_front(), rem_b.pop_front()) {
-                    self.kont.push(Frame::StdHo(StdHoState::ZipWith {
+                    self.kont.push(std_ho(StdHoState::ZipWith {
                         f: f.clone(),
                         rem_a,
                         rem_b,
@@ -11236,7 +11243,7 @@ impl<'a> Machine<'a> {
                 let acc = vec![init.clone()];
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Scanl {
+                    self.kont.push(std_ho(StdHoState::Scanl {
                         f: f.clone(),
                         rem,
                         acc,
@@ -11257,7 +11264,7 @@ impl<'a> Machine<'a> {
                 if let Some(first) = rem.pop_front() {
                     let acc = vec![first.clone()];
                     if let Some(second) = rem.pop_front() {
-                        self.kont.push(Frame::StdHo(StdHoState::Scanl {
+                        self.kont.push(std_ho(StdHoState::Scanl {
                             f: f.clone(),
                             rem,
                             acc,
@@ -11283,7 +11290,7 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let acc = vec![init.clone()];
                 if let Some(last) = rem.pop() {
-                    self.kont.push(Frame::StdHo(StdHoState::Scanr {
+                    self.kont.push(std_ho(StdHoState::Scanr {
                         f: f.clone(),
                         rem,
                         acc,
@@ -11303,7 +11310,7 @@ impl<'a> Machine<'a> {
                 if let Some(last) = rem.pop() {
                     let acc = vec![last.clone()];
                     if let Some(prev) = rem.pop() {
-                        self.kont.push(Frame::StdHo(StdHoState::Scanr {
+                        self.kont.push(std_ho(StdHoState::Scanr {
                             f: f.clone(),
                             rem,
                             acc,
@@ -11329,7 +11336,7 @@ impl<'a> Machine<'a> {
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Span {
+                    self.kont.push(std_ho(StdHoState::Span {
                         p: p.clone(),
                         cur: first.clone(),
                         rem,
@@ -11367,7 +11374,7 @@ impl<'a> Machine<'a> {
                 if let (Some(a), Some(b), Some(c)) =
                     (rem_a.pop_front(), rem_b.pop_front(), rem_c.pop_front())
                 {
-                    self.kont.push(Frame::StdHo(StdHoState::ZipWith3 {
+                    self.kont.push(std_ho(StdHoState::ZipWith3 {
                         f: f.clone(),
                         rem_a,
                         rem_b,
@@ -11392,7 +11399,7 @@ impl<'a> Machine<'a> {
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<(RuntimeVal, RuntimeVal)> = unpack_map_entries(&m)?.into();
                 if let Some((k, v)) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapMap {
+                    self.kont.push(std_ho(StdHoState::MapMap {
                         f: f.clone(),
                         cur_k: k,
                         rem,
@@ -11445,15 +11452,15 @@ impl<'a> Machine<'a> {
             (names::EFFECT_ASKS, [f]) => {
                 let func = f.clone();
                 self.kont
-                    .push(Frame::StdHo(StdHoState::ReaderAsks { f: func, tail }));
+                    .push(std_ho(StdHoState::ReaderAsks { f: func, tail }));
                 self.dispatch_perform(Some("Reader"), "ask", vec![RuntimeVal::Unit], false)
             }
             (names::EFFECT_LOCAL, [f, thunk]) => {
                 let func = f.clone();
                 let thk = thunk.clone();
                 self.kont
-                    .push(Frame::StdHo(StdHoState::ReaderLocal { thunk: thk, tail }));
-                self.kont.push(Frame::StdHo(StdHoState::ApplyOuter {
+                    .push(std_ho(StdHoState::ReaderLocal { thunk: thk, tail }));
+                self.kont.push(std_ho(StdHoState::ApplyOuter {
                     outer: func,
                     tail: false,
                 }));
@@ -11501,13 +11508,13 @@ impl<'a> Machine<'a> {
             (names::EFFECT_GETS, [f]) => {
                 let func = f.clone();
                 self.kont
-                    .push(Frame::StdHo(StdHoState::StateGets { f: func, tail }));
+                    .push(std_ho(StdHoState::StateGets { f: func, tail }));
                 self.dispatch_perform(Some("State"), "get", vec![RuntimeVal::Unit], false)
             }
             (names::EFFECT_MODIFY, [f]) => {
                 let func = f.clone();
                 self.kont
-                    .push(Frame::StdHo(StdHoState::StateModifyApply { f: func, tail }));
+                    .push(std_ho(StdHoState::StateModifyApply { f: func, tail }));
                 self.dispatch_perform(Some("State"), "get", vec![RuntimeVal::Unit], false)
             }
             (_, [thunk])
@@ -11660,7 +11667,7 @@ impl<'a> Machine<'a> {
                 let f_cl = f.clone();
                 let x_cl = x.clone();
                 self.kont
-                    .push(Frame::StdHo(StdHoState::MonadKleisli { g: g_cl, tail }));
+                    .push(std_ho(StdHoState::MonadKleisli { g: g_cl, tail }));
                 self.apply_saturated_ctrl(f_cl, vec![x_cl], false)
             }
             (_, [p, RuntimeVal::List(c)])
@@ -11673,7 +11680,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let p_cl = p.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::FilterMStep {
+                    self.kont.push(std_ho(StdHoState::FilterMStep {
                         p: p_cl.clone(),
                         cur: first.clone(),
                         rem,
@@ -11703,7 +11710,7 @@ impl<'a> Machine<'a> {
                 if let Some(first) = rem.pop_front() {
                     let f_cl = f.clone();
                     let acc_cl = acc.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::FoldMStep {
+                    self.kont.push(std_ho(StdHoState::FoldMStep {
                         f: f_cl.clone(),
                         rem,
                         monad_head,
@@ -11745,7 +11752,7 @@ impl<'a> Machine<'a> {
                 let func = f.clone();
                 let x_cl = x.clone();
                 let y_cl = y.clone();
-                self.kont.push(Frame::StdHo(StdHoState::ComparingStep1 {
+                self.kont.push(std_ho(StdHoState::ComparingStep1 {
                     f: func.clone(),
                     y: y_cl,
                     tail,
@@ -11756,7 +11763,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let pred = p.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::Partition {
+                    self.kont.push(std_ho(StdHoState::Partition {
                         p: pred.clone(),
                         cur: first.clone(),
                         rem,
@@ -11785,7 +11792,7 @@ impl<'a> Machine<'a> {
                 };
                 if let Some(second) = rem.pop_front() {
                     let eq_fn = eq.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::GroupBy {
+                    self.kont.push(std_ho(StdHoState::GroupBy {
                         eq: eq_fn.clone(),
                         cur: second.clone(),
                         rem,
@@ -11812,7 +11819,7 @@ impl<'a> Machine<'a> {
                 let acc = vec![first.clone()];
                 if let Some(second) = rem.pop_front() {
                     let eq_fn = eq.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::NubBy {
+                    self.kont.push(std_ho(StdHoState::NubBy {
                         eq: eq_fn.clone(),
                         cur: second.clone(),
                         check_idx: 0,
@@ -11833,7 +11840,7 @@ impl<'a> Machine<'a> {
                 if let Some(first) = rem.pop_front() {
                     let eq_fn = eq.clone();
                     let t_cl = target.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::DeleteBy {
+                    self.kont.push(std_ho(StdHoState::DeleteBy {
                         eq: eq_fn.clone(),
                         target: t_cl.clone(),
                         cur: first.clone(),
@@ -11861,7 +11868,7 @@ impl<'a> Machine<'a> {
                 let ys_nub = vec![first_y.clone()];
                 if let Some(second_y) = rem_y.pop_front() {
                     let eq_fn = eq.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::UnionByNub {
+                    self.kont.push(std_ho(StdHoState::UnionByNub {
                         eq: eq_fn.clone(),
                         xs,
                         cur: second_y.clone(),
@@ -11879,7 +11886,7 @@ impl<'a> Machine<'a> {
                 } else {
                     let eq_fn = eq.clone();
                     let cur_x = xs[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                    self.kont.push(std_ho(StdHoState::UnionByFilter {
                         eq: eq_fn.clone(),
                         xs,
                         cur_y: first_y.clone(),
@@ -11903,7 +11910,7 @@ impl<'a> Machine<'a> {
                 let first_x = rem_x.pop_front().unwrap();
                 let eq_fn = eq.clone();
                 let first_y = ys[0].clone();
-                self.kont.push(Frame::StdHo(StdHoState::IntersectBy {
+                self.kont.push(std_ho(StdHoState::IntersectBy {
                     eq: eq_fn.clone(),
                     ys,
                     cur_x: first_x.clone(),
@@ -11919,7 +11926,7 @@ impl<'a> Machine<'a> {
                 if let Some(first) = rem.pop_front() {
                     let cmp_fn = cmp.clone();
                     let el = elem.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::InsertBy {
+                    self.kont.push(std_ho(StdHoState::InsertBy {
                         cmp: cmp_fn.clone(),
                         elem: el.clone(),
                         cur: first.clone(),
@@ -11939,7 +11946,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::SortOn {
+                    self.kont.push(std_ho(StdHoState::SortOn {
                         f: func.clone(),
                         cur: first.clone(),
                         rem,
@@ -11958,7 +11965,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let pred = p.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::FindIndex {
+                    self.kont.push(std_ho(StdHoState::FindIndex {
                         p: pred.clone(),
                         idx: 0,
                         rem,
@@ -11976,7 +11983,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let pred = p.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::FindIndices {
+                    self.kont.push(std_ho(StdHoState::FindIndices {
                         p: pred.clone(),
                         idx: 0,
                         rem,
@@ -12003,7 +12010,7 @@ impl<'a> Machine<'a> {
                 };
                 if let Some(second) = rem.pop_front() {
                     let cmp_fn = cmp.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::ExtremumBy {
+                    self.kont.push(std_ho(StdHoState::ExtremumBy {
                         cmp: cmp_fn.clone(),
                         best: best.clone(),
                         cur: second.clone(),
@@ -12022,7 +12029,7 @@ impl<'a> Machine<'a> {
             (names::LIST_UNFOLDR, [f, seed]) => {
                 let func = f.clone();
                 let sd = seed.clone();
-                self.kont.push(Frame::StdHo(StdHoState::Unfoldr {
+                self.kont.push(std_ho(StdHoState::Unfoldr {
                     f: func.clone(),
                     acc: Vec::new(),
                     tail,
@@ -12060,7 +12067,7 @@ impl<'a> Machine<'a> {
                 }
                 let func = f.clone();
                 let cur = x.clone();
-                self.kont.push(Frame::StdHo(StdHoState::IterateN {
+                self.kont.push(std_ho(StdHoState::IterateN {
                     f: func.clone(),
                     rem_count: count - 1,
                     acc,
@@ -12072,7 +12079,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::MapMaybe {
+                    self.kont.push(std_ho(StdHoState::MapMaybe {
                         f: func.clone(),
                         rem,
                         acc: Vec::new(),
@@ -12091,7 +12098,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = elems.into();
                 let head = rem.pop_front().unwrap();
                 let func = f.clone();
-                self.kont.push(Frame::StdHo(StdHoState::WrapNonEmptyHead {
+                self.kont.push(std_ho(StdHoState::WrapNonEmptyHead {
                     f: func.clone(),
                     tail_list: vec_to_list_val(rem.into()),
                     tail,
@@ -12104,7 +12111,7 @@ impl<'a> Machine<'a> {
                 let head = rem.pop_front().unwrap();
                 if let Some(second) = rem.pop_front() {
                     let func = f.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                    self.kont.push(std_ho(StdHoState::Foldl {
                         f: func.clone(),
                         rem,
                         tail,
@@ -12119,7 +12126,7 @@ impl<'a> Machine<'a> {
                 let init = elems.pop().unwrap();
                 if let Some(prev) = elems.pop() {
                     let func = f.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                    self.kont.push(std_ho(StdHoState::Foldr {
                         f: func.clone(),
                         rem: elems,
                         tail,
@@ -12133,7 +12140,7 @@ impl<'a> Machine<'a> {
                 let mut rem: VecDeque<RuntimeVal> = unpack_vec_elems(vec_val)?.into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::VecMap {
+                    self.kont.push(std_ho(StdHoState::VecMap {
                         f: func.clone(),
                         rem,
                         acc: Vec::new(),
@@ -12152,7 +12159,7 @@ impl<'a> Machine<'a> {
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
                     let acc = init.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                    self.kont.push(std_ho(StdHoState::Foldl {
                         f: func.clone(),
                         rem,
                         tail,
@@ -12170,7 +12177,7 @@ impl<'a> Machine<'a> {
                 if let Some(last) = rem.pop() {
                     let func = f.clone();
                     let acc = init.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                    self.kont.push(std_ho(StdHoState::Foldr {
                         f: func.clone(),
                         rem,
                         tail,
@@ -12206,8 +12213,7 @@ impl<'a> Machine<'a> {
                 }
                 let v = pack_vec_elems(vec![elem.clone(); count_u64 as usize]);
                 let cb_fn = cb.clone();
-                self.kont
-                    .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
+                self.kont.push(std_ho(StdHoState::WrapJustTail { tail }));
                 self.apply_saturated_ctrl(cb_fn, vec![v], false)
             }
             (names::EITHER_MAP_LEFT, [f, either_val]) => match either_val {
@@ -12216,8 +12222,7 @@ impl<'a> Machine<'a> {
                 } if ctor_name == "Left" && fields.len() == 1 => {
                     let func = f.clone();
                     let x = fields[0].clone();
-                    self.kont
-                        .push(Frame::StdHo(StdHoState::EitherMapLeft { tail }));
+                    self.kont.push(std_ho(StdHoState::EitherMapLeft { tail }));
                     self.apply_saturated_ctrl(func, vec![x], false)
                 }
                 RuntimeVal::Data {
@@ -12279,7 +12284,7 @@ impl<'a> Machine<'a> {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
-                self.kont.push(Frame::StdHo(StdHoState::BracketUse {
+                self.kont.push(std_ho(StdHoState::BracketUse {
                     release: rel,
                     use_fn: usef,
                     mode: BracketMode::Plain,
@@ -12291,7 +12296,7 @@ impl<'a> Machine<'a> {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
-                self.kont.push(Frame::StdHo(StdHoState::BracketUse {
+                self.kont.push(std_ho(StdHoState::BracketUse {
                     release: rel,
                     use_fn: usef,
                     mode: BracketMode::Either,
@@ -12303,7 +12308,7 @@ impl<'a> Machine<'a> {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
-                self.kont.push(Frame::StdHo(StdHoState::BracketUse {
+                self.kont.push(std_ho(StdHoState::BracketUse {
                     release: rel,
                     use_fn: usef,
                     mode: BracketMode::Except,
@@ -12315,7 +12320,7 @@ impl<'a> Machine<'a> {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
-                self.kont.push(Frame::StdHo(StdHoState::WithLinearUse {
+                self.kont.push(std_ho(StdHoState::WithLinearUse {
                     release: rel,
                     use_fn: usef,
                     either: false,
@@ -12327,7 +12332,7 @@ impl<'a> Machine<'a> {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
-                self.kont.push(Frame::StdHo(StdHoState::WithLinearUse {
+                self.kont.push(std_ho(StdHoState::WithLinearUse {
                     release: rel,
                     use_fn: usef,
                     either: true,
@@ -12353,7 +12358,7 @@ impl<'a> Machine<'a> {
             )),
             StdHoState::OnStep1 { op, f, y, tail } => {
                 self.kont
-                    .push(Frame::StdHo(StdHoState::OnStep2 { op, fx: val, tail }));
+                    .push(std_ho(StdHoState::OnStep2 { op, fx: val, tail }));
                 Ok(StepResult::Next(self.apply_saturated_ctrl(
                     f,
                     vec![y],
@@ -12409,7 +12414,7 @@ impl<'a> Machine<'a> {
                 };
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(&cell).into();
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapIntoNonEmpty {
+                    self.kont.push(std_ho(StdHoState::MapIntoNonEmpty {
                         head: val,
                         f: f.clone(),
                         rem,
@@ -12444,7 +12449,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapIntoNonEmpty {
+                    self.kont.push(std_ho(StdHoState::MapIntoNonEmpty {
                         head,
                         f: f.clone(),
                         rem,
@@ -12493,7 +12498,7 @@ impl<'a> Machine<'a> {
                     )?,
                 };
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::FoldMap {
+                    self.kont.push(std_ho(StdHoState::FoldMap {
                         f: f.clone(),
                         rem,
                         acc: Some(next_acc),
@@ -12522,7 +12527,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let Some(nx) = rem_xs.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                    self.kont.push(std_ho(StdHoState::ListAp {
                         fs,
                         orig_xs,
                         cur_f: cur_f.clone(),
@@ -12541,7 +12546,7 @@ impl<'a> Machine<'a> {
                     let mut nrem: VecDeque<RuntimeVal> = orig_xs.clone().into();
                     if let Some(nx) = nrem.pop_front() {
                         cur_f = nf;
-                        self.kont.push(Frame::StdHo(StdHoState::ListAp {
+                        self.kont.push(std_ho(StdHoState::ListAp {
                             fs,
                             orig_xs,
                             cur_f: cur_f.clone(),
@@ -12576,7 +12581,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let Some(nb) = rem_b.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                    self.kont.push(std_ho(StdHoState::ListLiftA2 {
                         f: f.clone(),
                         rem_a,
                         orig_b,
@@ -12596,7 +12601,7 @@ impl<'a> Machine<'a> {
                     let mut nrem_b: VecDeque<RuntimeVal> = orig_b.clone().into();
                     if let Some(nb) = nrem_b.pop_front() {
                         cur_a = na;
-                        self.kont.push(Frame::StdHo(StdHoState::ListLiftA2 {
+                        self.kont.push(std_ho(StdHoState::ListLiftA2 {
                             f: f.clone(),
                             rem_a,
                             orig_b,
@@ -12628,7 +12633,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.extend(unpack_non_empty(&val)?);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::NonEmptyBind {
+                    self.kont.push(std_ho(StdHoState::NonEmptyBind {
                         f: f.clone(),
                         rem,
                         acc,
@@ -12655,7 +12660,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Traverse {
+                    self.kont.push(std_ho(StdHoState::Traverse {
                         f: f.clone(),
                         kind,
                         rem,
@@ -12684,7 +12689,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Map {
+                    self.kont.push(std_ho(StdHoState::Map {
                         f: f.clone(),
                         rem,
                         acc,
@@ -12713,7 +12718,7 @@ impl<'a> Machine<'a> {
                 };
                 acc.push(ch);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::StringMap {
+                    self.kont.push(std_ho(StdHoState::StringMap {
                         f: f.clone(),
                         rem,
                         acc,
@@ -12733,7 +12738,7 @@ impl<'a> Machine<'a> {
             }
             StdHoState::Foldl { f, mut rem, tail } => {
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Foldl {
+                    self.kont.push(std_ho(StdHoState::Foldl {
                         f: f.clone(),
                         rem,
                         tail,
@@ -12749,7 +12754,7 @@ impl<'a> Machine<'a> {
             }
             StdHoState::Foldr { f, mut rem, tail } => {
                 if let Some(next) = rem.pop() {
-                    self.kont.push(Frame::StdHo(StdHoState::Foldr {
+                    self.kont.push(std_ho(StdHoState::Foldr {
                         f: f.clone(),
                         rem,
                         tail,
@@ -12774,7 +12779,7 @@ impl<'a> Machine<'a> {
                     acc.push(cur);
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Select {
+                    self.kont.push(std_ho(StdHoState::Select {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -12807,7 +12812,7 @@ impl<'a> Machine<'a> {
                 };
                 acc.extend(list_cell_to_vec(&cell));
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::ConcatMap {
+                    self.kont.push(std_ho(StdHoState::ConcatMap {
                         f: f.clone(),
                         rem,
                         acc,
@@ -12833,7 +12838,7 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Any {
+                    self.kont.push(std_ho(StdHoState::Any {
                         p: p.clone(),
                         rem,
                         tail,
@@ -12858,7 +12863,7 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::All {
+                    self.kont.push(std_ho(StdHoState::All {
                         p: p.clone(),
                         rem,
                         tail,
@@ -12888,7 +12893,7 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Find {
+                    self.kont.push(std_ho(StdHoState::Find {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -12921,7 +12926,7 @@ impl<'a> Machine<'a> {
                 }
                 acc.push(cur);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::TakeWhile {
+                    self.kont.push(std_ho(StdHoState::TakeWhile {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -12956,7 +12961,7 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::DropWhile {
+                    self.kont.push(std_ho(StdHoState::DropWhile {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -12983,7 +12988,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let (Some(a), Some(b)) = (rem_a.pop_front(), rem_b.pop_front()) {
-                    self.kont.push(Frame::StdHo(StdHoState::ZipWith {
+                    self.kont.push(std_ho(StdHoState::ZipWith {
                         f: f.clone(),
                         rem_a,
                         rem_b,
@@ -13011,7 +13016,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push((cur_k, val));
                 if let Some((nk, nv)) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapMap {
+                    self.kont.push(std_ho(StdHoState::MapMap {
                         f: f.clone(),
                         cur_k: nk,
                         rem,
@@ -13035,7 +13040,7 @@ impl<'a> Machine<'a> {
                     Ok(StepResult::Next(Control::ApplyVal { val: cur, tail }))
                 }
                 RuntimeVal::Bool(false) => {
-                    self.kont.push(Frame::StdHo(StdHoState::UntilStep {
+                    self.kont.push(std_ho(StdHoState::UntilStep {
                         p,
                         f: f.clone(),
                         tail,
@@ -13052,7 +13057,7 @@ impl<'a> Machine<'a> {
                 )),
             },
             StdHoState::UntilStep { p, f, tail } => {
-                self.kont.push(Frame::StdHo(StdHoState::UntilPred {
+                self.kont.push(std_ho(StdHoState::UntilPred {
                     p: p.clone(),
                     f,
                     cur: val.clone(),
@@ -13072,7 +13077,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val.clone());
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Scanl {
+                    self.kont.push(std_ho(StdHoState::Scanl {
                         f: f.clone(),
                         rem,
                         acc,
@@ -13098,7 +13103,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val.clone());
                 if let Some(next) = rem.pop() {
-                    self.kont.push(Frame::StdHo(StdHoState::Scanr {
+                    self.kont.push(std_ho(StdHoState::Scanr {
                         f: f.clone(),
                         rem,
                         acc,
@@ -13146,7 +13151,7 @@ impl<'a> Machine<'a> {
                 }
                 acc.push(cur);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Span {
+                    self.kont.push(std_ho(StdHoState::Span {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -13181,7 +13186,7 @@ impl<'a> Machine<'a> {
                 if let (Some(a), Some(b), Some(c)) =
                     (rem_a.pop_front(), rem_b.pop_front(), rem_c.pop_front())
                 {
-                    self.kont.push(Frame::StdHo(StdHoState::ZipWith3 {
+                    self.kont.push(std_ho(StdHoState::ZipWith3 {
                         f: f.clone(),
                         rem_a,
                         rem_b,
@@ -13219,7 +13224,7 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapM_ {
+                    self.kont.push(std_ho(StdHoState::MapM_ {
                         f: f.clone(),
                         rem,
                         kind,
@@ -13261,8 +13266,7 @@ impl<'a> Machine<'a> {
                 tail,
             )?)),
             StdHoState::StateModifyApply { f, tail } => {
-                self.kont
-                    .push(Frame::StdHo(StdHoState::StateModifyPut { tail }));
+                self.kont.push(std_ho(StdHoState::StateModifyPut { tail }));
                 Ok(StepResult::Next(self.apply_saturated_ctrl(
                     f,
                     vec![val],
@@ -13277,7 +13281,7 @@ impl<'a> Machine<'a> {
             )?)),
             StdHoState::ComparingStep1 { f, y, tail } => {
                 self.kont
-                    .push(Frame::StdHo(StdHoState::ComparingStep2 { fx: val, tail }));
+                    .push(std_ho(StdHoState::ComparingStep2 { fx: val, tail }));
                 Ok(StepResult::Next(self.apply_saturated_ctrl(
                     f,
                     vec![y],
@@ -13340,7 +13344,7 @@ impl<'a> Machine<'a> {
                     acc.push(cur);
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::FilterMStep {
+                    self.kont.push(std_ho(StdHoState::FilterMStep {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -13404,7 +13408,7 @@ impl<'a> Machine<'a> {
                     _ => return Err(Self::err("E02114", "unsupported Monad in foldM")),
                 };
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::FoldMStep {
+                    self.kont.push(std_ho(StdHoState::FoldMStep {
                         f: f.clone(),
                         rem,
                         monad_head: monad_head.or_else(|| Some(wrapper.to_string())),
@@ -13445,7 +13449,7 @@ impl<'a> Machine<'a> {
                     falses.push(cur);
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::Partition {
+                    self.kont.push(std_ho(StdHoState::Partition {
                         p: p.clone(),
                         cur: next.clone(),
                         rem,
@@ -13490,7 +13494,7 @@ impl<'a> Machine<'a> {
                 }
                 if let Some(next) = rem.pop_front() {
                     let group_head = cur_group[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::GroupBy {
+                    self.kont.push(std_ho(StdHoState::GroupBy {
                         eq: eq.clone(),
                         cur: next.clone(),
                         rem,
@@ -13527,7 +13531,7 @@ impl<'a> Machine<'a> {
                 } else if check_idx + 1 < acc.len() {
                     let next_existing = acc[check_idx + 1].clone();
                     let cur_cl = cur.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::NubBy {
+                    self.kont.push(std_ho(StdHoState::NubBy {
                         eq: eq.clone(),
                         cur,
                         check_idx: check_idx + 1,
@@ -13546,7 +13550,7 @@ impl<'a> Machine<'a> {
                 };
                 if advance_elem && let Some(next) = rem.pop_front() {
                     let first_existing = acc[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::NubBy {
+                    self.kont.push(std_ho(StdHoState::NubBy {
                         eq: eq.clone(),
                         cur: next.clone(),
                         check_idx: 0,
@@ -13590,7 +13594,7 @@ impl<'a> Machine<'a> {
                 prefix.push(cur);
                 if let Some(next) = rem.pop_front() {
                     let t_cl = target.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::DeleteBy {
+                    self.kont.push(std_ho(StdHoState::DeleteBy {
                         eq: eq.clone(),
                         target,
                         cur: next.clone(),
@@ -13629,7 +13633,7 @@ impl<'a> Machine<'a> {
                     if check_idx + 1 < ys_nub.len() {
                         let next_existing = ys_nub[check_idx + 1].clone();
                         let cur_cl = cur.clone();
-                        self.kont.push(Frame::StdHo(StdHoState::UnionByNub {
+                        self.kont.push(std_ho(StdHoState::UnionByNub {
                             eq: eq.clone(),
                             xs,
                             cur,
@@ -13648,7 +13652,7 @@ impl<'a> Machine<'a> {
                 }
                 if let Some(next) = rem.pop_front() {
                     let first_existing = ys_nub[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::UnionByNub {
+                    self.kont.push(std_ho(StdHoState::UnionByNub {
                         eq: eq.clone(),
                         xs,
                         cur: next.clone(),
@@ -13671,7 +13675,7 @@ impl<'a> Machine<'a> {
                     let mut rem_y: VecDeque<RuntimeVal> = ys_nub.into();
                     let cur_y = rem_y.pop_front().unwrap();
                     let first_x = xs[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                    self.kont.push(std_ho(StdHoState::UnionByFilter {
                         eq: eq.clone(),
                         xs,
                         cur_y: cur_y.clone(),
@@ -13706,7 +13710,7 @@ impl<'a> Machine<'a> {
                     if x_idx + 1 < xs.len() {
                         let next_x = xs[x_idx + 1].clone();
                         let cur_y_cl = cur_y.clone();
-                        self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                        self.kont.push(std_ho(StdHoState::UnionByFilter {
                             eq: eq.clone(),
                             xs,
                             cur_y,
@@ -13725,7 +13729,7 @@ impl<'a> Machine<'a> {
                 }
                 if let Some(next_y) = rem_y.pop_front() {
                     let first_x = xs[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::UnionByFilter {
+                    self.kont.push(std_ho(StdHoState::UnionByFilter {
                         eq: eq.clone(),
                         xs,
                         cur_y: next_y.clone(),
@@ -13768,7 +13772,7 @@ impl<'a> Machine<'a> {
                 } else if y_idx + 1 < ys.len() {
                     let next_y = ys[y_idx + 1].clone();
                     let cur_x_cl = cur_x.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::IntersectBy {
+                    self.kont.push(std_ho(StdHoState::IntersectBy {
                         eq: eq.clone(),
                         ys,
                         cur_x,
@@ -13785,7 +13789,7 @@ impl<'a> Machine<'a> {
                 }
                 if let Some(next_x) = rem_x.pop_front() {
                     let first_y = ys[0].clone();
-                    self.kont.push(Frame::StdHo(StdHoState::IntersectBy {
+                    self.kont.push(std_ho(StdHoState::IntersectBy {
                         eq: eq.clone(),
                         ys,
                         cur_x: next_x.clone(),
@@ -13827,7 +13831,7 @@ impl<'a> Machine<'a> {
                 prefix.push(cur);
                 if let Some(next) = rem.pop_front() {
                     let el_cl = elem.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::InsertBy {
+                    self.kont.push(std_ho(StdHoState::InsertBy {
                         cmp: cmp.clone(),
                         elem,
                         cur: next.clone(),
@@ -13858,7 +13862,7 @@ impl<'a> Machine<'a> {
                 let key = self.force_single_thunk(val)?;
                 pairs.push((key, cur));
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::SortOn {
+                    self.kont.push(std_ho(StdHoState::SortOn {
                         f: f.clone(),
                         cur: next.clone(),
                         rem,
@@ -13899,7 +13903,7 @@ impl<'a> Machine<'a> {
                     }));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::FindIndex {
+                    self.kont.push(std_ho(StdHoState::FindIndex {
                         p: p.clone(),
                         idx: idx + 1,
                         rem,
@@ -13934,7 +13938,7 @@ impl<'a> Machine<'a> {
                     acc.push(RuntimeVal::Int(BigInt::from_i64(idx as i64)));
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::FindIndices {
+                    self.kont.push(std_ho(StdHoState::FindIndices {
                         p: p.clone(),
                         idx: idx + 1,
                         rem,
@@ -13972,7 +13976,7 @@ impl<'a> Machine<'a> {
                 }
                 if let Some(next) = rem.pop_front() {
                     let best_cl = best.clone();
-                    self.kont.push(Frame::StdHo(StdHoState::ExtremumBy {
+                    self.kont.push(std_ho(StdHoState::ExtremumBy {
                         cmp: cmp.clone(),
                         best,
                         cur: next.clone(),
@@ -14022,7 +14026,7 @@ impl<'a> Machine<'a> {
                         let next_seed = elems.pop().unwrap();
                         let item = elems.pop().unwrap();
                         acc.push(item);
-                        self.kont.push(Frame::StdHo(StdHoState::Unfoldr {
+                        self.kont.push(std_ho(StdHoState::Unfoldr {
                             f: f.clone(),
                             acc,
                             tail,
@@ -14047,7 +14051,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val.clone());
                 if rem_count > 1 {
-                    self.kont.push(Frame::StdHo(StdHoState::IterateN {
+                    self.kont.push(std_ho(StdHoState::IterateN {
                         f: f.clone(),
                         rem_count: rem_count - 1,
                         acc,
@@ -14084,7 +14088,7 @@ impl<'a> Machine<'a> {
                     _ => return Err(Self::err("E02101", "List.mapMaybe expects Maybe")),
                 }
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::MapMaybe {
+                    self.kont.push(std_ho(StdHoState::MapMaybe {
                         f: f.clone(),
                         rem,
                         acc,
@@ -14110,7 +14114,7 @@ impl<'a> Machine<'a> {
             } => {
                 acc.push(val);
                 if let Some(next) = rem.pop_front() {
-                    self.kont.push(Frame::StdHo(StdHoState::VecMap {
+                    self.kont.push(std_ho(StdHoState::VecMap {
                         f: f.clone(),
                         rem,
                         acc,
@@ -14141,7 +14145,7 @@ impl<'a> Machine<'a> {
                 let resource = val;
                 match mode {
                     BracketMode::Plain | BracketMode::Either => {
-                        self.kont.push(Frame::StdHo(StdHoState::BracketRelease {
+                        self.kont.push(std_ho(StdHoState::BracketRelease {
                             resource: resource.clone(),
                             release,
                             tail,
@@ -14170,17 +14174,15 @@ impl<'a> Machine<'a> {
                 tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
-                    self.kont.push(Frame::StdHo(StdHoState::BracketRelease {
+                    self.kont.push(std_ho(StdHoState::BracketRelease {
                         resource,
                         release,
                         tail,
                     }));
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                self.kont.push(Frame::StdHo(StdHoState::BracketReturn {
-                    result: val,
-                    tail,
-                }));
+                self.kont
+                    .push(std_ho(StdHoState::BracketReturn { result: val, tail }));
                 Ok(StepResult::Next(self.apply_saturated_ctrl(
                     release,
                     vec![resource],
@@ -14199,7 +14201,7 @@ impl<'a> Machine<'a> {
                 either,
                 tail,
             } => {
-                self.kont.push(Frame::StdHo(StdHoState::WithLinearResult {
+                self.kont.push(std_ho(StdHoState::WithLinearResult {
                     release,
                     either,
                     tail,
@@ -14216,7 +14218,7 @@ impl<'a> Machine<'a> {
                 tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
-                    self.kont.push(Frame::StdHo(StdHoState::WithLinearResult {
+                    self.kont.push(std_ho(StdHoState::WithLinearResult {
                         release,
                         either,
                         tail,
@@ -14239,7 +14241,7 @@ impl<'a> Machine<'a> {
                     let result = items.pop().expect("2-tuple second element");
                     let resource = items.pop().expect("2-tuple first element");
                     self.kont
-                        .push(Frame::StdHo(StdHoState::BracketReturn { result, tail }));
+                        .push(std_ho(StdHoState::BracketReturn { result, tail }));
                     return Ok(StepResult::Next(self.apply_saturated_ctrl(
                         release,
                         vec![resource],
@@ -14265,12 +14267,11 @@ impl<'a> Machine<'a> {
                 }
                 let pair = fields.pop().expect("Either payload");
                 if matches!(pair, RuntimeVal::Thunk(_)) {
-                    self.kont
-                        .push(Frame::StdHo(StdHoState::WithLinearEitherPair {
-                            release,
-                            ctor_name,
-                            tail,
-                        }));
+                    self.kont.push(std_ho(StdHoState::WithLinearEitherPair {
+                        release,
+                        ctor_name,
+                        tail,
+                    }));
                     return Ok(StepResult::Next(self.force_or_continue(pair, false)?));
                 }
                 self.finish_with_linear_either_pair(pair, release, &ctor_name, tail)
@@ -14281,12 +14282,11 @@ impl<'a> Machine<'a> {
                 tail,
             } => {
                 if matches!(val, RuntimeVal::Thunk(_)) {
-                    self.kont
-                        .push(Frame::StdHo(StdHoState::WithLinearEitherPair {
-                            release,
-                            ctor_name,
-                            tail,
-                        }));
+                    self.kont.push(std_ho(StdHoState::WithLinearEitherPair {
+                        release,
+                        ctor_name,
+                        tail,
+                    }));
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
                 self.finish_with_linear_either_pair(val, release, &ctor_name, tail)
@@ -14321,7 +14321,7 @@ impl<'a> Machine<'a> {
             make_right(payload)
         };
         self.kont
-            .push(Frame::StdHo(StdHoState::BracketReturn { result, tail }));
+            .push(std_ho(StdHoState::BracketReturn { result, tail }));
         Ok(StepResult::Next(self.apply_saturated_ctrl(
             release,
             vec![resource],
@@ -17262,9 +17262,9 @@ fn unpack_traversable_with(
             ..
         } if derived_traversables.contains(type_name.as_str()) => Ok((
             TraverseKind::DerivedData {
-                type_name: type_name.clone(),
-                ctor_name: ctor_name.clone(),
-                type_module: type_module.clone(),
+                type_name: *type_name,
+                ctor_name: *ctor_name,
+                type_module: *type_module,
                 field_names: field_names.clone(),
             },
             fields.clone().into_vec(),
@@ -17316,9 +17316,9 @@ fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> Eva
             type_module,
             field_names,
         } => Ok(RuntimeVal::Data {
-            type_name: type_name.clone(),
-            ctor_name: ctor_name.clone(),
-            type_module: type_module.clone(),
+            type_name: *type_name,
+            ctor_name: *ctor_name,
+            type_module: *type_module,
             fields: vals.into(),
             field_names: field_names.clone(),
             test_registration: None,

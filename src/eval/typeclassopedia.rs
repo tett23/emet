@@ -1,7 +1,8 @@
 use super::name::Name;
 use super::names;
+use super::std_ho;
 use super::{
-    Control, EvalRes, Fields, Frame, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk,
+    Control, EvalRes, Fields, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk,
     RuntimeVal, StdHoState, StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing,
     pack_non_empty, runtime_val_type_name, vec_to_list_val,
 };
@@ -161,7 +162,7 @@ pub(super) enum Continuation {
 
 impl Machine<'_> {
     fn push_typeclass(&mut self, next: Continuation, tail: bool) {
-        self.kont.push(Frame::StdHo(StdHoState::Typeclassopedia {
+        self.kont.push(std_ho(StdHoState::Typeclassopedia {
             next: Box::new(next),
             tail,
         }));

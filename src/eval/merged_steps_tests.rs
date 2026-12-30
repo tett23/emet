@@ -48,31 +48,34 @@ go n acc = n <= 1 ? acc : go (n - 1) (acc * n + (n - 2) * (n + 3))
         // Lazy bindings that are used twice, once, and never.
         "
 main :: Int
-main = area 3 4
-area :: Int -> Int -> Int
-area w h = twice + twice * once
-  where
-    twice = w * h
-    once = w + h
-    never = 1 `div` 0
+main = area 3
+area :: Int -> Int
+area n =
+  n + twice + twice * once
+  where {
+    base = 4
+    twice = base * 2
+    once = base + 1
+    never = div 1 0
+  }
 ",
         // Constructors, matches with guards, and fields.
         "
 data Shape = Dot | Box Int Int
 data Point = Point { px :: Int, py :: Int }
-main :: [Int]
+main :: List Int
 main = [size Dot, size (Box 2 3), size (Box (1 + 1) (2 * 3)), (Point { px = 4, py = 5 }).py]
 size :: Shape -> Int
-size s = case s of
-  Dot -> 0
-  Box a b | a == b -> a
-          | a * b > 8 -> a * b + 1
-          | otherwise -> a - b
+size Dot = 0
+size (Box a b)
+  | a == b = a
+  | a * b > 8 = case a of { 1 -> b; _ -> a * b + 1 }
+  | otherwise = a - b
 ",
         // Tuples, logic, and functions that are values.
         "
-main :: (Bool, Int, [Int])
-main = (1 < 2 && not (3 == 4) || 1 `div` 0 == 1, apply (add 2) 5, [1 + 2, add 3 4, 7])
+main :: (Bool, Int, List Int)
+main = (1 < 2 && not (3 == 4) || div 1 0 == 1, apply (add 2) 5, [1 + 2, add 3 4, 7])
 apply :: (Int -> Int) -> Int -> Int
 apply f x = f x
 add :: Int -> Int -> Int
@@ -80,10 +83,10 @@ add a b = a + b
 ",
         // An error on the right of a nested operator.
         "
-main :: Int
-main = 1 + (2 * (3 - bad 0))
-bad :: Int -> Int
-bad n = 1 + 7 `div` n
+main :: Nat
+main = 1 + (2 * (3 + bad 0))
+bad :: Nat -> Nat
+bad n = 1 + div 7 n
 ",
         // More operators inside one another than one step merges.
         "
