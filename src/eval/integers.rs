@@ -13,6 +13,7 @@ use crate::syntax::{BinOp, Expr, FloatWidth, Spanned};
 use crate::typesys::{Ty, head_con_name};
 
 use super::classes::ClassRuntime;
+use super::name::Name;
 use super::{
     Env, EvalExpr, EvalExprRef, EvalQualifiedTarget, EvalRes, LowerCtx, Machine, RuntimeVal,
     expect_int, fields, list_cell_to_vec, lower_selected_expr, make_just, make_nothing,
@@ -151,11 +152,11 @@ pub(super) fn lower_numbers(
             let arity = crate::stdlib::lookup_by_canonical(&canonical)?.arity;
             Some(EvalExprRef::new(match ty {
                 NumberTy::Fixed(ty) => EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
-                    canonical: Rc::from(typed_name(&canonical, ty)),
+                    canonical: Name::from(typed_name(&canonical, ty)),
                     arity,
                 }),
                 ty => EvalExpr::NumberMethod {
-                    canonical,
+                    canonical: Name::from(canonical),
                     arity,
                     ty,
                     fallback: lower_selected_expr(expr, locals, ctx),

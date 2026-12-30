@@ -1,3 +1,4 @@
+use super::name::Name;
 use super::{
     Control, EvalRes, Fields, Frame, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk,
     RuntimeVal, StdHoState, StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing,
@@ -9,7 +10,7 @@ use std::sync::Arc;
 
 fn closure(name: &str, args: Vec<RuntimeVal>, remaining: usize) -> RuntimeVal {
     RuntimeVal::BuiltinFn {
-        name: name.to_owned(),
+        name: Name::from(name),
         arity: args.len() + remaining,
         args: args.into(),
     }
@@ -17,8 +18,8 @@ fn closure(name: &str, args: Vec<RuntimeVal>, remaining: usize) -> RuntimeVal {
 
 pub(super) fn wrapper(type_name: &str, constructor: &str, value: RuntimeVal) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: type_name.to_owned(),
-        ctor_name: constructor.to_owned(),
+        type_name: Name::from(type_name),
+        ctor_name: Name::from(constructor),
         type_module: None,
         fields: crate::eval::fields![value],
         field_names: None,
@@ -74,7 +75,7 @@ fn monad_head(fun: &RuntimeVal) -> Option<String> {
         RuntimeVal::PartialFn { fn_def, .. } => {
             fn_def.return_type.as_ref().and_then(type_expr_head_name)
         }
-        RuntimeVal::PartialCtor { type_name, .. } => Some(type_name.clone()),
+        RuntimeVal::PartialCtor { type_name, .. } => Some(type_name.to_string()),
         RuntimeVal::BuiltinFn { args, .. } => args.first().and_then(|arg| match arg {
             RuntimeVal::String(tag) => Some(tag.clone()),
             _ => None,
@@ -264,8 +265,8 @@ impl Machine<'_> {
                 let mut remaining = Rc::clone(rest);
                 while let Some((head, tail)) = list_uncons(&remaining) {
                     suffixes.push(RuntimeVal::Data {
-                        type_name: "NonEmpty".to_owned(),
-                        ctor_name: "NonEmpty".to_owned(),
+                        type_name: Name::of(&"NonEmpty"),
+                        ctor_name: Name::of(&"NonEmpty"),
                         type_module: None,
                         fields: crate::eval::fields![head, RuntimeVal::List(Rc::clone(&tail))],
                         field_names: None,
@@ -569,7 +570,7 @@ impl Machine<'_> {
 
     fn phantom(&mut self, value: &RuntimeVal, tail: bool) -> EvalRes<Control> {
         let method = |name: &str| RuntimeVal::PartialClassMethod {
-            name: name.to_owned(),
+            name: Name::from(name),
             arity: 2,
             args: Fields::default(),
         };

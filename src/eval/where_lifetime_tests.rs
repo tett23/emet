@@ -997,7 +997,7 @@ fn adr0166_i3_i4_mutable_cells_to_their_own_scope() {
         );
         let f = RuntimeVal::PartialFn {
             fn_def: Rc::new(FnDef {
-                name: "f".to_owned(),
+                name: Name::of(&"f"),
                 arity: 1,
                 lazy_params: Rc::from([false]),
                 return_type: None,

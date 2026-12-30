@@ -8,8 +8,8 @@ type Wrap = fn(RuntimeVal) -> RuntimeVal;
 
 fn data(fields: Fields) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "T".to_owned(),
-        ctor_name: "C".to_owned(),
+        type_name: Name::of(&"T"),
+        ctor_name: Name::of(&"C"),
         type_module: None,
         fields,
         field_names: None,
@@ -27,7 +27,7 @@ fn adr0165_i4_drops_deep_values_on_a_small_stack() {
         ("tuple", |v| RuntimeVal::Tuple(fields![RuntimeVal::Unit, v])),
         ("constructor", |v| data(fields![v])),
         ("partial application", |v| RuntimeVal::BuiltinFn {
-            name: "f".to_owned(),
+            name: Name::of(&"f"),
             arity: 2,
             args: fields![v],
         }),

@@ -10,6 +10,7 @@
 mod classes;
 mod comparison;
 mod integers;
+mod name;
 mod typeclassopedia;
 mod unit;
 
@@ -51,6 +52,7 @@ use crate::type_table::{TypeId, TypeTable};
 use crate::typesys::numbers::fixed_host_result;
 use crate::typesys::{ResolvedClassSites, Ty, check_module_for_lowering, concretize_type};
 use comparison::{CompareOp, PLANNED, Planned, ProgramComparison, compare_vals, merge_sort};
+use name::Name;
 use unit::std_haskell_failure;
 pub(crate) use unit::{
     EvalUnit, HaskellName, clear_unit_program, eval_unit_doctest, eval_unit_test_tree,
@@ -334,11 +336,11 @@ enum RuntimeVal {
     MutRefVal(Rc<std::cell::RefCell<RuntimeVal>>),
     MutArrayVal(Rc<std::cell::RefCell<MutArrayData>>),
     Data {
-        type_name: String,
-        ctor_name: String,
-        type_module: Option<String>,
+        type_name: Name,
+        ctor_name: Name,
+        type_module: Option<Name>,
         fields: Fields,
-        field_names: Option<Vec<String>>,
+        field_names: Option<Rc<Vec<String>>>,
         test_registration: Option<Rc<ByteRange>>,
     },
     PartialFn {
@@ -347,20 +349,20 @@ enum RuntimeVal {
         args: Fields,
     },
     PartialCtor {
-        type_name: String,
-        ctor_name: String,
-        type_module: Option<String>,
+        type_name: Name,
+        ctor_name: Name,
+        type_module: Option<Name>,
         arity: usize,
-        field_names: Option<Vec<String>>,
+        field_names: Option<Rc<Vec<String>>>,
         args: Fields,
     },
     PartialClassMethod {
-        name: String,
+        name: Name,
         arity: usize,
         args: Fields,
     },
     BuiltinFn {
-        name: String,
+        name: Name,
         arity: usize,
         args: Fields,
     },
@@ -403,7 +405,7 @@ enum EvalGlobalTarget {
         idx: usize,
     },
     Builtin {
-        canonical: Rc<str>,
+        canonical: Name,
         arity: usize,
     },
     HostFnIdx(usize),
@@ -414,7 +416,7 @@ enum EvalGlobalTarget {
 #[derive(Debug, Clone)]
 enum EvalQualifiedTarget {
     Builtin {
-        canonical: Rc<str>,
+        canonical: Name,
         arity: usize,
     },
     Fallback {
@@ -446,7 +448,7 @@ enum EvalExpr {
     /// A standard method selected at run time from the evidence of the
     /// enclosing constrained function (Emet ADR 0054).
     EvidenceMethod {
-        canonical: Rc<str>,
+        canonical: Name,
         params: Rc<[(String, TypeId)]>,
         fallback: EvalExprRef,
     },
@@ -519,7 +521,7 @@ enum EvalExpr {
     /// A method whose result depends on the range of a type that is known at run time
     /// (Emet ADR 0144).
     NumberMethod {
-        canonical: Rc<str>,
+        canonical: Name,
         arity: usize,
         ty: integers::NumberTy,
         fallback: EvalExprRef,
@@ -1478,11 +1480,11 @@ struct FnDef {
 
 #[derive(Debug, Clone)]
 struct CtorDef {
-    type_name: String,
-    ctor_name: String,
-    type_module: Option<String>,
+    type_name: Name,
+    ctor_name: Name,
+    type_module: Option<Name>,
     arity: usize,
-    field_names: Option<Vec<String>>,
+    field_names: Option<Rc<Vec<String>>>,
     fields: CtorFields,
 }
 
@@ -1788,8 +1790,8 @@ impl Program {
         ctors.insert(
             "True".to_owned(),
             CtorDef {
-                type_name: "Bool".to_owned(),
-                ctor_name: "True".to_owned(),
+                type_name: Name::of(&"Bool"),
+                ctor_name: Name::of(&"True"),
                 type_module: None,
                 arity: 0,
                 field_names: None,
@@ -1799,8 +1801,8 @@ impl Program {
         ctors.insert(
             "False".to_owned(),
             CtorDef {
-                type_name: "Bool".to_owned(),
-                ctor_name: "False".to_owned(),
+                type_name: Name::of(&"Bool"),
+                ctor_name: Name::of(&"False"),
                 type_module: None,
                 arity: 0,
                 field_names: None,
@@ -1813,8 +1815,8 @@ impl Program {
         ctors.insert(
             "Nothing".to_owned(),
             CtorDef {
-                type_name: "Maybe".to_owned(),
-                ctor_name: "Nothing".to_owned(),
+                type_name: Name::of(&"Maybe"),
+                ctor_name: Name::of(&"Nothing"),
                 type_module: None,
                 arity: 0,
                 field_names: None,
@@ -1824,8 +1826,8 @@ impl Program {
         ctors.insert(
             "Just".to_owned(),
             CtorDef {
-                type_name: "Maybe".to_owned(),
-                ctor_name: "Just".to_owned(),
+                type_name: Name::of(&"Maybe"),
+                ctor_name: Name::of(&"Just"),
                 type_module: None,
                 arity: 1,
                 field_names: None,
@@ -1839,8 +1841,8 @@ impl Program {
             ctors.insert(
                 (*ord_ctor).to_owned(),
                 CtorDef {
-                    type_name: "Ordering".to_owned(),
-                    ctor_name: (*ord_ctor).to_owned(),
+                    type_name: Name::of(&"Ordering"),
+                    ctor_name: Name::from(*ord_ctor),
                     type_module: None,
                     arity: 0,
                     field_names: None,
@@ -1852,8 +1854,8 @@ impl Program {
         ctors.insert(
             "Left".to_owned(),
             CtorDef {
-                type_name: "Either".to_owned(),
-                ctor_name: "Left".to_owned(),
+                type_name: Name::of(&"Either"),
+                ctor_name: Name::of(&"Left"),
                 type_module: None,
                 arity: 1,
                 field_names: None,
@@ -1863,8 +1865,8 @@ impl Program {
         ctors.insert(
             "Right".to_owned(),
             CtorDef {
-                type_name: "Either".to_owned(),
-                ctor_name: "Right".to_owned(),
+                type_name: Name::of(&"Either"),
+                ctor_name: Name::of(&"Right"),
                 type_module: None,
                 arity: 1,
                 field_names: None,
@@ -1876,8 +1878,8 @@ impl Program {
         ctors.insert(
             "NonEmpty".to_owned(),
             CtorDef {
-                type_name: "NonEmpty".to_owned(),
-                ctor_name: "NonEmpty".to_owned(),
+                type_name: Name::of(&"NonEmpty"),
+                ctor_name: Name::of(&"NonEmpty"),
                 type_module: None,
                 arity: 2,
                 field_names: None,
@@ -1911,8 +1913,8 @@ impl Program {
             ctors.insert(
                 cname.to_owned(),
                 CtorDef {
-                    type_name: tname.to_owned(),
-                    ctor_name: cname.to_owned(),
+                    type_name: Name::from(tname),
+                    ctor_name: Name::from(cname),
                     type_module: None,
                     arity,
                     field_names: None,
@@ -1940,8 +1942,8 @@ impl Program {
                             ctors.insert(
                                 ctor.node.name.clone(),
                                 CtorDef {
-                                    type_name: name.clone(),
-                                    ctor_name: ctor.node.name.clone(),
+                                    type_name: Name::from(name),
+                                    ctor_name: Name::from(&*ctor.node.name),
                                     type_module: None,
                                     arity: fields.len(),
                                     field_names: None,
@@ -1984,8 +1986,8 @@ impl Program {
             ctors.insert(
                 (*dep_ctor).to_owned(),
                 CtorDef {
-                    type_name: "DependencyType".to_owned(),
-                    ctor_name: (*dep_ctor).to_owned(),
+                    type_name: Name::of(&"DependencyType"),
+                    ctor_name: Name::from(*dep_ctor),
                     type_module: None,
                     arity: 0,
                     field_names: None,
@@ -1998,8 +2000,8 @@ impl Program {
             ctors.insert(
                 (*del_ctor).to_owned(),
                 CtorDef {
-                    type_name: "DeleteOutput".to_owned(),
-                    ctor_name: (*del_ctor).to_owned(),
+                    type_name: Name::of(&"DeleteOutput"),
+                    ctor_name: Name::from(*del_ctor),
                     type_module: None,
                     arity: 0,
                     field_names: None,
@@ -2043,7 +2045,7 @@ impl Program {
                 dep_parent_bindings.insert(
                     exp.name.to_owned(),
                     RuntimeVal::BuiltinFn {
-                        name: exp.canonical.to_owned(),
+                        name: Name::from(exp.canonical),
                         arity: exp.arity,
                         args: Fields::default(),
                     },
@@ -2110,7 +2112,7 @@ impl Program {
                                                 dep_parent_bindings.insert(
                                                     fname.clone(),
                                                     RuntimeVal::BuiltinFn {
-                                                        name: binding.canonical_key.clone(),
+                                                        name: Name::from(&*binding.canonical_key),
                                                         arity: binding.arity,
                                                         args: Fields::default(),
                                                     },
@@ -2151,7 +2153,7 @@ impl Program {
                         }
                     }
                     RuntimeVal::BuiltinFn { name, arity, args } if args.is_empty() => {
-                        dep_builtins.insert(bname.clone(), (name.clone(), *arity));
+                        dep_builtins.insert(bname.to_string(), (name.to_string(), *arity));
                     }
                     _ => {}
                 }
@@ -2181,15 +2183,15 @@ impl Program {
                             .enumerate()
                         {
                             ctor_order.push((
-                                cdef.type_module.clone(),
-                                cdef.ctor_name.clone(),
+                                cdef.type_module.map(|name| name.to_string()),
+                                cdef.ctor_name.to_string(),
                                 ord_idx,
                             ));
                             module_ctors
                                 .entry(imp_mod.module_key.clone())
                                 .or_default()
-                                .insert(cdef.ctor_name.clone(), cdef.clone());
-                            ctors.insert(cdef.ctor_name.clone(), cdef);
+                                .insert(cdef.ctor_name.to_string(), cdef.clone());
+                            ctors.insert(cdef.ctor_name.to_string(), cdef);
                         }
                     }
                     Decl::Class {
@@ -2424,15 +2426,15 @@ impl Program {
                         .enumerate()
                     {
                         ctor_order.push((
-                            cdef.type_module.clone(),
-                            cdef.ctor_name.clone(),
+                            cdef.type_module.map(|name| name.to_string()),
+                            cdef.ctor_name.to_string(),
                             ord_idx,
                         ));
                         module_ctors
                             .entry(entry_module_key.to_owned())
                             .or_default()
-                            .insert(cdef.ctor_name.clone(), cdef.clone());
-                        ctors.insert(cdef.ctor_name.clone(), cdef);
+                            .insert(cdef.ctor_name.to_string(), cdef.clone());
+                        ctors.insert(cdef.ctor_name.to_string(), cdef);
                     }
                 }
                 Decl::Class {
@@ -2654,14 +2656,15 @@ fn data_ctor_defs(
             let fields = CtorFields::new(params, &c.node.kind);
             let field_names = match &c.node.kind {
                 CtorKind::Record(fields) => {
-                    Some(fields.iter().map(|f| f.node.name.clone()).collect())
+                    let names = fields.iter().map(|f| f.node.name.clone());
+                    Some(Rc::new(names.collect()))
                 }
                 CtorKind::Positional(_) | CtorKind::Gadt(_) => None,
             };
             CtorDef {
-                type_name: type_name.to_owned(),
-                ctor_name: c.node.name.clone(),
-                type_module: Some(module_key.to_owned()),
+                type_name: Name::from(type_name),
+                ctor_name: Name::from(&*c.node.name),
+                type_module: Some(Name::from(module_key)).map(Name::from),
                 arity: fields.field_types.len(),
                 field_names,
                 fields,
@@ -2762,7 +2765,7 @@ impl<'a> LowerCtx<'a> {
             }
             if let Some((canonical, arity)) = self.dep_builtins.get(name) {
                 return EvalGlobalTarget::Builtin {
-                    canonical: Rc::from(canonical.as_str()),
+                    canonical: Name::from(canonical.as_str()),
                     arity: *arity,
                 };
             }
@@ -2790,13 +2793,13 @@ impl<'a> LowerCtx<'a> {
                 2
             };
             return EvalGlobalTarget::Builtin {
-                canonical: Rc::from(name),
+                canonical: Name::from(name),
                 arity,
             };
         }
         if let Some(&(canonical, arity)) = self.std_unqualified.get(name) {
             return EvalGlobalTarget::Builtin {
-                canonical: Rc::from(canonical),
+                canonical: Name::from(canonical),
                 arity,
             };
         }
@@ -3098,7 +3101,7 @@ fn standard_canonical(
 ) -> Option<Rc<str>> {
     match expr {
         Expr::Var(name) if !locals.contains(name) => match ctx.resolve_global_target(name) {
-            EvalGlobalTarget::Builtin { canonical, .. } => Some(canonical),
+            EvalGlobalTarget::Builtin { canonical, .. } => Some(Rc::from(canonical.as_str())),
             EvalGlobalTarget::ClassMethod { .. } => {
                 let &(canonical, _) = ctx.std_unqualified.get(name)?;
                 Some(Rc::from(canonical))
@@ -3312,7 +3315,7 @@ fn lower_unwritten_expr(
                 typed_standard_target(&expr.node, locals, ctx, classes)
         {
             return EvalExprRef::new(EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
-                canonical: Rc::from(canonical),
+                canonical: Name::from(canonical),
                 arity,
             }));
         }
@@ -3330,7 +3333,7 @@ fn lower_unwritten_expr(
             && let Some(canonical) = standard_canonical(&expr.node, locals, ctx)
         {
             return EvalExprRef::new(EvalExpr::EvidenceMethod {
-                canonical,
+                canonical: Name::from(canonical),
                 params: Rc::from(params),
                 fallback: lower_expr_node(expr, locals, ctx),
             });
@@ -3449,7 +3452,7 @@ fn lower_expr_node(
         Expr::Qualified(segs) => {
             if let Some(spec) = crate::stdlib::lookup_qualified_segs(segs) {
                 EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
-                    canonical: Rc::from(spec.canonical),
+                    canonical: Name::from(spec.canonical),
                     arity: spec.arity,
                 })
             } else if segs.len() >= 2
@@ -3778,7 +3781,7 @@ fn bind_resolved_eval_import(
                 dep_parent_bindings.insert(
                     exp.name.to_owned(),
                     RuntimeVal::BuiltinFn {
-                        name: exp.canonical.to_owned(),
+                        name: Name::from(exp.canonical),
                         arity: exp.arity,
                         args: Fields::default(),
                     },
@@ -3791,7 +3794,7 @@ fn bind_resolved_eval_import(
                 dep_parent_bindings.insert(
                     fname.clone(),
                     RuntimeVal::BuiltinFn {
-                        name: binding.canonical_key.clone(),
+                        name: Name::from(&*binding.canonical_key),
                         arity: binding.arity,
                         args: Fields::default(),
                     },
@@ -4381,11 +4384,11 @@ fn value_to_runtime(val: Value) -> RuntimeVal {
             fields,
             field_names,
         } => RuntimeVal::Data {
-            type_name,
-            ctor_name,
-            type_module,
+            type_name: Name::from(type_name),
+            ctor_name: Name::from(ctor_name),
+            type_module: type_module.map(Name::from),
             fields: fields.into_iter().map(value_to_runtime).collect(),
-            field_names,
+            field_names: field_names.map(Rc::new),
             test_registration: None,
         },
         Value::Function(name) => RuntimeVal::Symbol(name),
@@ -4554,16 +4557,16 @@ fn runtime_to_value(val: &RuntimeVal, meter: &StepMeter) -> EvalRes<Value> {
             field_names,
             ..
         } => Value::Data {
-            type_name: type_name.clone(),
-            ctor_name: ctor_name.clone(),
-            type_module: type_module.clone(),
+            type_name: type_name.to_string(),
+            ctor_name: ctor_name.to_string(),
+            type_module: type_module.map(|name| name.to_string()),
             fields: elems(fields)?,
-            field_names: field_names.clone(),
+            field_names: field_names.as_deref().cloned(),
         },
         RuntimeVal::PartialFn { fn_def, .. } => Value::Function(fn_def.name.clone()),
-        RuntimeVal::PartialCtor { ctor_name, .. } => Value::Function(ctor_name.clone()),
+        RuntimeVal::PartialCtor { ctor_name, .. } => Value::Function(ctor_name.to_string()),
         RuntimeVal::PartialClassMethod { name, .. } | RuntimeVal::BuiltinFn { name, .. } => {
-            Value::Function(name.clone())
+            Value::Function(name.to_string())
         }
         RuntimeVal::Continuation(_) => Value::Function("<continuation>".to_owned()),
         RuntimeVal::Thunk(thunk) => thunk
@@ -4977,10 +4980,10 @@ enum TraverseKind {
     Array(Box<(RuntimeVal, RuntimeVal)>),
     DenseArray,
     DerivedData {
-        type_name: String,
-        ctor_name: String,
-        type_module: Option<String>,
-        field_names: Option<Vec<String>>,
+        type_name: Name,
+        ctor_name: Name,
+        type_module: Option<Name>,
+        field_names: Option<Rc<Vec<String>>>,
     },
 }
 
@@ -5035,11 +5038,11 @@ enum StdHoState {
         tail: bool,
     },
     WrapDerivedDataTail {
-        type_name: String,
-        ctor_name: String,
-        type_module: Option<String>,
+        type_name: Name,
+        ctor_name: Name,
+        type_module: Option<Name>,
         prefix: Vec<RuntimeVal>,
-        field_names: Option<Vec<String>>,
+        field_names: Option<Rc<Vec<String>>>,
         tail: bool,
     },
     WrapNonEmptyHead {
@@ -5419,7 +5422,7 @@ enum StdHoState {
     },
     WithLinearEitherPair {
         release: RuntimeVal,
-        ctor_name: String,
+        ctor_name: Name,
         tail: bool,
     },
 }
@@ -6290,7 +6293,12 @@ impl<'a> Machine<'a> {
         } = &val
             && args.is_empty()
         {
-            if let Some(binding) = self.program.host_functions_by_key.get(bname).cloned() {
+            if let Some(binding) = self
+                .program
+                .host_functions_by_key
+                .get(bname.as_str())
+                .cloned()
+            {
                 return self.eval_host_fn_control(&binding, Vec::new(), tail);
             }
             return self.eval_builtin_fn_control(bname, Vec::new(), tail);
@@ -6318,7 +6326,7 @@ impl<'a> Machine<'a> {
             } else {
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::PartialClassMethod {
-                        name: name.to_owned(),
+                        name: Name::from(name),
                         arity: disp.arity,
                         args: Fields::default(),
                     },
@@ -6333,7 +6341,7 @@ impl<'a> Machine<'a> {
             };
             Ok(Control::ApplyVal {
                 val: RuntimeVal::BuiltinFn {
-                    name: name.to_owned(),
+                    name: Name::from(name),
                     arity,
                     args: Fields::default(),
                 },
@@ -6345,7 +6353,7 @@ impl<'a> Machine<'a> {
             } else {
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::BuiltinFn {
-                        name: canonical.to_owned(),
+                        name: Name::from(canonical),
                         arity,
                         args: Fields::default(),
                     },
@@ -6358,7 +6366,7 @@ impl<'a> Machine<'a> {
             } else {
                 Ok(Control::ApplyVal {
                     val: RuntimeVal::BuiltinFn {
-                        name: binding.canonical_key,
+                        name: Name::from(binding.canonical_key),
                         arity: binding.arity,
                         args: Fields::default(),
                     },
@@ -6394,7 +6402,7 @@ impl<'a> Machine<'a> {
                 } else {
                     Ok(Control::ApplyVal {
                         val: RuntimeVal::PartialClassMethod {
-                            name: mname.as_ref().to_owned(),
+                            name: Name::from(mname),
                             arity: disp.arity,
                             args: Fields::default(),
                         },
@@ -6408,7 +6416,7 @@ impl<'a> Machine<'a> {
                 } else {
                     Ok(Control::ApplyVal {
                         val: RuntimeVal::BuiltinFn {
-                            name: canonical.as_ref().to_owned(),
+                            name: *canonical,
                             arity: *arity,
                             args: Fields::default(),
                         },
@@ -6423,7 +6431,7 @@ impl<'a> Machine<'a> {
                 } else {
                     Ok(Control::ApplyVal {
                         val: RuntimeVal::BuiltinFn {
-                            name: binding.canonical_key,
+                            name: Name::from(binding.canonical_key),
                             arity: binding.arity,
                             args: Fields::default(),
                         },
@@ -6493,7 +6501,7 @@ impl<'a> Machine<'a> {
                 if *arity > 0 =>
             {
                 RuntimeVal::BuiltinFn {
-                    name: canonical.as_ref().to_owned(),
+                    name: *canonical,
                     arity: *arity,
                     args: Fields::default(),
                 }
@@ -6889,7 +6897,7 @@ impl<'a> Machine<'a> {
                 Some(name) if *arity == 0 => self.eval_builtin_fn_control(&name, Vec::new(), tail),
                 Some(name) => Ok(Control::ApplyVal {
                     val: RuntimeVal::BuiltinFn {
-                        name,
+                        name: Name::from(name),
                         arity: *arity,
                         args: Fields::default(),
                     },
@@ -7049,11 +7057,11 @@ impl<'a> Machine<'a> {
                 } else {
                     Ok(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "Record".to_owned(),
-                            ctor_name: "__Record".to_owned(),
+                            type_name: Name::of(&"Record"),
+                            ctor_name: Name::of(&"__Record"),
                             type_module: None,
                             fields: Fields::default(),
-                            field_names: Some(Vec::new()),
+                            field_names: Some(Rc::new(Vec::new())),
                             test_registration: None,
                         },
                         tail,
@@ -7125,7 +7133,7 @@ impl<'a> Machine<'a> {
                         }
                         return Ok(Control::ApplyVal {
                             val: RuntimeVal::BuiltinFn {
-                                name: binding.canonical_key,
+                                name: Name::from(binding.canonical_key),
                                 arity: binding.arity,
                                 args: Fields::default(),
                             },
@@ -7268,7 +7276,7 @@ impl<'a> Machine<'a> {
                     }
                     Some((canonical, arity)) => Ok(Control::ApplyVal {
                         val: RuntimeVal::BuiltinFn {
-                            name: canonical.to_owned(),
+                            name: Name::from(canonical),
                             arity,
                             args: Fields::default(),
                         },
@@ -7335,7 +7343,7 @@ impl<'a> Machine<'a> {
                     } else {
                         Ok(Control::ApplyVal {
                             val: RuntimeVal::BuiltinFn {
-                                name: canonical.as_ref().to_owned(),
+                                name: *canonical,
                                 arity: *arity,
                                 args: Fields::default(),
                             },
@@ -7378,7 +7386,7 @@ impl<'a> Machine<'a> {
                         } else {
                             Ok(Control::ApplyVal {
                                 val: RuntimeVal::BuiltinFn {
-                                    name: binding.canonical_key,
+                                    name: Name::from(binding.canonical_key),
                                     arity: binding.arity,
                                     args: Fields::default(),
                                 },
@@ -8622,7 +8630,7 @@ impl<'a> Machine<'a> {
                         ));
                     };
                     let mut ordered_vals = Vec::with_capacity(ordered_names.len());
-                    for req in ordered_names {
+                    for req in ordered_names.iter() {
                         let Some((_, v)) = done.iter().find(|(k, _)| k.as_ref() == req.as_str())
                         else {
                             return Err(Self::err(
@@ -8635,7 +8643,7 @@ impl<'a> Machine<'a> {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
                             type_name: cdef.type_name.clone(),
-                            ctor_name: ctor_name.as_ref().to_owned(),
+                            ctor_name: Name::from(ctor_name),
                             type_module: cdef.type_module.clone(),
                             fields: ordered_vals.into(),
                             field_names: Some(ordered_names.clone()),
@@ -8677,11 +8685,11 @@ impl<'a> Machine<'a> {
                     let (names, vals): (Vec<String>, Vec<RuntimeVal>) = pairs.into_iter().unzip();
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "Record".to_owned(),
-                            ctor_name: "__Record".to_owned(),
+                            type_name: Name::of(&"Record"),
+                            ctor_name: Name::of(&"__Record"),
                             type_module: None,
                             fields: vals.into(),
-                            field_names: Some(names),
+                            field_names: Some(Rc::new(names)),
                             test_registration: None,
                         },
                         tail,
@@ -8702,7 +8710,7 @@ impl<'a> Machine<'a> {
                     return Err(Self::err("E02108", "record update target is not a record"));
                 };
                 let base_fields: Vec<(String, RuntimeVal)> =
-                    names.into_iter().zip(fields).collect();
+                    names.iter().cloned().zip(fields).collect();
                 if let Some((fname, is_upd, fexpr)) = ops.first() {
                     self.kont.push(Frame::RecordUpdateOp {
                         base_fields,
@@ -8724,11 +8732,11 @@ impl<'a> Machine<'a> {
                     let (names, vals): (Vec<String>, Vec<RuntimeVal>) = pairs.into_iter().unzip();
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "Record".to_owned(),
-                            ctor_name: "__Record".to_owned(),
+                            type_name: Name::of(&"Record"),
+                            ctor_name: Name::of(&"__Record"),
                             type_module: None,
                             fields: vals.into(),
-                            field_names: Some(names),
+                            field_names: Some(Rc::new(names)),
                             test_registration: None,
                         },
                         tail,
@@ -8789,11 +8797,11 @@ impl<'a> Machine<'a> {
                         base_fields.into_iter().unzip();
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "Record".to_owned(),
-                            ctor_name: "__Record".to_owned(),
+                            type_name: Name::of(&"Record"),
+                            ctor_name: Name::of(&"__Record"),
                             type_module: None,
                             fields: vals.into(),
-                            field_names: Some(names),
+                            field_names: Some(Rc::new(names)),
                             test_registration: None,
                         },
                         tail,
@@ -9304,7 +9312,7 @@ impl<'a> Machine<'a> {
                     } else {
                         Vec::new()
                     };
-                    let Some(disp) = self.program.class_methods.get(&name).cloned() else {
+                    let Some(disp) = self.program.class_methods.get(name.as_str()).cloned() else {
                         return Err(Self::err(
                             "E02102",
                             format!("unknown class method `{name}`"),
@@ -9526,8 +9534,8 @@ impl<'a> Machine<'a> {
             children.push(self.eval_unfold_tree(f.clone(), s)?);
         }
         Ok(RuntimeVal::Data {
-            type_name: "Tree".to_owned(),
-            ctor_name: "Node".to_owned(),
+            type_name: Name::of(&"Tree"),
+            ctor_name: Name::of(&"Node"),
             type_module: None,
             fields: fields![label, vec_to_list_val(children)],
             field_names: None,
@@ -10154,8 +10162,8 @@ impl<'a> Machine<'a> {
                         ctor_name, fields, ..
                     } if ctor_name == "Left" && fields.len() == 1 => Ok(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "Either".to_owned(),
-                            ctor_name: "Left".to_owned(),
+                            type_name: Name::of(&"Either"),
+                            ctor_name: Name::of(&"Left"),
                             type_module: None,
                             fields,
                             field_names: None,
@@ -10211,7 +10219,7 @@ impl<'a> Machine<'a> {
                         mut fields,
                         field_names,
                         ..
-                    } if self.program.derived_functors.contains(&type_name) => {
+                    } if self.program.derived_functors.contains(type_name.as_str()) => {
                         if let Some(last) = fields.pop() {
                             self.kont
                                 .push(Frame::StdHo(StdHoState::WrapDerivedDataTail {
@@ -10578,8 +10586,8 @@ impl<'a> Machine<'a> {
                         ctor_name, fields, ..
                     } if ctor_name == "Left" && fields.len() == 1 => Ok(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "Either".to_owned(),
-                            ctor_name: "Left".to_owned(),
+                            type_name: Name::of(&"Either"),
+                            ctor_name: Name::of(&"Left"),
                             type_module: None,
                             fields,
                             field_names: None,
@@ -10745,8 +10753,8 @@ impl<'a> Machine<'a> {
                     } if ctor_name == "Left" => Ok(Control::ApplyVal {
                         val: applicative_pure_for_head(
                             RuntimeVal::Data {
-                                type_name: "Either".to_owned(),
-                                ctor_name: "Left".to_owned(),
+                                type_name: Name::of(&"Either"),
+                                ctor_name: Name::of(&"Left"),
                                 type_module: None,
                                 fields,
                                 field_names: None,
@@ -10796,8 +10804,8 @@ impl<'a> Machine<'a> {
                     } if ctor_name == "Left" => Ok(Control::ApplyVal {
                         val: applicative_pure_for_head(
                             RuntimeVal::Data {
-                                type_name: "Either".to_owned(),
-                                ctor_name: "Left".to_owned(),
+                                type_name: Name::of(&"Either"),
+                                ctor_name: Name::of(&"Left"),
                                 type_module: None,
                                 fields,
                                 field_names: None,
@@ -11588,7 +11596,7 @@ impl<'a> Machine<'a> {
             },
             ("Functor.void", [fa]) => {
                 let c_unit = RuntimeVal::BuiltinFn {
-                    name: "Function.const".to_owned(),
+                    name: Name::of(&"Function.const"),
                     arity: 2,
                     args: fields![RuntimeVal::Unit],
                 };
@@ -11596,7 +11604,7 @@ impl<'a> Machine<'a> {
             }
             ("Functor.replace", [a, fb]) => {
                 let c_a = RuntimeVal::BuiltinFn {
-                    name: "Function.const".to_owned(),
+                    name: Name::of(&"Function.const"),
                     arity: 2,
                     args: fields![a.clone()],
                 };
@@ -11634,7 +11642,7 @@ impl<'a> Machine<'a> {
             }
             ("Monad.join", [mma]) => {
                 let id_fn = RuntimeVal::BuiltinFn {
-                    name: "Function.id".to_owned(),
+                    name: Name::of(&"Function.id"),
                     arity: 1,
                     args: Fields::default(),
                 };
@@ -12249,7 +12257,7 @@ impl<'a> Machine<'a> {
             },
             ("Void.vacuous", [fv]) => {
                 let abs = RuntimeVal::BuiltinFn {
-                    name: "Void.absurd".to_owned(),
+                    name: Name::of(&"Void.absurd"),
                     arity: 1,
                     args: Fields::default(),
                 };
@@ -12260,7 +12268,7 @@ impl<'a> Machine<'a> {
             }
             ("Function.fix", [f, x]) => {
                 let fix_f = RuntimeVal::BuiltinFn {
-                    name: "Function.fix".to_owned(),
+                    name: Name::of(&"Function.fix"),
                     arity: 2,
                     args: fields![f.clone()],
                 };
@@ -12364,8 +12372,8 @@ impl<'a> Machine<'a> {
             })),
             StdHoState::WrapRightTail { tail } => Ok(StepResult::Next(Control::ApplyVal {
                 val: RuntimeVal::Data {
-                    type_name: "Either".to_owned(),
-                    ctor_name: "Right".to_owned(),
+                    type_name: Name::of(&"Either"),
+                    ctor_name: Name::of(&"Right"),
                     type_module: None,
                     fields: fields![val],
                     field_names: None,
@@ -12415,8 +12423,8 @@ impl<'a> Machine<'a> {
                 } else {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "NonEmpty".to_owned(),
-                            ctor_name: "NonEmpty".to_owned(),
+                            type_name: Name::of(&"NonEmpty"),
+                            ctor_name: Name::of(&"NonEmpty"),
                             type_module: None,
                             fields: fields![val, vec_to_list_val(Vec::new())],
                             field_names: None,
@@ -12450,8 +12458,8 @@ impl<'a> Machine<'a> {
                 } else {
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: RuntimeVal::Data {
-                            type_name: "NonEmpty".to_owned(),
-                            ctor_name: "NonEmpty".to_owned(),
+                            type_name: Name::of(&"NonEmpty"),
+                            ctor_name: Name::of(&"NonEmpty"),
                             type_module: None,
                             fields: fields![head, vec_to_list_val(acc)],
                             field_names: None,
@@ -14950,8 +14958,8 @@ impl<'a> Machine<'a> {
             ("NonEmpty.fromList", [RuntimeVal::List(c)]) => match list_uncons(c) {
                 None => Ok(make_nothing()),
                 Some((h, t)) => Ok(make_just(RuntimeVal::Data {
-                    type_name: "NonEmpty".to_owned(),
-                    ctor_name: "NonEmpty".to_owned(),
+                    type_name: Name::of(&"NonEmpty"),
+                    ctor_name: Name::of(&"NonEmpty"),
                     type_module: None,
                     fields: fields![h, RuntimeVal::List(t)],
                     field_names: None,
@@ -16454,8 +16462,8 @@ impl<'a> Machine<'a> {
                         } if ctor_name == "Cons" && fields.len() == 2 => {
                             let rest = go(&fields[1], ys)?;
                             Ok(RuntimeVal::Data {
-                                type_name: "Vec".to_owned(),
-                                ctor_name: "Cons".to_owned(),
+                                type_name: Name::of(&"Vec"),
+                                ctor_name: Name::of(&"Cons"),
                                 type_module: None,
                                 fields: fields![fields[0].clone(), rest],
                                 field_names: None,
@@ -16495,8 +16503,8 @@ impl<'a> Machine<'a> {
                     }
                 }
                 let mut acc = RuntimeVal::Data {
-                    type_name: "Vec".to_owned(),
-                    ctor_name: "Nil".to_owned(),
+                    type_name: Name::of(&"Vec"),
+                    ctor_name: Name::of(&"Nil"),
                     type_module: None,
                     fields: Fields::default(),
                     field_names: None,
@@ -16508,8 +16516,8 @@ impl<'a> Machine<'a> {
                 }
                 for zv in zipped.into_iter().rev() {
                     acc = RuntimeVal::Data {
-                        type_name: "Vec".to_owned(),
-                        ctor_name: "Cons".to_owned(),
+                        type_name: Name::of(&"Vec"),
+                        ctor_name: Name::of(&"Cons"),
                         type_module: None,
                         fields: fields![zv, acc],
                         field_names: None,
@@ -16674,16 +16682,16 @@ impl<'a> Machine<'a> {
                 Ok(build_fin_in_bound(bound, v))
             }
             ("Type.Equality.sym", [_refl]) => Ok(RuntimeVal::Data {
-                type_name: "EqType".to_owned(),
-                ctor_name: "Refl".to_owned(),
+                type_name: Name::of(&"EqType"),
+                ctor_name: Name::of(&"Refl"),
                 type_module: None,
                 fields: Fields::default(),
                 field_names: None,
                 test_registration: None,
             }),
             ("Type.Equality.trans", [_r1, _r2]) => Ok(RuntimeVal::Data {
-                type_name: "EqType".to_owned(),
-                ctor_name: "Refl".to_owned(),
+                type_name: Name::of(&"EqType"),
+                ctor_name: Name::of(&"Refl"),
                 type_module: None,
                 fields: Fields::default(),
                 field_names: None,
@@ -16897,8 +16905,8 @@ impl<'a> Machine<'a> {
 
 fn make_nothing() -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "Maybe".to_owned(),
-        ctor_name: "Nothing".to_owned(),
+        type_name: Name::of(&"Maybe"),
+        ctor_name: Name::of(&"Nothing"),
         type_module: None,
         fields: Fields::default(),
         field_names: None,
@@ -16908,8 +16916,8 @@ fn make_nothing() -> RuntimeVal {
 
 fn make_just(v: RuntimeVal) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "Maybe".to_owned(),
-        ctor_name: "Just".to_owned(),
+        type_name: Name::of(&"Maybe"),
+        ctor_name: Name::of(&"Just"),
         type_module: None,
         fields: fields![v],
         field_names: None,
@@ -16919,8 +16927,8 @@ fn make_just(v: RuntimeVal) -> RuntimeVal {
 
 fn make_ordering(ctor: &str) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "Ordering".to_owned(),
-        ctor_name: ctor.to_owned(),
+        type_name: Name::of(&"Ordering"),
+        ctor_name: Name::from(ctor),
         type_module: None,
         fields: Fields::default(),
         field_names: None,
@@ -16952,8 +16960,8 @@ fn pack_non_empty(mut elems: Vec<RuntimeVal>) -> EvalRes<RuntimeVal> {
     }
     let head = elems.remove(0);
     Ok(RuntimeVal::Data {
-        type_name: "NonEmpty".to_owned(),
-        ctor_name: "NonEmpty".to_owned(),
+        type_name: Name::of(&"NonEmpty"),
+        ctor_name: Name::of(&"NonEmpty"),
         type_module: None,
         fields: fields![head, vec_to_list_val(elems)],
         field_names: None,
@@ -16974,8 +16982,8 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Just" => Ok(make_just(a.clone())),
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Left" => Ok(fb.clone()),
         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Right" => Ok(RuntimeVal::Data {
-            type_name: "Either".to_owned(),
-            ctor_name: "Right".to_owned(),
+            type_name: Name::of(&"Either"),
+            ctor_name: Name::of(&"Right"),
             type_module: None,
             fields: fields![a.clone()],
             field_names: None,
@@ -16989,8 +16997,8 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
                 _ => 0,
             };
             Ok(RuntimeVal::Data {
-                type_name: "NonEmpty".to_owned(),
-                ctor_name: "NonEmpty".to_owned(),
+                type_name: Name::of(&"NonEmpty"),
+                ctor_name: Name::of(&"NonEmpty"),
                 type_module: None,
                 fields: fields![a.clone(), vec_to_list_val(vec![a.clone(); tail_len])],
                 field_names: None,
@@ -17046,8 +17054,8 @@ fn map_const_val(a: &RuntimeVal, fb: &RuntimeVal) -> EvalRes<RuntimeVal> {
             Ok(RuntimeVal::Tuple(out))
         }
         RuntimeVal::Data { type_name, .. } if type_name == "Down" => Ok(RuntimeVal::Data {
-            type_name: "Down".to_owned(),
-            ctor_name: "Down".to_owned(),
+            type_name: Name::of(&"Down"),
+            ctor_name: Name::of(&"Down"),
             type_module: None,
             fields: fields![a.clone()],
             field_names: None,
@@ -17064,22 +17072,22 @@ fn applicative_pure_for_head(x: RuntimeVal, head: Option<&str>) -> RuntimeVal {
     match head {
         Some("Identity") => typeclassopedia::wrapper("Identity", "Identity", x),
         Some("__Fun") => RuntimeVal::BuiltinFn {
-            name: "Function.const".to_owned(),
+            name: Name::of(&"Function.const"),
             arity: 2,
             args: fields![x],
         },
         Some("List") => vec_to_list_val(vec![x]),
         Some("NonEmpty") => RuntimeVal::Data {
-            type_name: "NonEmpty".to_owned(),
-            ctor_name: "NonEmpty".to_owned(),
+            type_name: Name::of(&"NonEmpty"),
+            ctor_name: Name::of(&"NonEmpty"),
             type_module: None,
             fields: fields![x, vec_to_list_val(Vec::new())],
             field_names: None,
             test_registration: None,
         },
         Some("Either") => RuntimeVal::Data {
-            type_name: "Either".to_owned(),
-            ctor_name: "Right".to_owned(),
+            type_name: Name::of(&"Either"),
+            ctor_name: Name::of(&"Right"),
             type_module: None,
             fields: fields![x],
             field_names: None,
@@ -17133,7 +17141,7 @@ fn extract_foldable_elems_with(
             .collect()),
         RuntimeVal::Data {
             type_name, fields, ..
-        } if derived_foldables.contains(type_name) => Ok(fields.clone().into_vec()),
+        } if derived_foldables.contains(type_name.as_str()) => Ok(fields.clone().into_vec()),
         _ => Err(Machine::err(
             "E02114",
             "no Foldable instance for runtime value",
@@ -17201,7 +17209,7 @@ fn unpack_traversable_with(
             fields,
             field_names,
             ..
-        } if derived_traversables.contains(type_name) => Ok((
+        } if derived_traversables.contains(type_name.as_str()) => Ok((
             TraverseKind::DerivedData {
                 type_name: type_name.clone(),
                 ctor_name: ctor_name.clone(),
@@ -17236,8 +17244,8 @@ fn wrap_traversable_container(vals: Vec<RuntimeVal>, kind: &TraverseKind) -> Eva
                 .next()
                 .ok_or_else(|| Machine::err("E02101", "empty Either traversal"))?;
             Ok(RuntimeVal::Data {
-                type_name: "Either".to_owned(),
-                ctor_name: "Right".to_owned(),
+                type_name: Name::of(&"Either"),
+                ctor_name: Name::of(&"Right"),
                 type_module: None,
                 fields: fields![v],
                 field_names: None,
@@ -17312,8 +17320,8 @@ fn combine_traversable(
                 }
             }
             Ok(RuntimeVal::Data {
-                type_name: "Either".to_owned(),
-                ctor_name: "Right".to_owned(),
+                type_name: Name::of(&"Either"),
+                ctor_name: Name::of(&"Right"),
                 type_module: None,
                 fields: fields![wrap_traversable_container(inner, kind)?],
                 field_names: None,
@@ -17454,8 +17462,8 @@ fn finish_foldable_unit(kind: Option<MapMUnitKind>, count: usize) -> EvalRes<Run
     match kind {
         Some(MapMUnitKind::Maybe) | None => Ok(make_just(RuntimeVal::Unit)),
         Some(MapMUnitKind::Either) => Ok(RuntimeVal::Data {
-            type_name: "Either".to_owned(),
-            ctor_name: "Right".to_owned(),
+            type_name: Name::of(&"Either"),
+            ctor_name: Name::of(&"Right"),
             type_module: None,
             fields: fields![RuntimeVal::Unit],
             field_names: None,
@@ -17698,7 +17706,7 @@ fn semigroup_append_vals(
                 ..
             },
         ) if ta == tb && ca == cb && fa.len() == fb.len() => {
-            if let Some(via) = derived_via.get(&("Semigroup".to_owned(), ta.clone())) {
+            if let Some(via) = derived_via.get(&("Semigroup".to_owned(), ta.to_string())) {
                 if via == "Generically" {
                     let mut out = Vec::with_capacity(fa.len());
                     let orders = order.joined_fields(&ca, fa.len());
@@ -17716,16 +17724,16 @@ fn semigroup_append_vals(
                 }
                 if fa.len() == 1 {
                     let wa = RuntimeVal::Data {
-                        type_name: via.clone(),
-                        ctor_name: via.clone(),
+                        type_name: Name::from(via),
+                        ctor_name: Name::from(via),
                         type_module: None,
                         fields: fa,
                         field_names: None,
                         test_registration: None,
                     };
                     let wb = RuntimeVal::Data {
-                        type_name: via.clone(),
-                        ctor_name: via.clone(),
+                        type_name: Name::from(via),
+                        ctor_name: Name::from(via),
                         type_module: None,
                         fields: fb,
                         field_names: None,
@@ -18450,8 +18458,8 @@ fn bytes_runtime_list(bytes: &[u8]) -> RuntimeVal {
 
 fn bytes_runtime_data(bytes: &ByteSlice) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "Bytes".to_owned(),
-        ctor_name: "Bytes".to_owned(),
+        type_name: Name::of(&"Bytes"),
+        ctor_name: Name::of(&"Bytes"),
         type_module: None,
         fields: fields![bytes_runtime_list(bytes.as_slice())],
         field_names: None,
@@ -18757,7 +18765,7 @@ fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, 
             ctor_name, fields, ..
         } => {
             if fields.is_empty() {
-                ctor_name.clone()
+                ctor_name.to_string()
             } else {
                 let parts: Vec<String> = fields
                     .iter()
@@ -18994,11 +19002,11 @@ fn try_match_pattern_into(
                         out.push((
                             Rc::clone(rest_var),
                             RuntimeVal::Data {
-                                type_name: "Record".to_owned(),
-                                ctor_name: "__Record".to_owned(),
+                                type_name: Name::of(&"Record"),
+                                ctor_name: Name::of(&"__Record"),
                                 type_module: None,
                                 fields: rest_vals.into(),
-                                field_names: Some(rest_names),
+                                field_names: Some(Rc::new(rest_names)),
                                 test_registration: None,
                             },
                         ));
@@ -19134,8 +19142,8 @@ fn runtime_to_u64(val: &RuntimeVal) -> EvalRes<u64> {
 
 fn test_data(type_name: &str, ctor_name: &str, fields: Vec<RuntimeVal>) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: type_name.to_owned(),
-        ctor_name: ctor_name.to_owned(),
+        type_name: Name::from(type_name),
+        ctor_name: Name::from(ctor_name),
         type_module: None,
         fields: fields.into(),
         field_names: None,
@@ -19281,7 +19289,7 @@ impl<'a> Machine<'a> {
             }
             ("Test.sandbox", [group_or_name, action]) => {
                 let wrapped = RuntimeVal::BuiltinFn {
-                    name: "Test.withSandbox".to_owned(),
+                    name: Name::of(&"Test.withSandbox"),
                     arity: 2,
                     args: fields![action.clone()],
                 };
@@ -20968,11 +20976,11 @@ fn freeze_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
             field_names,
             ..
         } => FrozenVal::Data {
-            type_name: type_name.clone(),
-            ctor_name: ctor_name.clone(),
-            type_module: type_module.clone(),
+            type_name: type_name.to_string(),
+            ctor_name: ctor_name.to_string(),
+            type_module: type_module.map(|name| name.to_string()),
             fields: freezer.fields(fields),
-            field_names: field_names.clone(),
+            field_names: field_names.as_deref().cloned(),
         },
         RuntimeVal::PartialFn {
             fn_def,
@@ -21000,20 +21008,20 @@ fn freeze_val(val: &RuntimeVal, freezer: &mut Freezer) -> FrozenVal {
             field_names,
             args,
         } => FrozenVal::PartialCtor {
-            type_name: type_name.clone(),
-            ctor_name: ctor_name.clone(),
-            type_module: type_module.clone(),
+            type_name: type_name.to_string(),
+            ctor_name: ctor_name.to_string(),
+            type_module: type_module.map(|name| name.to_string()),
             arity: *arity,
-            field_names: field_names.clone(),
+            field_names: field_names.as_deref().cloned(),
             args: freezer.hidden(|f| f.fields(args)),
         },
         RuntimeVal::PartialClassMethod { name, arity, args } => FrozenVal::PartialClassMethod {
-            name: name.clone(),
+            name: name.to_string(),
             arity: *arity,
             args: freezer.hidden(|f| f.fields(args)),
         },
         RuntimeVal::BuiltinFn { name, arity, args } => FrozenVal::BuiltinFn {
-            name: name.clone(),
+            name: name.to_string(),
             arity: *arity,
             args: freezer.hidden(|f| f.fields(args)),
         },
@@ -21339,11 +21347,11 @@ fn thaw_val<'a>(val: &'a FrozenVal, thawer: &mut Thawer<'a, '_>) -> RuntimeVal {
             fields,
             field_names,
         } => RuntimeVal::Data {
-            type_name: type_name.clone(),
-            ctor_name: ctor_name.clone(),
-            type_module: type_module.clone(),
+            type_name: Name::from(type_name),
+            ctor_name: Name::from(ctor_name),
+            type_module: type_module.as_deref().map(Name::from),
             fields: thawer.fields(fields),
-            field_names: field_names.clone(),
+            field_names: field_names.clone().map(Rc::new),
             test_registration: None,
         },
         FrozenVal::PartialFn {
@@ -21392,20 +21400,20 @@ fn thaw_val<'a>(val: &'a FrozenVal, thawer: &mut Thawer<'a, '_>) -> RuntimeVal {
             field_names,
             args,
         } => RuntimeVal::PartialCtor {
-            type_name: type_name.clone(),
-            ctor_name: ctor_name.clone(),
-            type_module: type_module.clone(),
+            type_name: Name::from(type_name),
+            ctor_name: Name::from(ctor_name),
+            type_module: type_module.as_deref().map(Name::from),
             arity: *arity,
-            field_names: field_names.clone(),
+            field_names: field_names.clone().map(Rc::new),
             args: thawer.fields(args),
         },
         FrozenVal::PartialClassMethod { name, arity, args } => RuntimeVal::PartialClassMethod {
-            name: name.clone(),
+            name: Name::from(name),
             arity: *arity,
             args: thawer.fields(args),
         },
         FrozenVal::BuiltinFn { name, arity, args } => RuntimeVal::BuiltinFn {
-            name: name.clone(),
+            name: Name::from(name),
             arity: *arity,
             args: thawer.fields(args),
         },
@@ -21550,8 +21558,8 @@ fn register_std_effect_ops(op_to_effect: &mut BTreeMap<String, Vec<String>>) {
 
 fn make_left(val: RuntimeVal) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "Either".to_owned(),
-        ctor_name: "Left".to_owned(),
+        type_name: Name::of(&"Either"),
+        ctor_name: Name::of(&"Left"),
         type_module: None,
         fields: fields![val],
         field_names: None,
@@ -21561,8 +21569,8 @@ fn make_left(val: RuntimeVal) -> RuntimeVal {
 
 fn make_right(val: RuntimeVal) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: "Either".to_owned(),
-        ctor_name: "Right".to_owned(),
+        type_name: Name::of(&"Either"),
+        ctor_name: Name::of(&"Right"),
         type_module: None,
         fields: fields![val],
         field_names: None,
@@ -21642,8 +21650,8 @@ fn unpack_vec_elems(val: &RuntimeVal) -> EvalRes<Vec<RuntimeVal>> {
 
 fn pack_vec_elems(elems: Vec<RuntimeVal>) -> RuntimeVal {
     let mut acc = RuntimeVal::Data {
-        type_name: "Vec".to_owned(),
-        ctor_name: "Nil".to_owned(),
+        type_name: Name::of(&"Vec"),
+        ctor_name: Name::of(&"Nil"),
         type_module: None,
         fields: Fields::default(),
         field_names: None,
@@ -21651,8 +21659,8 @@ fn pack_vec_elems(elems: Vec<RuntimeVal>) -> RuntimeVal {
     };
     for elem in elems.into_iter().rev() {
         acc = RuntimeVal::Data {
-            type_name: "Vec".to_owned(),
-            ctor_name: "Cons".to_owned(),
+            type_name: Name::of(&"Vec"),
+            ctor_name: Name::of(&"Cons"),
             type_module: None,
             fields: fields![elem, acc],
             field_names: None,
@@ -21684,8 +21692,8 @@ fn build_fin_in_bound(bound: i64, val: i64) -> RuntimeVal {
         return make_nothing();
     }
     let mut acc = RuntimeVal::Data {
-        type_name: "Fin".to_owned(),
-        ctor_name: "FZ".to_owned(),
+        type_name: Name::of(&"Fin"),
+        ctor_name: Name::of(&"FZ"),
         type_module: None,
         fields: Fields::default(),
         field_names: None,
@@ -21693,8 +21701,8 @@ fn build_fin_in_bound(bound: i64, val: i64) -> RuntimeVal {
     };
     for _ in 0..val {
         acc = RuntimeVal::Data {
-            type_name: "Fin".to_owned(),
-            ctor_name: "FS".to_owned(),
+            type_name: Name::of(&"Fin"),
+            ctor_name: Name::of(&"FS"),
             type_module: None,
             fields: fields![acc],
             field_names: None,

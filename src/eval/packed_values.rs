@@ -1,5 +1,6 @@
 use std::rc::Rc;
 
+use super::name::Name;
 use super::{
     RuntimeVal, list_cell_to_vec, make_just, make_nothing, make_ordering, vec_to_list_val,
 };
@@ -69,8 +70,8 @@ impl PackedValue for RuntimeVal {
 
     fn from_data(type_name: &str, ctor_name: &str, _tag: u32, fields: Vec<Self>) -> Self {
         Self::Data {
-            type_name: type_name.to_owned(),
-            ctor_name: ctor_name.to_owned(),
+            type_name: Name::from(type_name),
+            ctor_name: Name::from(ctor_name),
             type_module: None,
             fields: fields.into(),
             field_names: None,

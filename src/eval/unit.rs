@@ -349,9 +349,11 @@ impl Program {
                 }
                 for ctor in data_ctor_defs(name, params, ctors, key) {
                     if is_public(vis) {
-                        exported.ctors.insert(ctor.ctor_name.clone(), ctor.clone());
+                        exported
+                            .ctors
+                            .insert(ctor.ctor_name.to_string(), ctor.clone());
                     }
-                    own.ctors.insert(ctor.ctor_name.clone(), ctor);
+                    own.ctors.insert(ctor.ctor_name.to_string(), ctor);
                 }
             }
             Decl::Class {
