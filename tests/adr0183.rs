@@ -163,9 +163,8 @@ const NAMES: &[&str] = &[
 
 const LIMIT: u64 = 100_000;
 
-/// The outcomes that 9a51fd4, whose evaluator is that of 03351bf, gives at every step limit before
-/// this ADR. A line
-/// has the name of the function, the first and the last limit, and their outcome.
+/// The outcomes that 9a51fd4, whose evaluator is that of 03351bf, gives at every step limit. A
+/// line has the name of the function, the first and the last limit, and their outcome.
 const RECORDED: &str = include_str!("fixtures/adr0183/outcomes.tsv");
 
 fn recorded() -> impl Iterator<Item = (&'static str, u64, u64, &'static str)> {
