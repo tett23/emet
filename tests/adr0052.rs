@@ -150,8 +150,16 @@ main = (
             Value::Tuple(vec![int(1), int(23)])
         ])
     );
-    let missing_effect = source.replace("Unit -> <Tick>", "Unit ->");
-    let errors = check(&missing_effect).resolve();
+    let inferred_effect = source.replace("Unit -> <Tick>", "Unit ->");
+    let inferred = check(&inferred_effect);
+    assert!(!inferred.has_errors(false), "{:?}", inferred.resolve());
+    assert_eq!(
+        evaluate(&inferred_effect).unwrap(),
+        evaluate(source).unwrap()
+    );
+
+    let explicit_pure = source.replace("Unit -> <Tick>", "Unit -> <>");
+    let errors = check(&explicit_pure).resolve();
     assert!(
         errors
             .iter()

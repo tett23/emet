@@ -142,7 +142,8 @@ fn collect_handlers(expr: &FrontendExpr, out: &mut Vec<(String, HandlerKind)>) {
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => {}
     }
 }
 
@@ -215,7 +216,8 @@ fn expr_has_closure(expr: &FrontendExpr) -> bool {
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => false,
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => false,
     }
 }
 
@@ -266,6 +268,7 @@ main = handle (
         .expect("main func");
     assert!(matches!(main_fn.body, CoreExpr::Handle { .. }));
     let _dummy = CoreHandler {
+        effect_match: None,
         effect: None,
         op: "ask".to_owned(),
         params: Vec::new(),

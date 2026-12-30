@@ -552,12 +552,14 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                 }),
                 body: Box::new(FrontendExpr::Handle {
                     body: Box::new(FrontendExpr::Perform {
+                        effect_key: None,
                         eff: Some("State".to_owned()),
                         op: "get".to_owned(),
                         args: vec![FrontendExpr::UnitLit],
                     }),
                     handlers: vec![
                         FrontendHandler {
+                            effect_match: None,
                             op: "get".to_owned(),
                             params: vec!["k".to_owned()],
                             kind: HandlerKind::TailResumptive,
@@ -567,6 +569,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                             })),
                         },
                         FrontendHandler {
+                            effect_match: None,
                             op: "abort".to_owned(),
                             params: Vec::new(),
                             kind: HandlerKind::Abortive,
@@ -576,6 +579,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
                             },
                         },
                         FrontendHandler {
+                            effect_match: None,
                             op: "yield".to_owned(),
                             params: vec!["y".to_owned()],
                             kind: HandlerKind::GeneralCont,
@@ -591,6 +595,7 @@ fn adr0016_a1_all_23_frontend_expr_roundtrip_and_explain_one_to_one() {
             },
         }],
         default: Some(Box::new(FrontendExpr::Perform {
+            effect_key: None,
             eff: None,
             op: "fail".to_owned(),
             args: Vec::new(),

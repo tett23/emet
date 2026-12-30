@@ -398,6 +398,9 @@ impl LowerCtx {
         scope
             .current_copies
             .insert(lifted.to_owned(), name.to_owned());
+        if let Some(vars) = self.fn_effect_vars.get(lifted).cloned() {
+            self.fn_effect_vars.insert(name.to_owned(), vars);
+        }
         let mut func = lower_function(self, name, false, None, &body.eqs, &scope, bag).ok()?;
         func.params.splice(0..0, body.captures.iter().cloned());
         Some(func)

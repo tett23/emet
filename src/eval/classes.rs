@@ -368,6 +368,21 @@ impl ClassRuntime {
         evidence
     }
 
+    pub(super) fn effect_type(&self, ty: &crate::typesys::Ty) -> TypeId {
+        self.types.borrow_mut().intern(ty)
+    }
+
+    pub(super) fn resolve_effect_type(
+        &self,
+        ty: TypeId,
+        evidence: Option<&Rc<Evidence>>,
+    ) -> TypeId {
+        match evidence {
+            Some(evidence) => self.types.borrow_mut().substitute(ty, evidence),
+            None => ty,
+        }
+    }
+
     /// The fixed-width integer type that `evidence` gives the type variable `var`.
     pub(super) fn type_name(&self, var: &str, evidence: &Evidence) -> Option<String> {
         let types = self.types.borrow();

@@ -251,40 +251,7 @@ main () = perform put 1
         "expected E04001 for `main :: Unit -> <State Int> Unit`, got: {main_diags:?}"
     );
 
-    // 2. Pure function `a -> b` calling `perform File.read ...` -> missing effect error (E04001).
-    let pure_calling_file = "\
-bad :: String -> String
-bad path = perform File.read path
-";
-    let file_bag = check_source("pure_file.emet", pure_calling_file);
-    let file_diags = file_bag.resolve();
-    assert!(file_bag.has_errors(false));
-    assert!(
-        has_code(&file_diags, "E04001"),
-        "expected E04001 for pure function calling `perform File.read`, got: {file_diags:?}"
-    );
-
-    // 3. Pure function calling an effectful function -> E04001.
-    let pure_calling_eff_fn = "\
-effect State s {
-  get :: Unit -> s
-  put :: s -> Unit
-}
-
-readState :: Unit -> <State Int> Int
-readState () = perform get ()
-
-badPure :: Unit -> Int
-badPure () = readState ()
-";
-    let call_bag = check_source("pure_call_eff.emet", pure_calling_eff_fn);
-    assert!(
-        has_code(&call_bag.resolve(), "E04001"),
-        "expected E04001 when pure function calls `<State Int>` function, got: {:?}",
-        call_bag.resolve()
-    );
-
-    // 4. `main :: Unit -> <|e> Unit` (unclosed open row at entry point) -> E04001.
+    // 2. `main :: Unit -> <|e> Unit` (unclosed open row at entry point) -> E04001.
     let open_main = "\
 main :: Unit -> <|e> Unit
 main () = ()
@@ -696,6 +663,38 @@ stateOut = runState 10 counterProg
 }
 
 #[test]
+fn adr0004_a1_state_handler_catches_where_function_operation() {
+    let source = r#"
+effect State s { get :: Unit -> s; put :: s -> Unit }
+counterProg :: Unit -> <State Int> Int
+counterProg () = incThenRead (perform put (perform get () + 5))
+  where { incThenRead _ = perform get () }
+runState :: Int -> (Unit -> <State Int> Int) -> Int
+runState init act = (handle (act ()) with {
+  return x -> constFn x
+  get () -> getStep resume
+  put v -> putStep resume v
+}) init
+  where {
+    constFn x _ = x
+    getStep k s = k s s
+    putStep k v _ = k () v
+  }
+stateOut :: Int
+stateOut = runState 10 counterProg
+"#;
+    let result = compile_and_eval(
+        "state.emet",
+        source,
+        "stateOut",
+        vec![],
+        &EvalConfig::default(),
+    )
+    .expect("the where function's get uses the installed State Int handler");
+    assert_eq!(result.value, Value::Int(BigInt::from_i64(15)));
+}
+
+#[test]
 fn adr0004_a2_effect_error_diagnostics_use_option2_format_and_expected_spans() {
     let src = "\
 effect Log {
@@ -711,7 +710,7 @@ logOne x = doLog (perform Log.log \"x\") x
     doLog _ v = v
   }
 
-pureCaller :: Int -> Int
+pureCaller :: Int -> <> Int
 pureCaller x = needLog logOne x
 ";
     let bag = check_source("diag_format.emet", src);

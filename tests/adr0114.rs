@@ -235,7 +235,8 @@ fn collect_builtin_calls_in_expr(expr: &FrontendExpr, out: &mut Vec<String>) {
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => {}
     }
 }
 

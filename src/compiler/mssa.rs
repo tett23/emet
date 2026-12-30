@@ -933,7 +933,7 @@ fn lower_val(
                 "unhandled effect operation `{op}` is not supported by the built-in Wasm backend; use `--emit mcore-ir` or `--mimoid`"
             ),
         ))),
-        CoreExpr::Handle { .. } | CoreExpr::Resume(_) => {
+        CoreExpr::Handle { .. } | CoreExpr::Resume(_) | CoreExpr::MakeEffectWitness { .. } => {
             Err(DiagnosticBag::new().with(Diagnostic::error(
                 DiagnosticCode::from_static("E04001"),
                 Span::new("<mssa>", 1, 1, ByteRange::new(0, 0)),

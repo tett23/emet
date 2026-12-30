@@ -1,6 +1,6 @@
 # ADR 0161: エフェクトハンドラの変換を mimoid に任せ、操作をエフェクトの名前で見分ける
 
-Status: accepted
+Status: superseded [{"part":"操作の名前にエフェクトの名前を付ける","by":["docs/adr/0181-infer-and-check-propagated-effects.md"],"kind":"supplement","note":"操作名に加え、型引数とリテラル引数を含むエフェクトの同一性を別に伝える"}]
 
 ## 文脈
 

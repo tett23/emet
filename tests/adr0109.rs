@@ -3,11 +3,12 @@ use std::collections::BTreeSet;
 use emet::compiler::BuildConfig;
 use emet::compiler::mcore_ir::{
     FrontendCoreModule, FrontendExpr, FrontendFunc, FrontendInlineHint, FrontendPrimOp,
-    FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_CAFS_V2, MCORE_BIN_FLAG_EXT_V2,
-    MCORE_BIN_FLAG_HOST_CALL_V2, MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2,
-    MCORE_BIN_FLAG_LETREC, MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_ORIGINS_V2,
-    MCORE_BIN_FLAG_UNIQUE_V2, MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION,
-    MCORE_IR_SCHEMA_VERSION_V2, compile_source_to_mcore_ir,
+    FrontendValType, MCORE_BIN_FLAG_BIGINT_LITS, MCORE_BIN_FLAG_CAFS_V2,
+    MCORE_BIN_FLAG_EFFECT_KEYS_V2, MCORE_BIN_FLAG_EXT_V2, MCORE_BIN_FLAG_HOST_CALL_V2,
+    MCORE_BIN_FLAG_HOST_EFFECTS, MCORE_BIN_FLAG_INLINE_HINT_V2, MCORE_BIN_FLAG_LETREC,
+    MCORE_BIN_FLAG_MUT_EXC_V2, MCORE_BIN_FLAG_ORIGINS_V2, MCORE_BIN_FLAG_UNIQUE_V2,
+    MCORE_BIN_KNOWN_FLAGS_V2, MCORE_BIN_MAGIC, MCORE_IR_SCHEMA_VERSION, MCORE_IR_SCHEMA_VERSION_V2,
+    compile_source_to_mcore_ir,
 };
 use emet::diagnostic::DiagnosticCode;
 
@@ -64,9 +65,10 @@ fn adr0109_i1_v2_flags_0x007f_unique_params_and_inline_hint_roundtrip_and_reject
             | MCORE_BIN_FLAG_HOST_CALL_V2
             | MCORE_BIN_FLAG_ORIGINS_V2
             | MCORE_BIN_FLAG_CAFS_V2
+            | MCORE_BIN_FLAG_EFFECT_KEYS_V2
     );
     // Emet ADR 0135 adds the origins (0x0100) and CAF (0x0200) tables.
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x03FF);
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x07FF);
 
     // 1. unique_params = {0} and inline_hint = Always encode with flags = 0x0060 and roundtrip.
     let mut unique = BTreeSet::new();
@@ -113,11 +115,11 @@ fn adr0109_i1_v2_flags_0x007f_unique_params_and_inline_hint_roundtrip_and_reject
         assert_eq!(dec, mh);
     }
 
-    // 2. Unknown v2 flag 0x0400 rejected with E09004.
+    // 2. Unknown v2 flag 0x0800 rejected with E09004.
     let mut bad_flag = bytes.clone();
     bad_flag[6] = 0x00;
-    bad_flag[7] = 0x04;
-    let err_flag = FrontendCoreModule::from_binary_bytes(&bad_flag).expect_err("reject 0x0400");
+    bad_flag[7] = 0x08;
+    let err_flag = FrontendCoreModule::from_binary_bytes(&bad_flag).expect_err("reject 0x0800");
     assert!(has_diag_code(&err_flag, "E09004"));
 
     // 3. Invalid inline_hint tag 4 rejected with E09006.

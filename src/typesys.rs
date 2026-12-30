@@ -1579,6 +1579,15 @@ pub(crate) type ClassSite = BTreeMap<String, &'static str>;
 /// Class evidence the type checker resolved for lowering (Emet ADR 0054).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ResolvedClassSites {
+    /// Resolved effect types at perform expressions and handler operation clauses.
+    pub(crate) effect_labels: BTreeMap<ByteRange, Ty>,
+    /// Handler clauses whose effect declaration has no type parameters and can match a
+    /// permitted literal-labelled request (Emet ADR 0064, 0069).
+    pub(crate) effect_wide_handlers: BTreeSet<ByteRange>,
+    /// Generalized type variables used by a top-level function's resolved effect rows.
+    pub(crate) function_effect_vars: BTreeMap<String, Vec<String>>,
+    /// Inferred effect variables of each generalized `where` function.
+    pub(crate) local_effect_vars: BTreeMap<String, Vec<String>>,
     /// Method references whose standard instances are known concretely.
     pub(crate) concrete: BTreeMap<ByteRange, ClassSite>,
     /// Method references: the classes, by the [`declared_name`] unless they are of the
@@ -1628,7 +1637,11 @@ pub(crate) type LocalInstance = BTreeMap<String, Ty>;
 
 impl ResolvedClassSites {
     pub(crate) fn is_empty(&self) -> bool {
-        self.concrete.is_empty()
+        self.effect_labels.is_empty()
+            && self.effect_wide_handlers.is_empty()
+            && self.function_effect_vars.is_empty()
+            && self.local_effect_vars.is_empty()
+            && self.concrete.is_empty()
             && self.methods.is_empty()
             && self.calls.is_empty()
             && self.eager_args.is_empty()
@@ -1640,6 +1653,10 @@ impl ResolvedClassSites {
 
     /// Adds the references that `other` has.
     pub(crate) fn extend(&mut self, other: Self) {
+        self.effect_labels.extend(other.effect_labels);
+        self.effect_wide_handlers.extend(other.effect_wide_handlers);
+        self.function_effect_vars.extend(other.function_effect_vars);
+        self.local_effect_vars.extend(other.local_effect_vars);
         self.concrete.extend(other.concrete);
         self.methods.extend(other.methods);
         self.calls.extend(other.calls);
@@ -7338,6 +7355,7 @@ struct TypeEngine<'a> {
     resume_ty: Option<Ty>,
     locally_handled_effects: BTreeSet<String>,
     effect_sites: Vec<(ByteRange, EffRow, BTreeSet<String>)>,
+    pending_effect_labels: Vec<(ByteRange, Ty)>,
     all_handled_effects: BTreeSet<String>,
     /// Dependent parameters in effect at the effect site being compared (ADR 0069).
     effect_dep_labels: BTreeSet<String>,
@@ -7499,6 +7517,7 @@ impl<'a> TypeEngine<'a> {
             resume_ty: None,
             locally_handled_effects: BTreeSet::new(),
             effect_sites: Vec::new(),
+            pending_effect_labels: Vec::new(),
             all_handled_effects: BTreeSet::new(),
             effect_dep_labels: BTreeSet::new(),
             fresh_dep_labels: BTreeSet::new(),
@@ -8478,7 +8497,7 @@ impl<'a> TypeEngine<'a> {
             c.args.iter().for_each(|a| collect_free_vars(a, &mut vars));
             vars.iter().any(|v| v.starts_with(GENERALIZED))
         });
-        if self.env.resolved_class_sites.is_some() && !scheme.constraints.is_empty() && !is_local {
+        if self.env.resolved_class_sites.is_some() && !map.is_empty() && !is_local {
             self.pending_calls.push((span, map.clone()));
         }
         let inst = subst_ty_kinds(&subst_ty_with_rows(&scheme.ty, &map, &row_map), &kmap);
@@ -8526,6 +8545,28 @@ impl<'a> TypeEngine<'a> {
                 .entry(*meta)
                 .or_insert_with(|| format!("{id}/{var}"));
             names.insert(var, shared.clone());
+        }
+        let mut effect_metas = BTreeSet::new();
+        let mut current = ty;
+        loop {
+            let (row, next) = match current {
+                Ty::Fun { effect, ret, .. } => (effect, ret.as_ref()),
+                Ty::Eff(row, inner) => (row, inner.as_ref()),
+                _ => break,
+            };
+            for effect in &row.effects {
+                self.collect_metas(effect, &mut effect_metas);
+            }
+            current = next;
+        }
+        let effect_vars: Vec<String> = effect_metas
+            .difference(env_metas)
+            .filter_map(|meta| self.named_metas.get(meta).cloned())
+            .collect();
+        if !effect_vars.is_empty() {
+            self.resolved_class_sites
+                .local_effect_vars
+                .insert(id.to_owned(), effect_vars);
         }
         self.generalized_locals.insert(name.to_owned(), names);
     }
@@ -11539,9 +11580,12 @@ impl<'a> TypeEngine<'a> {
             _ => eff_ty,
         };
         let needed = EffRow {
-            effects: vec![eff_ty],
+            effects: vec![eff_ty.clone()],
             tail: RowTail::Closed,
         };
+        if self.env.resolved_class_sites.is_some() {
+            self.pending_effect_labels.push((span, eff_ty));
+        }
         self.record_effect_site(span, &needed);
         if let Err(err) = self.unify_effect_site(scope, &needed, ambient, assumptions, local_eqs) {
             self.emit_type_err(span, err);
@@ -11689,6 +11733,17 @@ impl<'a> TypeEngine<'a> {
                 );
                 continue;
             };
+            if self.env.resolved_class_sites.is_some() {
+                if let Some(params) = handled_params.get(&eff_name) {
+                    self.pending_effect_labels
+                        .push((oc.span, build_app_ty(&eff_name, params)));
+                }
+                if op_info.effect_params.is_empty() {
+                    self.resolved_class_sites
+                        .effect_wide_handlers
+                        .insert(oc.span);
+                }
+            }
             let mut map = BTreeMap::new();
             if let Some(p_tys) = handled_params.get(&eff_name) {
                 for (pname, pty) in op_info.effect_params.iter().zip(p_tys.iter()) {
@@ -12865,11 +12920,18 @@ impl<'a> TypeEngine<'a> {
             }
         }
 
+        let named_call_metas: BTreeMap<usize, Ty> = self
+            .named_metas
+            .iter()
+            .map(|(id, name)| (*id, Ty::Var(name.clone())))
+            .collect();
         for (span, vars) in std::mem::take(&mut self.pending_calls) {
             let resolved: BTreeMap<String, Ty> = vars
                 .iter()
                 .map(|(var, ty)| {
                     let ty = self.resolve(ty);
+                    let ty =
+                        replace_metas_with_vars_and_rows(&ty, &named_call_metas, &BTreeMap::new());
                     (
                         var.clone(),
                         with_declared_names(&ty, &self.env.type_modules),
@@ -16319,6 +16381,95 @@ fn check_module_with_env_repl_allowed_and_profile(
         }
     }
 
+    // Resolve omitted body rows before checking callers. Revisit groups until effects
+    // passed through forward references and recursive calls reach a fixed point.
+    let mut inferred_groups = Vec::new();
+    let mut decl_index = 0;
+    while decl_index < module.decls.len() {
+        if let Decl::FunEq(eq) = &module.decls[decl_index].node {
+            let start = decl_index;
+            let name = eq.name.clone();
+            while decl_index < module.decls.len()
+                && matches!(&module.decls[decl_index].node, Decl::FunEq(next) if next.name == name)
+            {
+                decl_index += 1;
+            }
+            if top_sig_exprs
+                .get(&name)
+                .is_some_and(|(ty, _)| body_row_is_omitted(ty, eq.params.len()))
+            {
+                inferred_groups.push((name, start, decl_index, eq.params.len()));
+            }
+        } else {
+            decl_index += 1;
+        }
+    }
+    let inferred_by_name: BTreeMap<_, _> = inferred_groups
+        .iter()
+        .map(|group| (group.0.clone(), group))
+        .collect();
+    let names: Vec<_> = inferred_by_name.keys().cloned().collect();
+    let mut edges = BTreeMap::new();
+    for (name, start, end, _) in &inferred_groups {
+        let mut refs = BTreeSet::new();
+        for decl in &module.decls[*start..*end] {
+            if let Decl::FunEq(eq) = &decl.node {
+                collect_function_refs_in_body(&eq.body, &mut refs);
+                for clause in &eq.where_clauses {
+                    for item in &clause.node {
+                        if let WhereItem::Eq(local) = &item.node {
+                            collect_function_refs_in_body(&local.body, &mut refs);
+                        }
+                    }
+                }
+            }
+        }
+        refs.retain(|reference| inferred_by_name.contains_key(reference));
+        edges.insert(name.clone(), refs);
+    }
+    for component in strongly_connected(&names, &edges) {
+        for _ in 0..=component.len() {
+            let mut changed = false;
+            for name in &component {
+                let (_, start, end, arity) = inferred_by_name[name];
+                let Some(scheme) = env.top_sigs.get(name).cloned() else {
+                    continue;
+                };
+                let group: Vec<_> = module.decls[*start..*end]
+                    .iter()
+                    .filter_map(|decl| match &decl.node {
+                        Decl::FunEq(eq) => Some((eq, decl.span)),
+                        _ => None,
+                    })
+                    .collect();
+                let mut probe_diagnostics = DiagnosticBag::new();
+                let output = check_fun_group_with_ambient_and_allowed(
+                    file,
+                    source,
+                    &group,
+                    Some(&scheme),
+                    env,
+                    &mut probe_diagnostics,
+                    None,
+                    true,
+                    None,
+                );
+                if let Some(row) = output.inferred_body_row {
+                    let updated = with_body_row(scheme.ty.clone(), *arity, row);
+                    if updated != scheme.ty {
+                        let mut scheme = scheme;
+                        scheme.ty = updated;
+                        env.top_sigs.insert(name.clone(), scheme);
+                        changed = true;
+                    }
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+    }
+
     let mut all_case_scrutinees = BTreeMap::new();
     let mut fn_param_refinements: BTreeMap<String, Vec<Pred>> = BTreeMap::new();
     let mut repl_expr_type: Option<String> = None;
@@ -16392,6 +16543,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                         &mut *bag
                     },
                     None,
+                    false,
                     allowed_effects,
                 );
                 env.method_haskell_vars = None;
@@ -16440,6 +16592,7 @@ fn check_module_with_env_repl_allowed_and_profile(
             env,
             bag,
             None,
+            false,
             allowed_effects,
         );
         all_case_scrutinees.extend(fun_out.case_scrutinees);
@@ -16547,6 +16700,10 @@ fn check_module_with_env_repl_allowed_and_profile(
                 } else {
                     None
                 };
+                let infer_body_row = sig.is_some()
+                    && top_sig_exprs
+                        .get(&fn_name)
+                        .is_some_and(|(ty, _)| body_row_is_omitted(ty, first_arity));
 
                 let fun_out = check_fun_group_with_ambient_and_allowed(
                     file,
@@ -16556,6 +16713,7 @@ fn check_module_with_env_repl_allowed_and_profile(
                     env,
                     bag,
                     ambient_override,
+                    infer_body_row,
                     allowed_effects,
                 );
                 if is_repl_wrapper {
@@ -16570,6 +16728,11 @@ fn check_module_with_env_repl_allowed_and_profile(
                     top_level_schemes
                         .entry(fn_name.clone())
                         .or_insert(inferred_sc);
+                }
+                if let (Some(row), Some(mut resolved)) = (fun_out.inferred_body_row, sig) {
+                    resolved.ty = with_body_row(resolved.ty, first_arity, row);
+                    env.top_sigs.insert(fn_name.clone(), resolved.clone());
+                    top_level_schemes.insert(fn_name.clone(), resolved);
                 }
                 if !fun_out.param_preds.is_empty() {
                     fn_param_refinements.insert(fn_name, fun_out.param_preds);
@@ -16686,6 +16849,65 @@ fn check_module_with_env_repl_allowed_and_profile(
         })
         .collect();
 
+    if let Some(sites) = env.resolved_class_sites.as_mut() {
+        fn collect_effect_vars(
+            ty: &Ty,
+            bound_values: &BTreeSet<String>,
+            out: &mut BTreeSet<String>,
+        ) {
+            match ty {
+                Ty::Fun {
+                    param_name,
+                    param,
+                    effect,
+                    ret,
+                    ..
+                } => {
+                    collect_effect_vars(param, bound_values, out);
+                    let mut inner_bound = bound_values.clone();
+                    if let Some(name) = param_name {
+                        inner_bound.insert(name.clone());
+                    }
+                    for label in &effect.effects {
+                        let mut vars = BTreeSet::new();
+                        collect_free_vars(label, &mut vars);
+                        out.extend(vars.difference(&inner_bound).cloned());
+                    }
+                    collect_effect_vars(ret, &inner_bound, out);
+                }
+                Ty::Eff(effect, inner) => {
+                    for label in &effect.effects {
+                        let mut vars = BTreeSet::new();
+                        collect_free_vars(label, &mut vars);
+                        out.extend(vars.difference(bound_values).cloned());
+                    }
+                    collect_effect_vars(inner, bound_values, out);
+                }
+                Ty::App(f, a) => {
+                    collect_effect_vars(f, bound_values, out);
+                    collect_effect_vars(a, bound_values, out);
+                }
+                Ty::List(a)
+                | Ty::Maybe(a)
+                | Ty::Lazy(a)
+                | Ty::Refined { base: a, .. }
+                | Ty::Forall { body: a, .. } => collect_effect_vars(a, bound_values, out),
+                Ty::Tuple(xs) => {
+                    for x in xs {
+                        collect_effect_vars(x, bound_values, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for (name, scheme) in &top_level_schemes {
+            let mut vars = BTreeSet::new();
+            collect_effect_vars(&scheme.ty, &BTreeSet::new(), &mut vars);
+            sites
+                .function_effect_vars
+                .insert(name.clone(), vars.into_iter().collect());
+        }
+    }
     for scheme in top_level_schemes.values_mut() {
         env.show_haskell_names(&mut scheme.ty);
         for arg in scheme.constraints.iter_mut().flat_map(|c| &mut c.args) {
@@ -16723,6 +16945,248 @@ struct FunGroupCheckOutput {
     local_types: BTreeMap<ByteRange, (String, Ty)>,
     inferred_scheme: Option<Scheme>,
     inferred_ret: Option<String>,
+    inferred_body_row: Option<EffRow>,
+}
+
+fn collect_function_refs_in_body(body: &EqBody, refs: &mut BTreeSet<String>) {
+    match body {
+        EqBody::Simple(expr) => collect_function_refs_in_expr(&expr.node, refs),
+        EqBody::Guarded(branches) => {
+            for branch in branches {
+                if let crate::syntax::GuardCond::Expr(cond) = &branch.node.cond.node {
+                    collect_function_refs_in_expr(&cond.node, refs);
+                }
+                collect_function_refs_in_expr(&branch.node.body.node, refs);
+            }
+        }
+        EqBody::With {
+            scrutinee,
+            branches,
+        } => {
+            collect_function_refs_in_expr(&scrutinee.node, refs);
+            for branch in branches {
+                collect_function_refs_in_body(&branch.node.body, refs);
+            }
+        }
+    }
+}
+
+fn collect_function_refs_in_expr(expr: &Expr, refs: &mut BTreeSet<String>) {
+    match expr {
+        Expr::Var(name) => {
+            refs.insert(name.clone());
+        }
+        Expr::Tuple(items) | Expr::List(items) => {
+            for item in items {
+                collect_function_refs_in_expr(&item.node, refs);
+            }
+        }
+        Expr::Record { fields, .. } | Expr::AnonRecord { fields } => {
+            for (_, value) in fields {
+                collect_function_refs_in_expr(&value.node, refs);
+            }
+        }
+        Expr::RecordUpdate { base, ops } => {
+            collect_function_refs_in_expr(&base.node, refs);
+            for op in ops {
+                collect_function_refs_in_expr(&op.value.node, refs);
+            }
+        }
+        Expr::FieldAccess { target, .. } | Expr::Neg(target) | Expr::Lazy(target) => {
+            collect_function_refs_in_expr(&target.node, refs);
+        }
+        Expr::App(fun, arg) => {
+            collect_function_refs_in_expr(&fun.node, refs);
+            collect_function_refs_in_expr(&arg.node, refs);
+        }
+        Expr::BinOp { lhs, rhs, .. } => {
+            collect_function_refs_in_expr(&lhs.node, refs);
+            collect_function_refs_in_expr(&rhs.node, refs);
+        }
+        Expr::Ternary {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_function_refs_in_expr(&cond.node, refs);
+            collect_function_refs_in_expr(&then_br.node, refs);
+            collect_function_refs_in_expr(&else_br.node, refs);
+        }
+        Expr::Case {
+            scrutinee,
+            branches,
+        } => {
+            collect_function_refs_in_expr(&scrutinee.node, refs);
+            for branch in branches {
+                collect_function_refs_in_body(&branch.node.body, refs);
+            }
+        }
+        Expr::Assume { cond, body } => {
+            collect_function_refs_in_expr(&cond.node, refs);
+            collect_function_refs_in_expr(&body.node, refs);
+        }
+        Expr::Perform { args, .. } => {
+            for arg in args {
+                collect_function_refs_in_expr(&arg.node, refs);
+            }
+        }
+        Expr::Handle {
+            body,
+            return_clauses,
+            op_clauses,
+        } => {
+            collect_function_refs_in_expr(&body.node, refs);
+            for clause in return_clauses {
+                collect_function_refs_in_expr(&clause.node.body.node, refs);
+            }
+            for clause in op_clauses {
+                collect_function_refs_in_expr(&clause.node.body.node, refs);
+            }
+        }
+        Expr::Lambda { body, .. } => collect_function_refs_in_expr(&body.node, refs),
+        Expr::Qualified(path) => {
+            if let Some(name) = path.last() {
+                refs.insert(name.clone());
+            }
+        }
+        Expr::Con(_)
+        | Expr::Unit
+        | Expr::Nat(_)
+        | Expr::Rat(_)
+        | Expr::Char(_)
+        | Expr::String(_)
+        | Expr::Symbol(_)
+        | Expr::Resume => {}
+    }
+}
+
+/// Only the arrow that executes a function's equations may infer an omitted row.
+fn body_row_is_omitted(ty: &TypeExpr, arity: usize) -> bool {
+    let mut current = strip_prenex_foralls(ty);
+    while let TypeExpr::Constrained { ty, .. } = current {
+        current = strip_prenex_foralls(&ty.node);
+    }
+    if arity == 0 {
+        return !matches!(current, TypeExpr::EffectAnnotated { .. });
+    }
+    for index in 0..arity {
+        match current {
+            TypeExpr::Fun { effect, ret, .. } | TypeExpr::DepFun { effect, ret, .. } => {
+                if index + 1 == arity {
+                    return effect.is_none()
+                        && !matches!(ret.node, TypeExpr::EffectAnnotated { .. });
+                }
+                current = &ret.node;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn with_body_row(ty: Ty, arity: usize, row: EffRow) -> Ty {
+    if arity == 0 {
+        let value = match ty {
+            Ty::Eff(_, inner) => *inner,
+            value => value,
+        };
+        return if row.is_pure() {
+            value
+        } else {
+            Ty::Eff(row, Box::new(value))
+        };
+    }
+    match ty {
+        Ty::Fun {
+            multiplicity,
+            param_name,
+            param,
+            effect,
+            ret,
+        } => Ty::Fun {
+            multiplicity,
+            param_name,
+            param,
+            effect: if arity == 1 { row.clone() } else { effect },
+            ret: if arity == 1 {
+                ret
+            } else {
+                Box::new(with_body_row(*ret, arity - 1, row))
+            },
+        },
+        other => other,
+    }
+}
+
+/// Return rigid variables from a checked signature to their source names before
+/// storing the inferred row in the reusable scheme.
+fn inferred_row_as_scheme(row: EffRow) -> EffRow {
+    fn tail(value: RowTail) -> RowTail {
+        match value {
+            RowTail::Skolem { name, .. } => RowTail::Var(name),
+            other => other,
+        }
+    }
+    fn restore(value: Ty) -> Ty {
+        match value {
+            Ty::Skolem { name, .. } => Ty::Var(name),
+            Ty::App(fun, arg) => Ty::App(Box::new(restore(*fun)), Box::new(restore(*arg))),
+            Ty::Tuple(items) => Ty::Tuple(items.into_iter().map(restore).collect()),
+            Ty::List(item) => Ty::List(Box::new(restore(*item))),
+            Ty::Maybe(item) => Ty::Maybe(Box::new(restore(*item))),
+            Ty::Lazy(item) => Ty::Lazy(Box::new(restore(*item))),
+            Ty::SynApp { name, args } => Ty::SynApp {
+                name,
+                args: args.into_iter().map(restore).collect(),
+            },
+            Ty::Fun {
+                multiplicity,
+                param_name,
+                param,
+                effect,
+                ret,
+            } => Ty::Fun {
+                multiplicity,
+                param_name,
+                param: Box::new(restore(*param)),
+                effect: inferred_row_as_scheme(effect),
+                ret: Box::new(restore(*ret)),
+            },
+            Ty::Eff(effect, value) => {
+                Ty::Eff(inferred_row_as_scheme(effect), Box::new(restore(*value)))
+            }
+            Ty::Arith(op, lhs, rhs) => {
+                Ty::Arith(op, Box::new(restore(*lhs)), Box::new(restore(*rhs)))
+            }
+            Ty::Refined { var, base, pred } => Ty::Refined {
+                var,
+                base: Box::new(restore(*base)),
+                pred,
+            },
+            Ty::Forall { binders, body } => Ty::Forall {
+                binders,
+                body: Box::new(restore(*body)),
+            },
+            Ty::Lam { params, body } => Ty::Lam {
+                params,
+                body: Box::new(restore(*body)),
+            },
+            Ty::Row(row) => Ty::Row(inferred_row_as_scheme(row)),
+            Ty::RecordRow(row) => Ty::RecordRow(RecordRow {
+                fields: row
+                    .fields
+                    .into_iter()
+                    .map(|(name, ty)| (name, restore(ty)))
+                    .collect(),
+                tail: tail(row.tail),
+            }),
+            other => other,
+        }
+    }
+    EffRow {
+        effects: row.effects.into_iter().map(restore).collect(),
+        tail: tail(row.tail),
+    }
 }
 
 /// The name of the generalized type variable with the index `idx`.
@@ -16764,9 +17228,14 @@ fn check_fun_group_with_ambient_and_allowed(
     env: &TypeEnv,
     bag: &mut DiagnosticBag,
     ambient_override: Option<EffRow>,
+    infer_body_row: bool,
     allowed_effects: Option<&BTreeSet<String>>,
 ) -> FunGroupCheckOutput {
     let mut engine = TypeEngine::new(file, source, env, bag);
+    let inferred_ambient = infer_body_row.then(|| EffRow {
+        effects: Vec::new(),
+        tail: engine.fresh_row_tail_meta(),
+    });
     let function_name = group.first().map_or("", |(eq, _)| eq.name.as_str());
     let mut base_scope = ScopeEnv::new(&env.base.builtin_sigs, &env.builtin_sigs, &env.top_sigs);
 
@@ -16881,6 +17350,16 @@ fn check_fun_group_with_ambient_and_allowed(
             engine.note_local_function(function_name, wname, Some(&vars));
             ty
         });
+        let infer_local_row = expected_rigid.is_some()
+            && weq_list.first().is_some_and(|(first, _)| {
+                where_sig_exprs
+                    .get(wname)
+                    .is_some_and(|ty| body_row_is_omitted(ty, first.params.len()))
+            });
+        let local_ambient = infer_local_row.then(|| EffRow {
+            effects: Vec::new(),
+            tail: engine.fresh_row_tail_meta(),
+        });
         if let (Some(w_sig_expr), Some((first_weq, _))) =
             (where_sig_exprs.get(wname), weq_list.first())
         {
@@ -16922,7 +17401,7 @@ fn check_fun_group_with_ambient_and_allowed(
             let w_ambient = if explicit_poly {
                 engine.fresh_row_meta()
             } else {
-                w_ambient
+                local_ambient.clone().unwrap_or(w_ambient)
             };
             let mut refs = BTreeSet::new();
             let body_ty = engine.check_eq_body(
@@ -16976,6 +17455,18 @@ fn check_fun_group_with_ambient_and_allowed(
                     None => inferred_fn = Some(joins::Equations::new(weq, fn_ty)),
                 }
             }
+        }
+
+        if let (Some(row), Some(mut scheme), Some((first, _))) =
+            (local_ambient, expected_scheme, weq_list.first())
+        {
+            let row = match normalize_display_ty(&engine, &Ty::Row(row)) {
+                Ty::Row(row) => row,
+                _ => unreachable!(),
+            };
+            scheme.ty = with_body_row(scheme.ty, first.params.len(), inferred_row_as_scheme(row));
+            base_scope.insert(wname.clone(), scheme.clone());
+            where_sigs.insert(wname.clone(), scheme);
         }
 
         if let Some(equations) = inferred_fn {
@@ -17094,6 +17585,7 @@ fn check_fun_group_with_ambient_and_allowed(
         } else {
             body_ambient
         };
+        let body_ambient = inferred_ambient.clone().unwrap_or(body_ambient);
 
         // Map dependent parameter names from signature into actual pattern var names when needed
         let adjusted_ret = ret_ty.map(|r| {
@@ -17271,6 +17763,21 @@ fn check_fun_group_with_ambient_and_allowed(
         }
     }
 
+    let named_effect_metas: BTreeMap<usize, Ty> = engine
+        .named_metas
+        .iter()
+        .map(|(id, name)| (*id, Ty::Var(name.clone())))
+        .collect();
+    for (span, ty) in std::mem::take(&mut engine.pending_effect_labels) {
+        let resolved = engine.resolve(&ty);
+        let resolved =
+            replace_metas_with_vars_and_rows(&resolved, &named_effect_metas, &BTreeMap::new());
+        let resolved = normalize_display_ty(&engine, &resolved);
+        engine
+            .resolved_class_sites
+            .effect_labels
+            .insert(span, resolved);
+    }
     let recorded = std::mem::take(&mut engine.recorded_local_tys);
     let mut local_types = BTreeMap::new();
     for (span, name, raw_ty) in recorded {
@@ -17289,6 +17796,11 @@ fn check_fun_group_with_ambient_and_allowed(
     } else {
         None
     };
+    let inferred_body_row =
+        inferred_ambient.map(|row| match normalize_display_ty(&engine, &Ty::Row(row)) {
+            Ty::Row(row) => inferred_row_as_scheme(row),
+            _ => unreachable!(),
+        });
 
     // 4. Notice for unused 0-arg `where` bindings (E02109)
     for (wname, wspan) in where_zero_arg_spans {
@@ -17318,6 +17830,7 @@ fn check_fun_group_with_ambient_and_allowed(
         local_types,
         inferred_scheme,
         inferred_ret: resolved_ret_str,
+        inferred_body_row,
     }
 }
 

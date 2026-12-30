@@ -39,6 +39,7 @@ pub const MCORE_BIN_FLAG_HOST_CALL_V2: u16 = 0x0080;
 pub const MCORE_BIN_FLAG_ORIGINS_V2: u16 = 0x0100;
 /// The module carries a `cafs` table (mimoid root ADR 0162).
 pub const MCORE_BIN_FLAG_CAFS_V2: u16 = 0x0200;
+pub const MCORE_BIN_FLAG_EFFECT_KEYS_V2: u16 = 0x0400;
 pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_BIGINT_LITS
     | MCORE_BIN_FLAG_LETREC
@@ -48,8 +49,10 @@ pub const MCORE_BIN_KNOWN_FLAGS_V2: u16 = MCORE_BIN_FLAG_HOST_EFFECTS
     | MCORE_BIN_FLAG_INLINE_HINT_V2
     | MCORE_BIN_FLAG_HOST_CALL_V2
     | MCORE_BIN_FLAG_ORIGINS_V2
-    | MCORE_BIN_FLAG_CAFS_V2;
+    | MCORE_BIN_FLAG_CAFS_V2
+    | MCORE_BIN_FLAG_EFFECT_KEYS_V2;
 pub const MCORE_MAX_EXPR_DEPTH: usize = 4096;
+pub(crate) const EFFECT_WITNESS_PARAM_PREFIX: &str = "$effect_witness:";
 pub use crate::numeric::MAX_EXACT_INT_WORDS;
 
 const CODE_INT_OVERFLOW: DiagnosticCode = DiagnosticCode::from_static("E09001");
@@ -103,6 +106,7 @@ pub enum FrontendValType {
     Bytes,
     Simd128,
     Simd256,
+    EffectWitness,
 }
 
 /// Classification for built-in runtime functions declared in `mcore-ir v1`.
@@ -290,10 +294,118 @@ pub struct FrontendAlt {
     pub body: FrontendExpr,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LiteralIdentity {
+    Int(String),
+    Rational(String),
+    Char(char),
+    String(String),
+    Symbol(String),
+    Tuple(Vec<LiteralIdentity>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LiteralKind {
+    Int,
+    Rational,
+    Char,
+    String,
+    Symbol,
+    Tuple,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectKeyArgExpr<E> {
+    Type {
+        origin: String,
+        name: String,
+        args: Vec<EffectKeyArgExpr<E>>,
+    },
+    Literal(LiteralIdentity),
+    Tuple(Vec<EffectKeyArgExpr<E>>),
+    EvidenceParam(u32),
+    FromValue {
+        value: Box<E>,
+        kind: LiteralKind,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectKeyExpr<E> {
+    pub effect: String,
+    pub args: Vec<EffectKeyArgExpr<E>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EffectKeyMatchExpr<E> {
+    Exact(EffectKeyExpr<E>),
+    EffectWide(String),
+}
+
+impl<E> EffectKeyArgExpr<E> {
+    fn map<F>(&self, f: &mut impl FnMut(&E) -> F) -> EffectKeyArgExpr<F> {
+        match self {
+            Self::Type { origin, name, args } => EffectKeyArgExpr::Type {
+                origin: origin.clone(),
+                name: name.clone(),
+                args: args.iter().map(|arg| arg.map(f)).collect(),
+            },
+            Self::Tuple(items) => {
+                EffectKeyArgExpr::Tuple(items.iter().map(|item| item.map(f)).collect())
+            }
+            Self::Literal(literal) => EffectKeyArgExpr::Literal(literal.clone()),
+            Self::EvidenceParam(index) => EffectKeyArgExpr::EvidenceParam(*index),
+            Self::FromValue { value, kind } => EffectKeyArgExpr::FromValue {
+                value: Box::new(f(value)),
+                kind: *kind,
+            },
+        }
+    }
+
+    pub(crate) fn visit_values<'a>(&'a self, f: &mut impl FnMut(&'a E)) {
+        match self {
+            Self::Type { args, .. } | Self::Tuple(args) => {
+                args.iter().for_each(|arg| arg.visit_values(f))
+            }
+            Self::FromValue { value, .. } => f(value),
+            Self::Literal(_) | Self::EvidenceParam(_) => {}
+        }
+    }
+
+    pub(crate) fn visit_values_mut<'a>(&'a mut self, f: &mut impl FnMut(&'a mut E)) {
+        match self {
+            Self::Type { args, .. } | Self::Tuple(args) => {
+                args.iter_mut().for_each(|arg| arg.visit_values_mut(f))
+            }
+            Self::FromValue { value, .. } => f(value),
+            Self::Literal(_) | Self::EvidenceParam(_) => {}
+        }
+    }
+}
+
+impl<E> EffectKeyExpr<E> {
+    fn map<F>(&self, f: &mut impl FnMut(&E) -> F) -> EffectKeyExpr<F> {
+        EffectKeyExpr {
+            effect: self.effect.clone(),
+            args: self.args.iter().map(|arg| arg.map(f)).collect(),
+        }
+    }
+}
+
+impl<E> EffectKeyMatchExpr<E> {
+    fn map<F>(&self, f: &mut impl FnMut(&E) -> F) -> EffectKeyMatchExpr<F> {
+        match self {
+            Self::Exact(key) => EffectKeyMatchExpr::Exact(key.map(f)),
+            Self::EffectWide(effect) => EffectKeyMatchExpr::EffectWide(effect.clone()),
+        }
+    }
+}
+
 /// Effect handler operation branch in `FrontendExpr::Handle`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FrontendHandler {
     pub op: String,
+    pub effect_match: Option<EffectKeyMatchExpr<FrontendExpr>>,
     pub params: Vec<String>,
     pub kind: HandlerKind,
     pub body: FrontendExpr,
@@ -397,7 +509,11 @@ pub enum FrontendExpr {
     Perform {
         eff: Option<String>,
         op: String,
+        effect_key: Option<EffectKeyExpr<FrontendExpr>>,
         args: Vec<FrontendExpr>,
+    },
+    MakeEffectWitness {
+        arg: EffectKeyArgExpr<FrontendExpr>,
     },
     Handle {
         body: Box<FrontendExpr>,
@@ -780,18 +896,6 @@ impl PartialEq for FrontendExpr {
                         op: o2,
                         args: a2,
                     },
-                )
-                | (
-                    Self::Perform {
-                        eff: e1,
-                        op: o1,
-                        args: a1,
-                    },
-                    Self::Perform {
-                        eff: e2,
-                        op: o2,
-                        args: a2,
-                    },
                 ) => {
                     if e1 != e2 || o1 != o2 || a1.len() != a2.len() {
                         return false;
@@ -800,6 +904,27 @@ impl PartialEq for FrontendExpr {
                         stack.push((x, y));
                     }
                 }
+                (
+                    Self::Perform {
+                        eff: e1,
+                        op: o1,
+                        effect_key: k1,
+                        args: a1,
+                    },
+                    Self::Perform {
+                        eff: e2,
+                        op: o2,
+                        effect_key: k2,
+                        args: a2,
+                    },
+                ) => {
+                    if e1 != e2 || o1 != o2 || k1 != k2 || a1.len() != a2.len() {
+                        return false;
+                    }
+                    stack.extend(a1.iter().zip(a2));
+                }
+                (Self::MakeEffectWitness { arg: a }, Self::MakeEffectWitness { arg: b })
+                    if a == b => {}
                 (
                     Self::Handle {
                         body: b1,
@@ -826,7 +951,11 @@ impl PartialEq for FrontendExpr {
                         _ => return false,
                     }
                     for (x, y) in h1.iter().zip(h2.iter()) {
-                        if x.op != y.op || x.params != y.params || x.kind != y.kind {
+                        if x.op != y.op
+                            || x.params != y.params
+                            || x.kind != y.kind
+                            || x.effect_match != y.effect_match
+                        {
                             return false;
                         }
                         stack.push((&x.body, &y.body));
@@ -855,6 +984,9 @@ impl Drop for FrontendExpr {
         }
 
         fn push_children(expr: &mut FrontendExpr, work: &mut Vec<FrontendExpr>) {
+            visit_effect_values_mut(expr, &mut |value| {
+                work.push(std::mem::replace(value, FrontendExpr::UnitLit))
+            });
             match expr {
                 FrontendExpr::Var(_)
                 | FrontendExpr::IntLit(_)
@@ -864,7 +996,8 @@ impl Drop for FrontendExpr {
                 | FrontendExpr::BigIntLit { .. }
                 | FrontendExpr::FloatLit(_)
                 | FrontendExpr::UnitLit
-                | FrontendExpr::Erased => {}
+                | FrontendExpr::Erased
+                | FrontendExpr::MakeEffectWitness { .. } => {}
                 FrontendExpr::Let { value, body, .. }
                 | FrontendExpr::LetThunk { value, body, .. } => {
                     push_box(value, work);
@@ -984,7 +1117,27 @@ impl Drop for FrontendExpr {
 }
 
 impl FrontendCoreModule {
+    fn has_effect_keys_v2(&self) -> bool {
+        self.funcs.iter().any(|function| {
+            function.ret_type == FrontendValType::EffectWitness
+                || function
+                    .param_types
+                    .contains(&FrontendValType::EffectWitness)
+                || expr_any(&function.body, &|expr| match expr {
+                    FrontendExpr::Perform { effect_key, .. } => effect_key.is_some(),
+                    FrontendExpr::Handle { handlers, .. } => handlers
+                        .iter()
+                        .any(|handler| handler.effect_match.is_some()),
+                    FrontendExpr::MakeEffectWitness { .. } => true,
+                    _ => false,
+                })
+        })
+    }
+
     fn has_v2_features(&self) -> bool {
+        if self.has_effect_keys_v2() {
+            return true;
+        }
         !self.host_effects.is_empty()
             || self.ctors.iter().any(|c| {
                 c.field_types.iter().any(|vt| {
@@ -1080,6 +1233,9 @@ impl FrontendCoreModule {
             if !self.cafs.is_empty() {
                 flags |= MCORE_BIN_FLAG_CAFS_V2;
             }
+            if self.has_effect_keys_v2() {
+                flags |= MCORE_BIN_FLAG_EFFECT_KEYS_V2;
+            }
             (MCORE_IR_SCHEMA_VERSION_V2 as u16, flags)
         } else {
             (MCORE_IR_SCHEMA_VERSION as u16, MCORE_BIN_FLAGS)
@@ -1107,6 +1263,14 @@ impl FrontendCoreModule {
         }
 
         for he in &self.host_effects {
+            if he.ret == FrontendValType::EffectWitness
+                || he.params.contains(&FrontendValType::EffectWitness)
+            {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    "an effect witness cannot cross the host ABI",
+                ));
+            }
             if matches!(he.purity, Purity::TotalPure | Purity::PartialPure) {
                 return Err(err_bag(
                     CODE_INVALID_MODULE,
@@ -1144,6 +1308,15 @@ impl FrontendCoreModule {
         }
 
         for f in &self.funcs {
+            if f.is_pub
+                && (f.ret_type == FrontendValType::EffectWitness
+                    || f.param_types.contains(&FrontendValType::EffectWitness))
+            {
+                return Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    "an effect witness cannot cross the public ABI",
+                ));
+            }
             if f.param_types.len() != f.params.len() {
                 return Err(err_bag(
                     CODE_INVALID_MODULE,
@@ -1181,6 +1354,7 @@ impl FrontendCoreModule {
                     ));
                 }
             }
+            validate_effect_sites(f)?;
             check_expr_bigint_bounds(&f.body)?;
             check_expr_letrec_bounds(&f.body)?;
             if expr_matches_bool_as_ctor(&f.body) {
@@ -1404,7 +1578,7 @@ impl FrontendCoreModule {
             for pred in &f.assumes {
                 encode_constraint_pred(pred, &strings, &mut out);
             }
-            encode_expr(&f.body, &strings, &mut out);
+            encode_expr(&f.body, &strings, flags, &mut out);
         }
 
         if flags & MCORE_BIN_FLAG_ORIGINS_V2 != 0 {
@@ -1520,7 +1694,7 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         let ft_len = cursor.read_count()?;
         let mut field_types = Vec::with_capacity(ft_len);
         for _ in 0..ft_len {
-            field_types.push(decode_val_type(cursor.read_u8()?, version)?);
+            field_types.push(decode_val_type(cursor.read_u8()?, version, flags)?);
         }
         ctors.push(FrontendCtor {
             name,
@@ -1556,9 +1730,9 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
             let plen = cursor.read_count()?;
             let mut params = Vec::with_capacity(plen);
             for _ in 0..plen {
-                params.push(decode_val_type(cursor.read_u8()?, version)?);
+                params.push(decode_val_type(cursor.read_u8()?, version, flags)?);
             }
-            let ret = decode_val_type(cursor.read_u8()?, version)?;
+            let ret = decode_val_type(cursor.read_u8()?, version, flags)?;
             let purity = decode_purity(cursor.read_u8()?)?;
             let import_module = if cursor.read_bool("HostEffect.import_module")? {
                 Some(cursor.read_str(&strings)?)
@@ -1593,9 +1767,9 @@ pub fn parse_frontend_core_binary(bytes: &[u8]) -> Result<FrontendCoreModule, Di
         let pt_len = cursor.read_count()?;
         let mut param_types = Vec::with_capacity(pt_len);
         for _ in 0..pt_len {
-            param_types.push(decode_val_type(cursor.read_u8()?, version)?);
+            param_types.push(decode_val_type(cursor.read_u8()?, version, flags)?);
         }
-        let ret_type = decode_val_type(cursor.read_u8()?, version)?;
+        let ret_type = decode_val_type(cursor.read_u8()?, version, flags)?;
         let constraints = cursor.read_str_vec(&strings)?;
         let erased_len = cursor.read_count()?;
         let mut erased_params = BTreeSet::new();
@@ -1844,7 +2018,17 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
     let mut funcs = Vec::with_capacity(program.funcs.len());
     for cf in &program.funcs {
         let body = ctx.lower_expr(&cf.body);
-        let param_types = vec![FrontendValType::Unknown; cf.params.len()];
+        let param_types = cf
+            .params
+            .iter()
+            .map(|param| {
+                if param.starts_with(EFFECT_WITNESS_PARAM_PREFIX) {
+                    FrontendValType::EffectWitness
+                } else {
+                    FrontendValType::Unknown
+                }
+            })
+            .collect();
         let ret_type = cf
             .return_type
             .as_ref()
@@ -2372,13 +2556,16 @@ impl<'a> LowerIrCtx<'a> {
         &mut self,
         effect: Option<&String>,
         op: &str,
+        effect_key: Option<&EffectKeyExpr<CoreExpr>>,
         args: &[CoreExpr],
     ) -> FrontendExpr {
         let args = args.iter().map(|a| self.lower_expr(a)).collect();
         let name = self.op_name(effect.map(String::as_str), op);
+        let effect_key = effect_key.map(|key| key.map(&mut |expr| self.lower_expr(expr)));
         let perform = |args| FrontendExpr::Perform {
             eff: effect.cloned(),
             op: name,
+            effect_key,
             args,
         };
         let spec = self
@@ -2609,7 +2796,15 @@ impl<'a> LowerIrCtx<'a> {
                 args: args.iter().map(|a| self.lower_expr(a)).collect(),
                 is_tail: *is_tail,
             },
-            CoreExpr::Perform { effect, op, args } => self.lower_perform(effect.as_ref(), op, args),
+            CoreExpr::Perform {
+                effect,
+                op,
+                effect_key,
+                args,
+            } => self.lower_perform(effect.as_ref(), op, effect_key.as_ref(), args),
+            CoreExpr::MakeEffectWitness { arg } => FrontendExpr::MakeEffectWitness {
+                arg: arg.map(&mut |expr| self.lower_expr(expr)),
+            },
             CoreExpr::Handle {
                 body,
                 handlers,
@@ -2620,6 +2815,10 @@ impl<'a> LowerIrCtx<'a> {
                     .iter()
                     .map(|h| FrontendHandler {
                         op: self.op_name(h.effect.as_deref(), &h.op),
+                        effect_match: h
+                            .effect_match
+                            .as_ref()
+                            .map(|matcher| matcher.map(&mut |expr| self.lower_expr(expr))),
                         params: h.params.clone(),
                         kind: h.kind,
                         body: self.lower_expr(&h.body),
@@ -3201,7 +3400,7 @@ fn collect_uncaught_performs(root: &FrontendExpr, out: &mut BTreeSet<(Option<Str
                     stack.push((a, handled.clone()));
                 }
             }
-            FrontendExpr::Perform { eff, op, args } => {
+            FrontendExpr::Perform { eff, op, args, .. } => {
                 if !handled.contains(op) {
                     out.insert((eff.clone(), op.clone()));
                 }
@@ -3232,7 +3431,8 @@ fn collect_uncaught_performs(root: &FrontendExpr, out: &mut BTreeSet<(Option<Str
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
                 stack.push((value, handled.clone()));
                 stack.push((body, handled));
@@ -3423,8 +3623,59 @@ pub(crate) fn expr_any(root: &FrontendExpr, pred: &dyn Fn(&FrontendExpr) -> bool
     false
 }
 
+pub(crate) fn visit_effect_values<'a>(
+    expr: &'a FrontendExpr,
+    f: &mut impl FnMut(&'a FrontendExpr),
+) {
+    match expr {
+        FrontendExpr::MakeEffectWitness { arg } => arg.visit_values(f),
+        FrontendExpr::Perform {
+            effect_key: Some(key),
+            ..
+        } => {
+            key.args.iter().for_each(|arg| arg.visit_values(f));
+        }
+        FrontendExpr::Handle { handlers, .. } => {
+            for handler in handlers {
+                if let Some(EffectKeyMatchExpr::Exact(key)) = &handler.effect_match {
+                    key.args.iter().for_each(|arg| arg.visit_values(f));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+pub(crate) fn visit_effect_values_mut(
+    expr: &mut FrontendExpr,
+    f: &mut impl FnMut(&mut FrontendExpr),
+) {
+    match expr {
+        FrontendExpr::MakeEffectWitness { arg } => arg.visit_values_mut(&mut |expr| f(expr)),
+        FrontendExpr::Perform {
+            effect_key: Some(key),
+            ..
+        } => {
+            key.args
+                .iter_mut()
+                .for_each(|arg| arg.visit_values_mut(&mut |expr| f(expr)));
+        }
+        FrontendExpr::Handle { handlers, .. } => {
+            for handler in handlers {
+                if let Some(EffectKeyMatchExpr::Exact(key)) = &mut handler.effect_match {
+                    key.args
+                        .iter_mut()
+                        .for_each(|arg| arg.visit_values_mut(&mut |expr| f(expr)));
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Pushes the expressions directly in `expr`, the first one last.
 fn push_children<'e>(expr: &'e FrontendExpr, stack: &mut Vec<&'e FrontendExpr>) {
+    visit_effect_values(expr, &mut |value| stack.push(value));
     match expr {
         FrontendExpr::Var(_)
         | FrontendExpr::IntLit(_)
@@ -3434,7 +3685,8 @@ fn push_children<'e>(expr: &'e FrontendExpr, stack: &mut Vec<&'e FrontendExpr>) 
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => {}
         FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
             stack.push(body);
             stack.push(value);
@@ -3570,6 +3822,7 @@ pub(crate) fn free_vars(func: &FrontendFunc) -> BTreeSet<&str> {
                 continue;
             }
         };
+        visit_effect_values(expr, &mut |value| work.push(Work::Expr(value)));
         match expr {
             FrontendExpr::Var(name) => {
                 if bound.get(name.as_str()).is_none_or(|count| *count == 0) {
@@ -3742,6 +3995,7 @@ fn expr_has_v2_only(root: &FrontendExpr) -> bool {
 fn check_expr_letrec_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        visit_effect_values(expr, &mut |value| stack.push(value));
         match expr {
             FrontendExpr::LetRec { bindings, body } => {
                 let mut seen = BTreeSet::new();
@@ -3770,7 +4024,8 @@ fn check_expr_letrec_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
                 stack.push(body);
                 stack.push(value);
@@ -3859,6 +4114,7 @@ fn check_expr_letrec_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
 fn check_expr_bigint_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        visit_effect_values(expr, &mut |value| stack.push(value));
         match expr {
             FrontendExpr::BigIntLit { words, .. } => {
                 if words.len() > MAX_EXACT_INT_WORDS {
@@ -3878,7 +4134,8 @@ fn check_expr_bigint_bounds(root: &FrontendExpr) -> Result<(), DiagnosticBag> {
             | FrontendExpr::HostOpaqueLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
                 stack.push(body);
                 stack.push(value);
@@ -4010,6 +4267,87 @@ fn constraint_pred_var(pred: &ConstraintPred) -> &str {
     }
 }
 
+fn validate_effect_sites(func: &FrontendFunc) -> Result<(), DiagnosticBag> {
+    fn validate_arg(
+        argument: &EffectKeyArgExpr<FrontendExpr>,
+        params: &[FrontendValType],
+        depth: usize,
+    ) -> Result<(), DiagnosticBag> {
+        if depth > MCORE_MAX_EXPR_DEPTH {
+            return Err(err_bag(
+                CODE_DEPTH_EXCEEDED,
+                "effect key nesting depth exceeded",
+            ));
+        }
+        match argument {
+            EffectKeyArgExpr::Type { origin, name, args } => {
+                if origin.is_empty() || name.is_empty() {
+                    return Err(err_bag(CODE_INVALID_MODULE, "empty effect type identity"));
+                }
+                args.iter()
+                    .try_for_each(|arg| validate_arg(arg, params, depth + 1))
+            }
+            EffectKeyArgExpr::Tuple(items) => items
+                .iter()
+                .try_for_each(|item| validate_arg(item, params, depth + 1)),
+            EffectKeyArgExpr::EvidenceParam(index)
+                if params.get(*index as usize) != Some(&FrontendValType::EffectWitness) =>
+            {
+                Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    format!(
+                        "effect evidence parameter {index} does not name an EffectWitness parameter"
+                    ),
+                ))
+            }
+            EffectKeyArgExpr::FromValue { value, .. }
+                if !matches!(value.as_ref(), FrontendExpr::Var(_)) =>
+            {
+                Err(err_bag(
+                    CODE_INVALID_MODULE,
+                    "effect witness conversion requires a bound value",
+                ))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    let validate_key = |key: &EffectKeyExpr<FrontendExpr>| {
+        if key.effect.is_empty() {
+            return Err(err_bag(CODE_INVALID_MODULE, "empty effect key name"));
+        }
+        key.args
+            .iter()
+            .try_for_each(|arg| validate_arg(arg, &func.param_types, 1))
+    };
+    let mut result = Ok(());
+    visit_frontend_expr(&func.body, &mut |expr| {
+        if result.is_err() {
+            return;
+        }
+        result = match expr {
+            FrontendExpr::MakeEffectWitness { arg } => validate_arg(arg, &func.param_types, 1),
+            FrontendExpr::Perform {
+                effect_key: Some(key),
+                ..
+            } => validate_key(key),
+            FrontendExpr::Handle { handlers, .. } => {
+                handlers
+                    .iter()
+                    .try_for_each(|handler| match &handler.effect_match {
+                        Some(EffectKeyMatchExpr::Exact(key)) => validate_key(key),
+                        Some(EffectKeyMatchExpr::EffectWide(effect)) if effect.is_empty() => Err(
+                            err_bag(CODE_INVALID_MODULE, "empty effect-wide handler key"),
+                        ),
+                        _ => Ok(()),
+                    })
+            }
+            _ => Ok(()),
+        };
+    });
+    result
+}
+
 fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), DiagnosticBag> {
     let mut stack = vec![(root, 1usize)];
     while let Some((expr, depth)) = stack.pop() {
@@ -4020,6 +4358,7 @@ fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), Diagnos
             ));
         }
         let next = depth + 1;
+        visit_effect_values(expr, &mut |value| stack.push((value, next)));
         match expr {
             FrontendExpr::Var(_)
             | FrontendExpr::IntLit(_)
@@ -4029,7 +4368,8 @@ fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), Diagnos
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
                 stack.push((body, next));
                 stack.push((value, next));
@@ -4140,6 +4480,7 @@ fn check_expr_depth(root: &FrontendExpr, max_depth: usize) -> Result<(), Diagnos
 fn collect_expr_strings<'a>(root: &'a FrontendExpr, strings: &mut StringInterner<'a>) {
     let mut stack = vec![root];
     while let Some(expr) = stack.pop() {
+        visit_effect_values(expr, &mut |value| stack.push(value));
         match expr {
             FrontendExpr::Var(s) | FrontendExpr::StrLit(s) => {
                 strings.intern(s);
@@ -4152,7 +4493,8 @@ fn collect_expr_strings<'a>(root: &'a FrontendExpr, strings: &mut StringInterner
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::BoolLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let {
                 name, value, body, ..
             }
@@ -4281,7 +4623,8 @@ fn collect_expr_strings<'a>(root: &'a FrontendExpr, strings: &mut StringInterner
                 }
                 stack.push(closure);
             }
-            FrontendExpr::HostCall { eff, op, args } | FrontendExpr::Perform { eff, op, args } => {
+            FrontendExpr::HostCall { eff, op, args }
+            | FrontendExpr::Perform { eff, op, args, .. } => {
                 if let Some(e) = eff {
                     strings.intern(e);
                 }
@@ -4354,11 +4697,13 @@ const fn val_type_tag(vt: FrontendValType) -> u8 {
         FrontendValType::Bytes => 6,
         FrontendValType::Simd128 => 7,
         FrontendValType::Simd256 => 8,
+        FrontendValType::EffectWitness => 10,
     }
 }
 
-fn decode_val_type(tag: u8, version: u16) -> Result<FrontendValType, DiagnosticBag> {
+fn decode_val_type(tag: u8, version: u16, flags: u16) -> Result<FrontendValType, DiagnosticBag> {
     match tag {
+        10 if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 => Ok(FrontendValType::EffectWitness),
         0 => Ok(FrontendValType::Scalar),
         1 => Ok(FrontendValType::HeapPtr),
         2 => Ok(FrontendValType::SmallInt),
@@ -4680,6 +5025,317 @@ fn decode_constraint_pred(
     }
 }
 
+fn encode_key_string(value: &str, out: &mut Vec<u8>) {
+    encode_uleb128(value.len() as u64, out);
+    out.extend_from_slice(value.as_bytes());
+}
+
+fn decode_key_string(cursor: &mut BinaryCursor<'_>) -> Result<String, DiagnosticBag> {
+    let length = cursor.read_count()?;
+    let bytes = cursor.read_bytes(length)?;
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| err_bag(CODE_MALFORMED_PAYLOAD, "invalid UTF-8 in effect key"))
+}
+
+fn encode_literal(literal: &LiteralIdentity, out: &mut Vec<u8>) {
+    match literal {
+        LiteralIdentity::Int(value) => {
+            out.push(0);
+            encode_key_string(value, out);
+        }
+        LiteralIdentity::Rational(value) => {
+            out.push(1);
+            encode_key_string(value, out);
+        }
+        LiteralIdentity::Char(value) => {
+            out.push(2);
+            encode_uleb128(u64::from(*value), out);
+        }
+        LiteralIdentity::String(value) => {
+            out.push(3);
+            encode_key_string(value, out);
+        }
+        LiteralIdentity::Symbol(value) => {
+            out.push(4);
+            encode_key_string(value, out);
+        }
+        LiteralIdentity::Tuple(values) => {
+            out.push(5);
+            encode_uleb128(values.len() as u64, out);
+            for value in values {
+                encode_literal(value, out);
+            }
+        }
+    }
+}
+
+fn decode_literal(
+    cursor: &mut BinaryCursor<'_>,
+    depth: usize,
+) -> Result<LiteralIdentity, DiagnosticBag> {
+    if depth > MCORE_MAX_EXPR_DEPTH {
+        return Err(err_bag(
+            CODE_MALFORMED_PAYLOAD,
+            "effect literal nesting depth exceeded",
+        ));
+    }
+    match cursor.read_u8()? {
+        0 => Ok(LiteralIdentity::Int(decode_key_string(cursor)?)),
+        1 => Ok(LiteralIdentity::Rational(decode_key_string(cursor)?)),
+        2 => {
+            let code = cursor.read_u32()?;
+            let value = char::from_u32(code).ok_or_else(|| {
+                err_bag(
+                    CODE_INVALID_INDEX_OR_TAG,
+                    format!("invalid effect character {code}"),
+                )
+            })?;
+            Ok(LiteralIdentity::Char(value))
+        }
+        3 => Ok(LiteralIdentity::String(decode_key_string(cursor)?)),
+        4 => Ok(LiteralIdentity::Symbol(decode_key_string(cursor)?)),
+        5 => {
+            let count = cursor.read_count()?;
+            let mut values = Vec::with_capacity(count);
+            for _ in 0..count {
+                values.push(decode_literal(cursor, depth + 1)?);
+            }
+            Ok(LiteralIdentity::Tuple(values))
+        }
+        tag => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid effect literal tag {tag}"),
+        )),
+    }
+}
+
+fn literal_kind_tag(kind: LiteralKind) -> u8 {
+    match kind {
+        LiteralKind::Int => 0,
+        LiteralKind::Rational => 1,
+        LiteralKind::Char => 2,
+        LiteralKind::String => 3,
+        LiteralKind::Symbol => 4,
+        LiteralKind::Tuple => 5,
+    }
+}
+
+fn decode_literal_kind(tag: u8) -> Result<LiteralKind, DiagnosticBag> {
+    match tag {
+        0 => Ok(LiteralKind::Int),
+        1 => Ok(LiteralKind::Rational),
+        2 => Ok(LiteralKind::Char),
+        3 => Ok(LiteralKind::String),
+        4 => Ok(LiteralKind::Symbol),
+        5 => Ok(LiteralKind::Tuple),
+        _ => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid effect literal kind {tag}"),
+        )),
+    }
+}
+
+fn encode_effect_arg(
+    arg: &EffectKeyArgExpr<FrontendExpr>,
+    strings: &StringInterner<'_>,
+    flags: u16,
+    out: &mut Vec<u8>,
+) {
+    match arg {
+        EffectKeyArgExpr::Type { origin, name, args } => {
+            out.push(0);
+            encode_key_string(origin, out);
+            encode_key_string(name, out);
+            encode_uleb128(args.len() as u64, out);
+            for child in args {
+                encode_effect_arg(child, strings, flags, out);
+            }
+        }
+        EffectKeyArgExpr::Tuple(items) => {
+            out.push(4);
+            encode_uleb128(items.len() as u64, out);
+            for item in items {
+                encode_effect_arg(item, strings, flags, out);
+            }
+        }
+        EffectKeyArgExpr::Literal(value) => {
+            out.push(1);
+            encode_literal(value, out);
+        }
+        EffectKeyArgExpr::EvidenceParam(index) => {
+            out.push(2);
+            encode_uleb128(u64::from(*index), out);
+        }
+        EffectKeyArgExpr::FromValue { value, kind } => {
+            out.push(3);
+            out.push(literal_kind_tag(*kind));
+            let mut bytes = Vec::new();
+            encode_expr(value, strings, flags, &mut bytes);
+            encode_uleb128(bytes.len() as u64, out);
+            out.extend_from_slice(&bytes);
+        }
+    }
+}
+
+fn decode_effect_arg(
+    cursor: &mut BinaryCursor<'_>,
+    strings: &[String],
+    version: u16,
+    flags: u16,
+    depth: usize,
+) -> Result<EffectKeyArgExpr<FrontendExpr>, DiagnosticBag> {
+    if depth > MCORE_MAX_EXPR_DEPTH {
+        return Err(err_bag(
+            CODE_MALFORMED_PAYLOAD,
+            "effect key nesting depth exceeded",
+        ));
+    }
+    match cursor.read_u8()? {
+        0 => {
+            let origin = decode_key_string(cursor)?;
+            let name = decode_key_string(cursor)?;
+            let count = cursor.read_count()?;
+            let mut args = Vec::with_capacity(count);
+            for _ in 0..count {
+                args.push(decode_effect_arg(
+                    cursor,
+                    strings,
+                    version,
+                    flags,
+                    depth + 1,
+                )?);
+            }
+            Ok(EffectKeyArgExpr::Type { origin, name, args })
+        }
+        1 => Ok(EffectKeyArgExpr::Literal(decode_literal(
+            cursor,
+            depth + 1,
+        )?)),
+        2 => Ok(EffectKeyArgExpr::EvidenceParam(cursor.read_u32()?)),
+        3 => {
+            let kind = decode_literal_kind(cursor.read_u8()?)?;
+            let length = cursor.read_count()?;
+            let bytes = cursor.read_bytes(length)?;
+            let mut nested = BinaryCursor::new(bytes);
+            let value = decode_expr_at_depth(&mut nested, strings, version, flags, depth + 1)?;
+            if nested.remaining() != 0 {
+                return Err(err_bag(
+                    CODE_MALFORMED_PAYLOAD,
+                    "trailing bytes in effect witness expression",
+                ));
+            }
+            Ok(EffectKeyArgExpr::FromValue {
+                value: Box::new(value),
+                kind,
+            })
+        }
+        4 => {
+            let count = cursor.read_count()?;
+            let mut items = Vec::with_capacity(count);
+            for _ in 0..count {
+                items.push(decode_effect_arg(
+                    cursor,
+                    strings,
+                    version,
+                    flags,
+                    depth + 1,
+                )?);
+            }
+            Ok(EffectKeyArgExpr::Tuple(items))
+        }
+        tag => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid effect key argument tag {tag}"),
+        )),
+    }
+}
+
+fn encode_effect_key(
+    key: Option<&EffectKeyExpr<FrontendExpr>>,
+    strings: &StringInterner<'_>,
+    flags: u16,
+    out: &mut Vec<u8>,
+) {
+    match key {
+        Some(key) => {
+            out.push(1);
+            encode_key_string(&key.effect, out);
+            encode_uleb128(key.args.len() as u64, out);
+            for arg in &key.args {
+                encode_effect_arg(arg, strings, flags, out);
+            }
+        }
+        None => out.push(0),
+    }
+}
+
+fn decode_effect_key(
+    cursor: &mut BinaryCursor<'_>,
+    strings: &[String],
+    version: u16,
+    flags: u16,
+    depth: usize,
+) -> Result<Option<EffectKeyExpr<FrontendExpr>>, DiagnosticBag> {
+    if !cursor.read_bool("effect key")? {
+        return Ok(None);
+    }
+    let effect = decode_key_string(cursor)?;
+    let count = cursor.read_count()?;
+    let mut args = Vec::with_capacity(count);
+    for _ in 0..count {
+        args.push(decode_effect_arg(
+            cursor,
+            strings,
+            version,
+            flags,
+            depth + 1,
+        )?);
+    }
+    Ok(Some(EffectKeyExpr { effect, args }))
+}
+
+fn encode_effect_match(
+    matcher: Option<&EffectKeyMatchExpr<FrontendExpr>>,
+    strings: &StringInterner<'_>,
+    flags: u16,
+    out: &mut Vec<u8>,
+) {
+    match matcher {
+        None => out.push(0),
+        Some(EffectKeyMatchExpr::Exact(key)) => {
+            out.push(1);
+            encode_effect_key(Some(key), strings, flags, out);
+        }
+        Some(EffectKeyMatchExpr::EffectWide(effect)) => {
+            out.push(2);
+            encode_key_string(effect, out);
+        }
+    }
+}
+
+fn decode_effect_match(
+    cursor: &mut BinaryCursor<'_>,
+    strings: &[String],
+    version: u16,
+    flags: u16,
+    depth: usize,
+) -> Result<Option<EffectKeyMatchExpr<FrontendExpr>>, DiagnosticBag> {
+    match cursor.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(EffectKeyMatchExpr::Exact(
+            decode_effect_key(cursor, strings, version, flags, depth)?
+                .ok_or_else(|| err_bag(CODE_MALFORMED_PAYLOAD, "missing exact effect key"))?,
+        ))),
+        2 => Ok(Some(EffectKeyMatchExpr::EffectWide(decode_key_string(
+            cursor,
+        )?))),
+        tag => Err(err_bag(
+            CODE_INVALID_INDEX_OR_TAG,
+            format!("invalid effect handler match tag {tag}"),
+        )),
+    }
+}
+
 enum EncodeWork<'a> {
     Expr(&'a FrontendExpr),
     Byte(u8),
@@ -4689,7 +5345,7 @@ enum EncodeWork<'a> {
     RecBinding(&'a FrontendRecBinding),
 }
 
-fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<u8>) {
+fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, flags: u16, out: &mut Vec<u8>) {
     let mut stack = vec![EncodeWork::Expr(root)];
     while let Some(item) = stack.pop() {
         match item {
@@ -4705,6 +5361,9 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
                 encode_uleb128(strings.id(&h.op) as u64, out);
                 encode_str_slice(&h.params, strings, out);
                 out.push(handler_kind_tag(h.kind));
+                if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 {
+                    encode_effect_match(h.effect_match.as_ref(), strings, flags, out);
+                }
                 stack.push(EncodeWork::Expr(&h.body));
             }
             EncodeWork::RecBinding(rb) => {
@@ -4892,7 +5551,16 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
                         stack.push(EncodeWork::Expr(a));
                     }
                 }
-                FrontendExpr::Perform { eff, op, args } => {
+                FrontendExpr::MakeEffectWitness { arg } => {
+                    out.push(34);
+                    encode_effect_arg(arg, strings, flags, out);
+                }
+                FrontendExpr::Perform {
+                    eff,
+                    op,
+                    effect_key,
+                    args,
+                } => {
                     out.push(19);
                     match eff {
                         Some(e) => {
@@ -4903,6 +5571,9 @@ fn encode_expr(root: &FrontendExpr, strings: &StringInterner<'_>, out: &mut Vec<
                     }
                     encode_uleb128(strings.id(op) as u64, out);
                     encode_uleb128(args.len() as u64, out);
+                    if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 {
+                        encode_effect_key(effect_key.as_ref(), strings, flags, out);
+                    }
                     for a in args.iter().rev() {
                         stack.push(EncodeWork::Expr(a));
                     }
@@ -5246,6 +5917,7 @@ enum DecodeFrame {
         depth: usize,
         eff: Option<String>,
         op: String,
+        effect_key: Option<EffectKeyExpr<FrontendExpr>>,
         total: usize,
         args: Vec<FrontendExpr>,
     },
@@ -5261,6 +5933,7 @@ enum DecodeFrame {
         op: String,
         params: Vec<String>,
         kind: HandlerKind,
+        effect_match: Option<EffectKeyMatchExpr<FrontendExpr>>,
     },
     HandleRetBody {
         body: Box<FrontendExpr>,
@@ -5303,8 +5976,17 @@ fn decode_expr(
     version: u16,
     flags: u16,
 ) -> Result<FrontendExpr, DiagnosticBag> {
+    decode_expr_at_depth(cursor, strings, version, flags, 1)
+}
+
+fn decode_expr_at_depth(
+    cursor: &mut BinaryCursor<'_>,
+    strings: &[String],
+    version: u16,
+    flags: u16,
+    mut next_depth: usize,
+) -> Result<FrontendExpr, DiagnosticBag> {
     let mut frames: Vec<DecodeFrame> = Vec::new();
-    let mut next_depth = 1usize;
 
     'outer: loop {
         if next_depth > MCORE_MAX_EXPR_DEPTH {
@@ -5515,10 +6197,16 @@ fn decode_expr(
                 };
                 let op = cursor.read_str(strings)?;
                 let count = cursor.read_count()?;
+                let effect_key = if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 {
+                    decode_effect_key(cursor, strings, version, flags, next_depth)?
+                } else {
+                    None
+                };
                 if count == 0 {
                     completed = Some(FrontendExpr::Perform {
                         eff,
                         op,
+                        effect_key,
                         args: Vec::new(),
                     });
                 } else {
@@ -5526,6 +6214,7 @@ fn decode_expr(
                         depth: next_depth,
                         eff,
                         op,
+                        effect_key,
                         total: count,
                         args: Vec::with_capacity(count),
                     });
@@ -5649,6 +6338,11 @@ fn decode_expr(
                     record: None,
                 });
                 next_depth += 1;
+            }
+            34 if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 => {
+                completed = Some(FrontendExpr::MakeEffectWitness {
+                    arg: decode_effect_arg(cursor, strings, version, flags, next_depth + 1)?,
+                });
             }
             33 => {
                 if u32::from(version) < MCORE_IR_SCHEMA_VERSION_V2
@@ -6143,6 +6837,7 @@ fn decode_expr(
                     depth,
                     eff,
                     op,
+                    effect_key,
                     total,
                     mut args,
                 } => {
@@ -6152,13 +6847,19 @@ fn decode_expr(
                             depth,
                             eff,
                             op,
+                            effect_key,
                             total,
                             args,
                         });
                         next_depth = depth + 1;
                         continue 'outer;
                     }
-                    expr = FrontendExpr::Perform { eff, op, args };
+                    expr = FrontendExpr::Perform {
+                        eff,
+                        op,
+                        effect_key,
+                        args,
+                    };
                 }
                 DecodeFrame::HandleBody {
                     depth,
@@ -6169,6 +6870,11 @@ fn decode_expr(
                         let op = cursor.read_str(strings)?;
                         let params = cursor.read_str_vec(strings)?;
                         let kind = decode_handler_kind(cursor.read_u8()?)?;
+                        let effect_match = if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 {
+                            decode_effect_match(cursor, strings, version, flags, depth)?
+                        } else {
+                            None
+                        };
                         frames.push(DecodeFrame::HandleHandlerBody {
                             depth,
                             body,
@@ -6177,6 +6883,7 @@ fn decode_expr(
                             op,
                             params,
                             kind,
+                            effect_match,
                         });
                         next_depth = depth + 1;
                         continue 'outer;
@@ -6205,17 +6912,24 @@ fn decode_expr(
                     op,
                     params,
                     kind,
+                    effect_match,
                 } => {
                     handlers.push(FrontendHandler {
                         op,
                         params,
                         kind,
+                        effect_match,
                         body: expr,
                     });
                     if remaining_handlers_after > 0 {
                         let next_op = cursor.read_str(strings)?;
                         let next_params = cursor.read_str_vec(strings)?;
                         let next_kind = decode_handler_kind(cursor.read_u8()?)?;
+                        let next_match = if flags & MCORE_BIN_FLAG_EFFECT_KEYS_V2 != 0 {
+                            decode_effect_match(cursor, strings, version, flags, depth)?
+                        } else {
+                            None
+                        };
                         frames.push(DecodeFrame::HandleHandlerBody {
                             depth,
                             body,
@@ -6224,6 +6938,7 @@ fn decode_expr(
                             op: next_op,
                             params: next_params,
                             kind: next_kind,
+                            effect_match: next_match,
                         });
                         next_depth = depth + 1;
                         continue 'outer;
@@ -6518,6 +7233,7 @@ pub(super) fn visit_frontend_expr<'e>(
     let mut stack = vec![expr];
     while let Some(expr) = stack.pop() {
         visit(expr);
+        visit_effect_values(expr, &mut |value| stack.push(value));
         match expr {
             FrontendExpr::RecordMake { fields } => {
                 stack.extend(fields.iter().map(|(_, field)| field));
@@ -6535,7 +7251,8 @@ pub(super) fn visit_frontend_expr<'e>(
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. }
             | FrontendExpr::LetThunk { value, body, .. }
             | FrontendExpr::While { cond: value, body }
@@ -6601,6 +7318,7 @@ fn visit_frontend_expr_mut(expr: &mut FrontendExpr, visit: &mut impl FnMut(&mut 
     let mut stack = vec![expr];
     while let Some(expr) = stack.pop() {
         visit(&mut *expr);
+        visit_effect_values_mut(expr, &mut |value| visit_frontend_expr_mut(value, visit));
         match expr {
             FrontendExpr::RecordMake { fields } => {
                 stack.extend(fields.iter_mut().map(|(_, field)| field));
@@ -6618,7 +7336,8 @@ fn visit_frontend_expr_mut(expr: &mut FrontendExpr, visit: &mut impl FnMut(&mut 
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. }
             | FrontendExpr::LetThunk { value, body, .. }
             | FrontendExpr::While { cond: value, body }
@@ -6682,6 +7401,7 @@ fn visit_frontend_expr_mut(expr: &mut FrontendExpr, visit: &mut impl FnMut(&mut 
 fn expr_has_tail_resumptive_handler(expr: &FrontendExpr) -> bool {
     let mut stack = vec![expr];
     while let Some(cur) = stack.pop() {
+        visit_effect_values(cur, &mut |value| stack.push(value));
         match cur {
             FrontendExpr::Var(_)
             | FrontendExpr::IntLit(_)
@@ -6691,7 +7411,8 @@ fn expr_has_tail_resumptive_handler(expr: &FrontendExpr) -> bool {
             | FrontendExpr::BigIntLit { .. }
             | FrontendExpr::FloatLit(_)
             | FrontendExpr::UnitLit
-            | FrontendExpr::Erased => {}
+            | FrontendExpr::Erased
+            | FrontendExpr::MakeEffectWitness { .. } => {}
             FrontendExpr::Let { value, body, .. } | FrontendExpr::LetThunk { value, body, .. } => {
                 stack.push(value);
                 stack.push(body);
@@ -6811,6 +7532,17 @@ fn collect_effect_escape_info(
     refs: &mut BTreeSet<String>,
     escaped: &mut BTreeSet<String>,
 ) {
+    visit_effect_values(expr, &mut |value| {
+        collect_effect_escape_info(
+            value,
+            defined_funcs,
+            caught,
+            shadowed,
+            uncaught,
+            refs,
+            escaped,
+        );
+    });
     match expr {
         FrontendExpr::Var(name) => {
             if defined_funcs.contains(name) && !shadowed.contains(name) {
@@ -6825,7 +7557,8 @@ fn collect_effect_escape_info(
         | FrontendExpr::BigIntLit { .. }
         | FrontendExpr::FloatLit(_)
         | FrontendExpr::UnitLit
-        | FrontendExpr::Erased => {}
+        | FrontendExpr::Erased
+        | FrontendExpr::MakeEffectWitness { .. } => {}
         FrontendExpr::Let {
             name, value, body, ..
         }

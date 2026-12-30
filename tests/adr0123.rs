@@ -21,7 +21,7 @@ use emet::typesys::check_project_dir;
 use emet::vfs::OsSourceProvider;
 use wasmtime::wasmtime;
 
-const EXPECTED_MIMOID_REV: &str = "fb775e01a6c0bed3d04fa6cf4c68834269005757";
+const EXPECTED_MIMOID_REV: &str = "5afe6f16ab3fcce23f9ce3bc829c0eb62ae7295b";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 
@@ -549,7 +549,7 @@ main = Haskell.toInt checkAll
 fn adr0123_host_call_v2_roundtrip_and_flag_guard() {
     assert_eq!(MCORE_BIN_FLAG_HOST_CALL_V2, 0x0080);
     // Emet ADR 0135 adds the origins (0x0100) and CAF (0x0200) tables.
-    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x03FF);
+    assert_eq!(MCORE_BIN_KNOWN_FLAGS_V2, 0x07FF);
 
     let module = FrontendCoreModule {
         schema_version: MCORE_IR_SCHEMA_VERSION_V2,

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use emet::compiler::{BuildConfig, EmitKind, TargetTriple, compile_package_to_artifacts};
 use wasmtime::wasmtime;
 
-const EXPECTED_MIMOID_REV: &str = "fb775e01a6c0bed3d04fa6cf4c68834269005757";
+const EXPECTED_MIMOID_REV: &str = "5afe6f16ab3fcce23f9ce3bc829c0eb62ae7295b";
 
 static TEST_SEQ: AtomicUsize = AtomicUsize::new(0);
 

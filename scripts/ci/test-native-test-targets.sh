@@ -69,7 +69,7 @@ case "$*" in
         ]}
     ' < "$TEST_TARGETS"
     ;;
-  'test --locked --test '* | 'test --locked --profile dev --test '*)
+  'test --locked --test '* | 'test --locked --profile dev --test '* | 'test --locked --no-fail-fast '*)
     printf '%s\n' "$@" >> "$TEST_ARGS"
     exit "${MOCK_TEST_FAIL:-0}"
     ;;
@@ -270,7 +270,7 @@ test "$(list 0)" = "$(printf '%s\n' adr0030 gamma)"
 test "$(list 1)" = "$(printf '%s\n' alpha zeta)"
 test "$(list wasi)" = "$(printf '%s\n' adr0037 adr0038 adr0039 adr0040 adr0041)"
 sh "$script" run 0
-test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --test adr0030 --test gamma)"
+test "$(cat "$TEST_ARGS")" = "$(printf '%s\n' test --locked --no-fail-fast --test adr0030 --test gamma)"
 
 printf '%s\n' aardvark >> "$TEST_TARGETS"
 test "$(list 0)" = "$(printf '%s\n' aardvark alpha zeta)"

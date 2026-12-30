@@ -13,6 +13,9 @@ use emet::eval::{EvalConfig, Value, compile_and_eval};
 
 use crate::wasmtime::wasmtime;
 
+#[path = "../support/native_spawn.rs"]
+mod native_spawn;
+
 pub const FILE: &str = "test.emet";
 
 /// The time after which a program that a test built is stopped.
@@ -90,20 +93,7 @@ pub fn host_target() -> Option<&'static str> {
 
 /// Starts `cmd`. On Linux a program that this process has just written is busy while a
 /// child that another test forked still has the file open, until that child calls `exec`.
-pub fn spawn(cmd: &mut Command) -> std::io::Result<std::process::Child> {
-    let start = Instant::now();
-    loop {
-        match cmd.spawn() {
-            Err(e)
-                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
-                    && start.elapsed() < Duration::from_secs(5) =>
-            {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            res => return res,
-        }
-    }
-}
+pub use native_spawn::spawn;
 
 /// Runs `cmd` for at most [`LIMIT`].
 pub fn run_limited(mut cmd: Command) -> Result<std::process::Output, String> {

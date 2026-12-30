@@ -3005,6 +3005,8 @@ mod imp {
             // SAFETY: each pointer in `stack` refers to a distinct AST node inside `expr`.
             let node = unsafe { &mut *ptr };
             f(node);
+            // The Haskell frontend does not emit Emet's effect witnesses.
+            #[allow(unreachable_patterns)]
             match node {
                 FrontendExpr::Var(_)
                 | FrontendExpr::IntLit(_)
@@ -3113,6 +3115,7 @@ mod imp {
                     stack.push(&mut **value);
                     stack.push(&mut **record);
                 }
+                _ => {}
             }
         }
     }
