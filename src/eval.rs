@@ -1486,6 +1486,31 @@ struct CtorDef {
     fields: CtorFields,
 }
 
+impl CtorDef {
+    /// The constructor as a value: a function, unless it has no fields.
+    fn value(&self) -> RuntimeVal {
+        if self.arity == 0 {
+            RuntimeVal::Data {
+                type_name: self.type_name.clone(),
+                ctor_name: self.ctor_name.clone(),
+                type_module: self.type_module.clone(),
+                fields: Fields::default(),
+                field_names: self.field_names.clone(),
+                test_registration: None,
+            }
+        } else {
+            RuntimeVal::PartialCtor {
+                type_name: self.type_name.clone(),
+                ctor_name: self.ctor_name.clone(),
+                type_module: self.type_module.clone(),
+                arity: self.arity,
+                field_names: self.field_names.clone(),
+                args: Fields::default(),
+            }
+        }
+    }
+}
+
 /// The types of the fields of a constructor, over the parameters of its data type.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CtorFields {
@@ -3984,6 +4009,16 @@ pub(crate) fn widen_value_for_type<'a>(
                 let map: BTreeMap<String, TypeExpr> =
                     ctor.type_params.iter().cloned().zip(ty_args).collect();
                 for (fval, fty) in fields.iter_mut().zip(ctor.field_types.iter()) {
+                    if crate::ir_counts::trial(3) {
+                        let whole = std::mem::replace(fval, Value::Unit);
+                        *fval = if map.is_empty() {
+                            widen_value_for_type(whole, Some(fty), ctor_fields)
+                        } else {
+                            let inst_fty = subst_type_expr(fty, &map);
+                            widen_value_for_type(whole, Some(&inst_fty), ctor_fields)
+                        };
+                        continue;
+                    }
                     let inst_fty = subst_type_expr(fty, &map);
                     *fval = widen_value_for_type(fval.clone(), Some(&inst_fty), ctor_fields);
                 }
@@ -5766,7 +5801,45 @@ impl EvalProfilerState {
     }
 }
 
+/// What [`Machine::direct`] reached.
+enum Direct {
+    Val(RuntimeVal),
+    /// The next step of an evaluation that needs frames.
+    Stuck(Control),
+}
+
+impl Direct {
+    fn into_control(self) -> Control {
+        match self {
+            Self::Val(val) => Control::ApplyVal { val, tail: false },
+            Self::Stuck(control) => control,
+        }
+    }
+}
+
+/// How deep [`Machine::direct`] goes into an expression, which uses the stack.
+const MAX_DIRECT_DEPTH: usize = 16;
+
+/// The field `field` of a record.
+fn field_of(val: &RuntimeVal, field: &str) -> EvalRes<RuntimeVal> {
+    if let RuntimeVal::Data {
+        fields,
+        field_names: Some(names),
+        ..
+    } = val
+        && let Some(idx) = names.iter().position(|name| name == field)
+    {
+        return Ok(fields[idx].clone());
+    }
+    Err(Machine::err(
+        "E02108",
+        format!("field `{field}` not found on value"),
+    ))
+}
+
 struct Machine<'a> {
+    /// Whether [`Machine::direct`] merges steps.
+    merges_steps: bool,
     program: &'a Program,
     config: &'a EvalConfig,
     effective_config: EvalConfig,
@@ -5935,6 +6008,7 @@ impl<'a> Machine<'a> {
             stats: EvalStats::default(),
             profiler,
             executed: crate::ir_counts::Executed::start(),
+            merges_steps: crate::ir_counts::trial(4),
             order,
             _reentrant_guard: reentrant_guard,
             non_tail_depth: 0,
@@ -5955,6 +6029,7 @@ impl<'a> Machine<'a> {
             stats: EvalStats::default(),
             profiler: None,
             executed: crate::ir_counts::Executed::start(),
+            merges_steps: crate::ir_counts::trial(4),
             order: ValueOrder::new(
                 self.program,
                 Rc::new(StepMeter::new(self.effective_config.step_limit, None)),
@@ -6363,6 +6438,307 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Evaluates `expr` as far as no other frame than those around it is needed. It makes the
+    /// steps that [`Self::step_eval`] and [`Self::step_frame`] would make, and counts each of
+    /// them. A caller that gets [`Direct::Stuck`] puts its own frame below those that were
+    /// pushed since it called.
+    fn direct(&mut self, expr: &EvalExprRef, env: &Env, depth: usize) -> EvalRes<Direct> {
+        let stuck = || {
+            Ok(Direct::Stuck(Control::Eval {
+                expr: expr.clone(),
+                env: env.clone(),
+                tail: false,
+            }))
+        };
+        if !self.merges_steps || depth == MAX_DIRECT_DEPTH {
+            return stuck();
+        }
+        let val = match &**expr {
+            EvalExpr::Unit => RuntimeVal::Unit,
+            EvalExpr::Bool(b) => RuntimeVal::Bool(*b),
+            EvalExpr::Nat(n) => RuntimeVal::Nat(n.clone()),
+            EvalExpr::Rat(r) => RuntimeVal::Rat(r.clone()),
+            EvalExpr::Floating(x) => RuntimeVal::Floating(*x),
+            EvalExpr::Char(c) => RuntimeVal::Char(*c),
+            EvalExpr::String(s) => RuntimeVal::String(s.clone()),
+            EvalExpr::Symbol(s) => RuntimeVal::Symbol(s.clone()),
+            EvalExpr::Var {
+                name,
+                is_local: true,
+                ..
+            } => match env.lookup(name) {
+                Some(RuntimeVal::PartialFn { fn_def, args, .. })
+                    if fn_def.arity == 0 && args.is_empty() =>
+                {
+                    return stuck();
+                }
+                Some(RuntimeVal::BuiltinFn { arity: 0, .. }) | None => return stuck(),
+                Some(val) => val,
+            },
+            EvalExpr::Var {
+                is_local: false,
+                global_target: EvalGlobalTarget::FnIdx(idx),
+                ..
+            } if self.program.fn_table[*idx].arity > 0 => RuntimeVal::PartialFn {
+                fn_def: Rc::clone(&self.program.fn_table[*idx]),
+                defining: None,
+                args: Fields::default(),
+            },
+            EvalExpr::Var {
+                is_local: false,
+                global_target: EvalGlobalTarget::Builtin { canonical, arity },
+                ..
+            }
+            | EvalExpr::Qualified(EvalQualifiedTarget::Builtin { canonical, arity })
+                if *arity > 0 =>
+            {
+                RuntimeVal::BuiltinFn {
+                    name: canonical.as_ref().to_owned(),
+                    arity: *arity,
+                    args: Fields::default(),
+                }
+            }
+            EvalExpr::Con(name) => match self.program.lookup_ctor(env, name) {
+                Some(cdef) => cdef.value(),
+                None => return stuck(),
+            },
+            EvalExpr::BinOp { op, lhs, rhs, ty } => {
+                self.tick()?;
+                let ty = ty
+                    .as_ref()
+                    .and_then(|ty| ty.resolve(env, &self.program.classes));
+                return self.direct_binop(*op, ty, lhs, rhs, env, depth + 1);
+            }
+            EvalExpr::FieldAccess { target, field } => {
+                self.tick()?;
+                return self.direct_field(target, field, env, depth + 1);
+            }
+            _ => return stuck(),
+        };
+        self.tick()?;
+        Ok(Direct::Val(val))
+    }
+
+    /// The value that a frame which needs an evaluated value receives after `val`, when that
+    /// takes no evaluation. Counts the steps of the frame.
+    fn direct_forced(&mut self, val: RuntimeVal) -> EvalRes<Result<RuntimeVal, RuntimeVal>> {
+        self.tick()?;
+        let RuntimeVal::Thunk(thunk) = &val else {
+            return Ok(Ok(val));
+        };
+        match thunk.map_done(Clone::clone) {
+            Some(done) if !matches!(done, RuntimeVal::Thunk(_)) => {
+                if let Some(ref mut p) = self.profiler {
+                    p.on_thunk_memo_hit();
+                }
+                self.tick()?;
+                Ok(Ok(done))
+            }
+            _ => Ok(Err(val)),
+        }
+    }
+
+    fn direct_binop(
+        &mut self,
+        op: BinOp,
+        ty: Option<FixedTy>,
+        lhs: &EvalExprRef,
+        rhs: &EvalExprRef,
+        env: &Env,
+        depth: usize,
+    ) -> EvalRes<Direct> {
+        let base = self.kont.len();
+        let frame = || Frame::BinOpLhs {
+            op,
+            ty,
+            rhs: rhs.clone(),
+            env: env.clone(),
+        };
+        let left = match self.direct(lhs, env, depth)? {
+            Direct::Val(val) if keeps_lazy_operand(op, &val) => {
+                self.tick()?;
+                val
+            }
+            Direct::Val(val) => match self.direct_forced(val)? {
+                Ok(val) => val,
+                Err(thunk) => {
+                    self.kont.push(frame());
+                    return Ok(Direct::Stuck(self.force_or_continue(thunk, false)?));
+                }
+            },
+            Direct::Stuck(control) => {
+                self.kont.insert(base, frame());
+                return Ok(Direct::Stuck(control));
+            }
+        };
+        self.direct_right(op, ty, left, rhs, env, depth)
+    }
+
+    /// Continues a binary operator whose left operand is `lhs`.
+    fn direct_right(
+        &mut self,
+        op: BinOp,
+        ty: Option<FixedTy>,
+        lhs: RuntimeVal,
+        rhs: &EvalExprRef,
+        env: &Env,
+        depth: usize,
+    ) -> EvalRes<Direct> {
+        let base = self.kont.len();
+        let control = match self.direct(rhs, env, depth)? {
+            Direct::Val(val) if keeps_lazy_operand(op, &val) => {
+                self.kont.push(Frame::BinOpRhs { op, lhs, ty });
+                Control::ApplyVal { val, tail: false }
+            }
+            Direct::Val(val) => match self.direct_forced(val)? {
+                Ok(rhs) => self.apply_binop(op, ty, lhs, rhs, false)?,
+                Err(thunk) => {
+                    self.kont.push(Frame::BinOpRhs { op, lhs, ty });
+                    self.force_or_continue(thunk, false)?
+                }
+            },
+            Direct::Stuck(control) => {
+                self.kont.insert(base, Frame::BinOpRhs { op, lhs, ty });
+                control
+            }
+        };
+        Ok(match control {
+            Control::ApplyVal { val, .. } if self.kont.len() == base => Direct::Val(val),
+            control => Direct::Stuck(control),
+        })
+    }
+
+    fn direct_field(
+        &mut self,
+        target: &EvalExprRef,
+        field: &Rc<str>,
+        env: &Env,
+        depth: usize,
+    ) -> EvalRes<Direct> {
+        let base = self.kont.len();
+        let frame = || Frame::FieldAccess {
+            field: Rc::clone(field),
+        };
+        match self.direct(target, env, depth)? {
+            Direct::Val(val) => match self.direct_forced(val)? {
+                Ok(val) => field_of(&val, field).map(Direct::Val),
+                Err(thunk) => {
+                    self.kont.push(frame());
+                    Ok(Direct::Stuck(self.force_or_continue(thunk, false)?))
+                }
+            },
+            Direct::Stuck(control) => {
+                self.kont.insert(base, frame());
+                Ok(Direct::Stuck(control))
+            }
+        }
+    }
+
+    /// The value of a condition, or the control that evaluates it above `frame`.
+    fn direct_condition(
+        &mut self,
+        cond: &EvalExprRef,
+        env: &Env,
+        frame: impl FnOnce() -> Frame,
+    ) -> EvalRes<Direct> {
+        let base = self.kont.len();
+        match self.direct(cond, env, 0)? {
+            Direct::Val(val) => match self.direct_forced(val)? {
+                Ok(val) => Ok(Direct::Val(val)),
+                Err(thunk) => {
+                    self.kont.push(frame());
+                    Ok(Direct::Stuck(self.force_or_continue(thunk, false)?))
+                }
+            },
+            Direct::Stuck(control) => {
+                self.kont.insert(base, frame());
+                Ok(Direct::Stuck(control))
+            }
+        }
+    }
+
+    /// Evaluates the elements after those in `done` that need no frame. `Err` has the
+    /// control that evaluates the element before `idx`, whose frame belongs at `base`.
+    fn direct_elements<T>(
+        &mut self,
+        elems: &[T],
+        expr_of: impl Fn(&T) -> &EvalExprRef,
+        done: &mut Vec<RuntimeVal>,
+        idx: &mut usize,
+        env: &Env,
+    ) -> EvalRes<Option<Control>> {
+        while let Some(elem) = elems.get(*idx) {
+            *idx += 1;
+            match self.direct(expr_of(elem), env, 0)? {
+                Direct::Val(val) => {
+                    self.tick()?;
+                    done.push(val);
+                }
+                Direct::Stuck(control) => return Ok(Some(control)),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Evaluates the elements of a tuple from `idx`. The value of the last element comes with
+    /// `tail` false, and so does the tuple.
+    fn make_tuple(
+        &mut self,
+        mut done: Vec<RuntimeVal>,
+        elems: Rc<[EvalExprRef]>,
+        mut idx: usize,
+        env: Env,
+    ) -> EvalRes<Control> {
+        let base = self.kont.len();
+        if let Some(control) =
+            self.direct_elements(&elems, |elem| elem, &mut done, &mut idx, &env)?
+        {
+            let frame = Frame::MakeTuple {
+                done,
+                elems,
+                idx,
+                env,
+            };
+            self.kont.insert(base, frame);
+            return Ok(control);
+        }
+        Ok(Control::ApplyVal {
+            val: RuntimeVal::Tuple(done.into()),
+            tail: false,
+        })
+    }
+
+    /// Evaluates the elements of a list from `idx`.
+    fn make_list(
+        &mut self,
+        mut done: Vec<RuntimeVal>,
+        elems: Rc<[EvalExprRef]>,
+        mut idx: usize,
+        env: Env,
+    ) -> EvalRes<Control> {
+        let base = self.kont.len();
+        if let Some(control) =
+            self.direct_elements(&elems, |elem| elem, &mut done, &mut idx, &env)?
+        {
+            let frame = Frame::MakeList {
+                done,
+                elems,
+                idx,
+                env,
+            };
+            self.kont.insert(base, frame);
+            return Ok(control);
+        }
+        let mut acc = Rc::new(ListCell::nil());
+        for item in done.into_iter().rev() {
+            acc = Rc::new(ListCell::cons(item, acc));
+        }
+        Ok(Control::ApplyVal {
+            val: RuntimeVal::List(acc),
+            tail: false,
+        })
+    }
+
     fn step_eval(&mut self, expr: EvalExprRef, env: Env, tail: bool) -> EvalRes<Control> {
         match &*expr {
             EvalExpr::Unit => Ok(Control::ApplyVal {
@@ -6440,26 +6816,10 @@ impl<'a> Machine<'a> {
                     }
                     return Err(Self::err("E02102", format!("unbound constructor `{name}`")));
                 };
-                let val = if cdef.arity == 0 {
-                    RuntimeVal::Data {
-                        type_name: cdef.type_name.clone(),
-                        ctor_name: cdef.ctor_name.clone(),
-                        type_module: cdef.type_module.clone(),
-                        fields: Fields::default(),
-                        field_names: cdef.field_names.clone(),
-                        test_registration: None,
-                    }
-                } else {
-                    RuntimeVal::PartialCtor {
-                        type_name: cdef.type_name.clone(),
-                        ctor_name: cdef.ctor_name.clone(),
-                        type_module: cdef.type_module.clone(),
-                        arity: cdef.arity,
-                        field_names: cdef.field_names.clone(),
-                        args: Fields::default(),
-                    }
-                };
-                Ok(Control::ApplyVal { val, tail })
+                Ok(Control::ApplyVal {
+                    val: cdef.value(),
+                    tail,
+                })
             }
             EvalExpr::Neg(inner) => {
                 self.kont.push(Frame::UnaryNeg);
@@ -6470,17 +6830,25 @@ impl<'a> Machine<'a> {
                 })
             }
             EvalExpr::ShortCircuit { is_or, lhs, rhs } => {
-                self.kont.push(Frame::ShortCircuit {
+                let left = self.direct_condition(lhs, &env, || Frame::ShortCircuit {
                     is_or: *is_or,
                     rhs: rhs.clone(),
                     env: env.clone(),
                     tail,
-                });
-                Ok(Control::Eval {
-                    expr: lhs.clone(),
-                    env,
-                    tail: false,
-                })
+                })?;
+                match left {
+                    Direct::Stuck(control) => Ok(control),
+                    Direct::Val(RuntimeVal::Bool(b)) if b == *is_or => Ok(Control::ApplyVal {
+                        val: RuntimeVal::Bool(b),
+                        tail,
+                    }),
+                    Direct::Val(RuntimeVal::Bool(_)) => Ok(Control::Eval {
+                        expr: rhs.clone(),
+                        env,
+                        tail,
+                    }),
+                    Direct::Val(_) => Err(Self::err("E02101", "logical operator requires `Bool`")),
+                }
             }
             EvalExpr::InRange { value, ty } => {
                 let ty = ty.resolve(&env, &self.program.classes);
@@ -6543,36 +6911,32 @@ impl<'a> Machine<'a> {
                 })
             }
             EvalExpr::BinOp { op, lhs, rhs, ty } => {
-                self.kont.push(Frame::BinOpLhs {
-                    op: *op,
-                    ty: ty
-                        .as_ref()
-                        .and_then(|ty| ty.resolve(&env, &self.program.classes)),
-                    rhs: rhs.clone(),
-                    env: env.clone(),
-                });
-                Ok(Control::Eval {
-                    expr: lhs.clone(),
-                    env,
-                    tail: false,
-                })
+                let ty = ty
+                    .as_ref()
+                    .and_then(|ty| ty.resolve(&env, &self.program.classes));
+                self.direct_binop(*op, ty, lhs, rhs, &env, 0)
+                    .map(Direct::into_control)
             }
             EvalExpr::Ternary {
                 cond,
                 then_br,
                 else_br,
             } => {
-                self.kont.push(Frame::TernaryCond {
+                let cond = self.direct_condition(cond, &env, || Frame::TernaryCond {
                     then_br: then_br.clone(),
                     else_br: else_br.clone(),
                     env: env.clone(),
                     tail,
-                });
-                Ok(Control::Eval {
-                    expr: cond.clone(),
-                    env,
-                    tail: false,
-                })
+                })?;
+                match cond {
+                    Direct::Stuck(control) => Ok(control),
+                    Direct::Val(RuntimeVal::Bool(b)) => Ok(Control::Eval {
+                        expr: if b { then_br } else { else_br }.clone(),
+                        env,
+                        tail,
+                    }),
+                    Direct::Val(_) => Err(Self::err("E02101", "ternary condition must be `Bool`")),
+                }
             }
             EvalExpr::App { head, args, range } => {
                 if let EvalExpr::Var {
@@ -6604,31 +6968,33 @@ impl<'a> Machine<'a> {
                         };
                     }
                 }
-                self.kont.push(Frame::AppHead {
+                let callee = self.direct_condition(head, &env, || Frame::AppHead {
                     range: *range,
                     args: Rc::clone(args),
                     env: env.clone(),
                     tail,
-                });
-                Ok(Control::Eval {
-                    expr: head.clone(),
-                    env,
-                    tail: false,
-                })
+                })?;
+                let callee = match callee {
+                    Direct::Stuck(control) => return Ok(control),
+                    Direct::Val(callee) => callee,
+                };
+                let prev_len = match &callee {
+                    RuntimeVal::PartialFn { args: prev, .. } => prev.len(),
+                    _ => 0,
+                };
+                let evaluated = Vec::with_capacity(args.len());
+                let args = Rc::clone(args);
+                match self
+                    .advance_app_args(*range, callee, evaluated, args, 0, prev_len, env, tail)?
+                {
+                    StepResult::Next(ctrl) => Ok(ctrl),
+                    StepResult::Done(val) => Ok(Control::ApplyVal { val, tail }),
+                }
             }
             EvalExpr::Tuple(elems) => {
-                if let Some(first) = elems.first() {
-                    self.kont.push(Frame::MakeTuple {
-                        done: Vec::with_capacity(elems.len()),
-                        elems: Rc::clone(elems),
-                        idx: 1,
-                        env: env.clone(),
-                    });
-                    Ok(Control::Eval {
-                        expr: first.clone(),
-                        env,
-                        tail: false,
-                    })
+                if !elems.is_empty() {
+                    let done = Vec::with_capacity(elems.len());
+                    self.make_tuple(done, Rc::clone(elems), 0, env)
                 } else {
                     Ok(Control::ApplyVal {
                         val: RuntimeVal::Unit,
@@ -6637,18 +7003,9 @@ impl<'a> Machine<'a> {
                 }
             }
             EvalExpr::List(elems) => {
-                if let Some(first) = elems.first() {
-                    self.kont.push(Frame::MakeList {
-                        done: Vec::with_capacity(elems.len()),
-                        elems: Rc::clone(elems),
-                        idx: 1,
-                        env: env.clone(),
-                    });
-                    Ok(Control::Eval {
-                        expr: first.clone(),
-                        env,
-                        tail: false,
-                    })
+                if !elems.is_empty() {
+                    let done = Vec::with_capacity(elems.len());
+                    self.make_list(done, Rc::clone(elems), 0, env)
                 } else {
                     Ok(Control::ApplyVal {
                         val: RuntimeVal::List(Rc::new(ListCell::nil())),
@@ -6714,16 +7071,9 @@ impl<'a> Machine<'a> {
                     tail: false,
                 })
             }
-            EvalExpr::FieldAccess { target, field } => {
-                self.kont.push(Frame::FieldAccess {
-                    field: Rc::clone(field),
-                });
-                Ok(Control::Eval {
-                    expr: target.clone(),
-                    env,
-                    tail: false,
-                })
-            }
+            EvalExpr::FieldAccess { target, field } => self
+                .direct_field(target, field, &env, 0)
+                .map(Direct::into_control),
             EvalExpr::FieldChain {
                 root_var,
                 root_is_local,
@@ -6783,29 +7133,30 @@ impl<'a> Machine<'a> {
                         });
                     }
                 }
-                self.kont.push(Frame::FieldAccess {
-                    field: Rc::clone(field),
-                });
-                Ok(Control::Eval {
-                    expr: target.clone(),
-                    env,
-                    tail: false,
-                })
+                self.direct_field(target, field, &env, 0)
+                    .map(Direct::into_control)
             }
             EvalExpr::Case {
                 scrutinee,
                 branches,
             } => {
-                self.kont.push(Frame::CaseScrutinee {
-                    branches: Rc::clone(branches),
-                    env: env.clone(),
-                    tail,
-                });
-                Ok(Control::Eval {
-                    expr: scrutinee.clone(),
-                    env,
-                    tail: false,
-                })
+                let base = self.kont.len();
+                match self.direct(scrutinee, &env, 0)? {
+                    Direct::Val(val) => {
+                        self.tick()?;
+                        self.tick()?;
+                        self.step_match_case(val, Rc::clone(branches), 0, env, tail)
+                    }
+                    Direct::Stuck(control) => {
+                        let frame = Frame::CaseScrutinee {
+                            branches: Rc::clone(branches),
+                            env,
+                            tail,
+                        };
+                        self.kont.insert(base, frame);
+                        Ok(control)
+                    }
+                }
             }
             EvalExpr::Assume { cond, body } => match self.config.assume_mode {
                 AssumeMode::Trust => Ok(Control::Eval {
@@ -8069,12 +8420,8 @@ impl<'a> Machine<'a> {
                     self.kont.push(Frame::BinOpLhs { op, rhs, env, ty });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                self.kont.push(Frame::BinOpRhs { op, lhs: val, ty });
-                Ok(StepResult::Next(Control::Eval {
-                    expr: rhs,
-                    env,
-                    tail: false,
-                }))
+                self.direct_right(op, ty, val, &rhs, &env, 0)
+                    .map(|next| StepResult::Next(next.into_control()))
             }
             Frame::BinOpRhs { op, lhs, ty } => {
                 if let RuntimeVal::Thunk(thunk) = &val
@@ -8222,25 +8569,7 @@ impl<'a> Machine<'a> {
                 env,
             } => {
                 done.push(val);
-                if let Some(next_expr) = elems.get(idx) {
-                    let next_expr = next_expr.clone();
-                    self.kont.push(Frame::MakeTuple {
-                        done,
-                        elems,
-                        idx: idx + 1,
-                        env: env.clone(),
-                    });
-                    Ok(StepResult::Next(Control::Eval {
-                        expr: next_expr,
-                        env,
-                        tail: false,
-                    }))
-                } else {
-                    Ok(StepResult::Next(Control::ApplyVal {
-                        val: RuntimeVal::Tuple(done.into()),
-                        tail,
-                    }))
-                }
+                self.make_tuple(done, elems, idx, env).map(StepResult::Next)
             }
             Frame::MakeList {
                 mut done,
@@ -8249,29 +8578,7 @@ impl<'a> Machine<'a> {
                 env,
             } => {
                 done.push(val);
-                if let Some(next_expr) = elems.get(idx) {
-                    let next_expr = next_expr.clone();
-                    self.kont.push(Frame::MakeList {
-                        done,
-                        elems,
-                        idx: idx + 1,
-                        env: env.clone(),
-                    });
-                    Ok(StepResult::Next(Control::Eval {
-                        expr: next_expr,
-                        env,
-                        tail: false,
-                    }))
-                } else {
-                    let mut acc = Rc::new(ListCell::nil());
-                    for item in done.into_iter().rev() {
-                        acc = Rc::new(ListCell::cons(item, acc));
-                    }
-                    Ok(StepResult::Next(Control::ApplyVal {
-                        val: RuntimeVal::List(acc),
-                        tail,
-                    }))
-                }
+                self.make_list(done, elems, idx, env).map(StepResult::Next)
             }
             Frame::MakeRecord {
                 ctor_name,
@@ -8498,23 +8805,8 @@ impl<'a> Machine<'a> {
                     self.kont.push(Frame::FieldAccess { field });
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
-                if let RuntimeVal::Data {
-                    fields,
-                    field_names: Some(names),
-                    ..
-                } = val
-                    && let Some(idx) = names.iter().position(|n| n.as_str() == field.as_ref())
-                {
-                    let extracted = fields[idx].clone();
-                    return Ok(StepResult::Next(Control::ApplyVal {
-                        val: extracted,
-                        tail,
-                    }));
-                }
-                Err(Self::err(
-                    "E02108",
-                    format!("field `{field}` not found on value"),
-                ))
+                let val = field_of(&val, &field)?;
+                Ok(StepResult::Next(Control::ApplyVal { val, tail }))
             }
             Frame::CaseScrutinee {
                 branches,
@@ -8862,21 +9154,27 @@ impl<'a> Machine<'a> {
                 let thunk = ResolvedThunk::lazy(arg_expr, env.clone());
                 evaluated.push(RuntimeVal::Thunk(thunk));
             } else {
-                self.kont.push(Frame::AppArg {
-                    range,
-                    callee,
-                    evaluated,
-                    args,
-                    idx,
-                    prev_len,
-                    env: env.clone(),
-                    tail,
-                });
-                return Ok(StepResult::Next(Control::Eval {
-                    expr: arg_expr,
-                    env,
-                    tail: false,
-                }));
+                let base = self.kont.len();
+                match self.direct(&arg_expr, &env, 0)? {
+                    Direct::Val(val) => {
+                        self.tick()?;
+                        evaluated.push(val);
+                    }
+                    Direct::Stuck(control) => {
+                        let frame = Frame::AppArg {
+                            range,
+                            callee,
+                            evaluated,
+                            args,
+                            idx,
+                            prev_len,
+                            env,
+                            tail,
+                        };
+                        self.kont.insert(base, frame);
+                        return Ok(StepResult::Next(control));
+                    }
+                }
             }
         }
 

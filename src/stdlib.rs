@@ -4,7 +4,7 @@
 //! Excludes `IO`, `unsafePerformIO`, `Floating`, and `RealFloat`.
 //! All external side effects are expressed via Koka-style algebraic effect rows.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::OnceLock;
 
 use crate::diagnostic::DiagnosticBag;
@@ -7913,7 +7913,20 @@ pub fn lookup_qualified_segs(segs: &[String]) -> Option<StdExportSig> {
 /// Looks up a standard library export by its canonical name (e.g. `"Maybe.bind"`).
 #[must_use]
 pub fn lookup_by_canonical(canonical: &str) -> Option<StdExportSig> {
-    std_exports().copied().find(|e| e.canonical == canonical)
+    static BY_NAME: OnceLock<HashMap<&'static str, StdExportSig>> = OnceLock::new();
+    if !crate::ir_counts::trial(5) {
+        return std_exports().copied().find(|e| e.canonical == canonical);
+    }
+    BY_NAME
+        .get_or_init(|| {
+            let mut by_name = HashMap::new();
+            for export in std_exports() {
+                by_name.entry(export.canonical).or_insert(*export);
+            }
+            by_name
+        })
+        .get(canonical)
+        .copied()
 }
 
 const EMBEDDED_STD_MODULES: &[(&str, &str)] = &[

@@ -8,7 +8,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::slice;
 use std::sync::Arc;
 
-use crate::cbor::{encode_cbor, parse_cbor};
+use crate::cbor::{CborError, CborWriter, encode_cbor, parse_cbor};
 use crate::compiler::TargetTriple;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{
@@ -22,7 +22,7 @@ use crate::embed::{
     lint_project_with_options, references_at_with_options, rename_at_with_options,
     semantic_tokens_with_options, type_definition_at_with_options,
 };
-use crate::eval::{DEFAULT_STEP_LIMIT, EvalConfig, HostEffectHandler, Value};
+use crate::eval::{DEFAULT_STEP_LIMIT, EvalConfig, EvalOutcome, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
 use crate::floating::Floating;
 use crate::json::JsonValue;
@@ -635,6 +635,12 @@ unsafe fn emet_call_cbor_inner(
         };
 
         match outcome_res {
+            Ok(outcome) if crate::ir_counts::trial(2) => {
+                crate::ir_counts::phase("call: value to cbor", || {
+                    write_outcome(out_resp_cbor, &outcome);
+                });
+                0
+            }
             Ok(outcome) => {
                 let stats_obj = JsonValue::Object(vec![
                     (
@@ -1466,6 +1472,129 @@ fn diagnostics_to_json(bag: &DiagnosticBag) -> JsonValue {
         })
         .collect();
     JsonValue::Array(arr)
+}
+
+/// Writes the response of a call. The bytes are those of the JSON value that
+/// [`value_to_json`] gives, but no such value is made.
+fn write_outcome(out: *mut EmetBytes, outcome: &EvalOutcome) {
+    if out.is_null() {
+        return;
+    }
+    let encode = || -> Result<Vec<u8>, CborError> {
+        let mut to = CborWriter::default();
+        let stats = &outcome.result.stats;
+        to.object(4)?;
+        to.text("ok");
+        to.bool(true);
+        to.text("value");
+        write_value(&outcome.result.value, &mut to)?;
+        to.text("stats");
+        to.object(3)?;
+        to.text("steps");
+        to.number(&stats.steps.to_string());
+        to.text("tail_calls");
+        to.number(&stats.tail_calls.to_string());
+        to.text("max_non_tail_depth");
+        to.number(&stats.max_non_tail_depth.to_string());
+        to.end();
+        to.text("exit_code");
+        match outcome.exit_code {
+            None => to.null(),
+            Some(code) => to.number(&code.to_string()),
+        }
+        to.end();
+        Ok(to.into_bytes())
+    };
+    if let Ok(bytes) = encode() {
+        unsafe {
+            *out = EmetBytes::from_vec(bytes);
+        }
+    }
+}
+
+/// Writes `val` as [`value_to_json`] and the encoder of JSON values write it.
+fn write_value(val: &Value, to: &mut CborWriter) -> Result<(), CborError> {
+    fn tagged(tag: &str, text: &str, to: &mut CborWriter) -> Result<(), CborError> {
+        to.object(1)?;
+        to.text(tag);
+        to.text(text);
+        to.end();
+        Ok(())
+    }
+    fn array(items: &[Value], to: &mut CborWriter) -> Result<(), CborError> {
+        to.array(items.len())?;
+        for item in items {
+            write_value(item, to)?;
+        }
+        to.end();
+        Ok(())
+    }
+    match val {
+        Value::Unit => to.null(),
+        Value::Bool(b) => to.bool(*b),
+        Value::Nat(n) => match n.to_u64() {
+            Some(n) => to.uint(n),
+            None => tagged("$nat", &n.to_string(), to)?,
+        },
+        Value::Int(i) => {
+            let text = i.to_string();
+            if text.parse::<i64>().is_ok() {
+                to.number(&text);
+            } else {
+                tagged("$int", &text, to)?;
+            }
+        }
+        Value::Rat(r) => tagged("$rat", &r.to_string(), to)?,
+        Value::String(s) => to.text(s),
+        Value::Text(text) => tagged("$text", text, to)?,
+        Value::Symbol(s) => tagged("$symbol", s, to)?,
+        Value::Function(name) => tagged("$function", name, to)?,
+        Value::Tuple(xs) => {
+            to.object(1)?;
+            to.text("$tuple");
+            array(xs, to)?;
+            to.end();
+        }
+        Value::List(xs) => array(xs, to)?,
+        Value::Data {
+            type_name,
+            ctor_name,
+            type_module,
+            fields,
+            field_names,
+        } => {
+            to.object(1)?;
+            to.text("$data");
+            to.object(4 + usize::from(field_names.is_some()))?;
+            to.text("type");
+            to.text(type_name);
+            to.text("ctor");
+            to.text(ctor_name);
+            to.text("module");
+            match type_module {
+                None => to.null(),
+                Some(module) => to.text(module),
+            }
+            to.text("fields");
+            array(fields, to)?;
+            if let Some(names) = field_names {
+                to.text("field_names");
+                to.array(names.len())?;
+                for name in names {
+                    to.text(name);
+                }
+                to.end();
+            }
+            to.end();
+            to.end();
+        }
+        Value::Float(_)
+        | Value::Double(_)
+        | Value::Char(_)
+        | Value::ByteString(_)
+        | Value::HostOpaque { .. } => to.json(&value_to_json(val))?,
+    }
+    Ok(())
 }
 
 fn value_to_json(val: &Value) -> JsonValue {

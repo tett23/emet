@@ -843,6 +843,7 @@ impl<'a> Methods<'a> {
             stats: EvalStats::default(),
             profiler: None,
             executed: crate::ir_counts::Executed::start(),
+            merges_steps: crate::ir_counts::trial(4),
             order: ValueOrder::new(self.program, Rc::clone(meter)),
             _reentrant_guard: None,
             non_tail_depth: self.depth,
