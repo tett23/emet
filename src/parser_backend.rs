@@ -69,6 +69,7 @@ impl HostParser {
             )))
         } else {
             let bytes = unsafe { std::slice::from_raw_parts(out, out_len) };
+            crate::ffi_record::event(b'P', 0, rc, &[source.as_bytes(), bytes]);
             match rc {
                 0 | 1 => decode_peg_cbor(bytes),
                 other => Err(backend_error(format!(

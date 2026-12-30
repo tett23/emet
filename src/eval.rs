@@ -387,6 +387,9 @@ impl std::ops::Deref for EvalExprRef {
 impl EvalExprRef {
     #[inline]
     fn new(expr: EvalExpr) -> Self {
+        if crate::ir_counts::enabled() {
+            crate::ir_counts::made(expr.kind());
+        }
         Self(Rc::new(expr))
     }
 }
@@ -560,6 +563,73 @@ enum EvalExpr {
     /// A lambda, an unnamed function of one equation whose value captures the
     /// environment where the lambda is evaluated (Emet ADR 0079).
     Lambda(Rc<FnDef>),
+}
+
+impl EvalExpr {
+    /// The name of the instruction in the counts of [`crate::ir_counts`].
+    fn kind(&self) -> crate::ir_counts::Kind {
+        match self {
+            Self::Unit { .. } => "Unit",
+            Self::Bool { .. } => "Bool",
+            Self::Nat { .. } => "Nat",
+            Self::Rat { .. } => "Rat",
+            Self::Floating { .. } => "Floating",
+            Self::Char { .. } => "Char",
+            Self::String { .. } => "String",
+            Self::Symbol { .. } => "Symbol",
+            Self::Qualified { .. } => "Qualified",
+            Self::EvidenceMethod { .. } => "EvidenceMethod",
+            Self::EvidenceFn { .. } => "EvidenceFn",
+            Self::Comparison { .. } => "Comparison",
+            Self::Joined { .. } => "Joined",
+            Self::DeclaredMethod { .. } => "DeclaredMethod",
+            Self::Con { .. } => "Con",
+            Self::Tuple { .. } => "Tuple",
+            Self::List { .. } => "List",
+            Self::Record { .. } => "Record",
+            Self::AnonRecord { .. } => "AnonRecord",
+            Self::RecordUpdate { .. } => "RecordUpdate",
+            Self::FieldAccess { .. } => "FieldAccess",
+            Self::FieldChain { .. } => "FieldChain",
+            Self::Neg { .. } => "Neg",
+            Self::Lazy { .. } => "Lazy",
+            Self::BinOp { .. } => "BinOp",
+            Self::InRange { .. } => "InRange",
+            Self::OpenLiteral { .. } => "OpenLiteral",
+            Self::NumberMethod { .. } => "NumberMethod",
+            Self::LocalEvidence { .. } => "LocalEvidence",
+            Self::ShortCircuit { .. } => "ShortCircuit",
+            Self::Ternary { .. } => "Ternary",
+            Self::Case { .. } => "Case",
+            Self::Assume { .. } => "Assume",
+            Self::Perform { .. } => "Perform",
+            Self::Handle { .. } => "Handle",
+            Self::Resume { .. } => "Resume",
+            Self::Lambda { .. } => "Lambda",
+            Self::Var { is_local: true, .. } => "VarLocal",
+            Self::Var {
+                global_target: EvalGlobalTarget::Unresolved,
+                ..
+            } => "VarUnresolved",
+            Self::Var { .. } => "VarGlobal",
+            Self::App { head, .. } => match &**head {
+                Self::Var {
+                    is_local: false,
+                    global_target: EvalGlobalTarget::FnIdx(_),
+                    ..
+                } => "AppFn",
+                Self::Var {
+                    is_local: false,
+                    global_target: EvalGlobalTarget::Builtin { .. },
+                    ..
+                } => "AppBuiltin",
+                Self::Qualified(EvalQualifiedTarget::Builtin { .. }) => "AppBuiltin",
+                Self::Con(_) => "AppCon",
+                Self::Var { is_local: true, .. } => "AppLocal",
+                _ => "AppOther",
+            },
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1304,6 +1374,36 @@ impl Env {
         )
     }
 
+    /// The number of scopes between this one and the one that binds `name`.
+    fn depth_of(&self, name: &str) -> usize {
+        let mut depth = 0;
+        let mut cur = Some(self);
+        while let Some(node) = cur {
+            let (found, parent) = match &*node.0 {
+                EnvNode::Scope {
+                    bindings, parent, ..
+                } => (bindings.contains_key(name), parent.as_ref()),
+                EnvNode::SmallScope { bindings, parent } => (
+                    bindings.iter().any(|(key, _)| key.as_ref() == name),
+                    parent.as_ref(),
+                ),
+                EnvNode::ModuleWhereFrame { bindings, parent } => {
+                    (bindings.borrow().contains_key(name), parent.as_ref())
+                }
+                EnvNode::LocalFrame { bindings, parent } => {
+                    (bindings.contains_key(name), Some(parent))
+                }
+                EnvNode::Evidence { parent, .. } => (false, Some(parent)),
+            };
+            if found {
+                break;
+            }
+            depth += 1;
+            cur = parent;
+        }
+        depth
+    }
+
     fn contains(&self, name: &str, module_only: bool) -> bool {
         self.find_binding(name, module_only, |_| (), |_, _| ())
             .is_some()
@@ -1533,6 +1633,7 @@ impl Program {
         entry_module_key: &str,
         class_sites: Option<&BTreeMap<String, ResolvedClassSites>>,
     ) -> Self {
+        let tables = crate::ir_counts::Phase::start("lower: tables");
         let mut sig_ret: BTreeMap<String, TypeExpr> = BTreeMap::new();
         let mut ctors: BTreeMap<String, CtorDef> = BTreeMap::new();
         let mut derived_functors = BTreeSet::from(["Down".to_owned()]);
@@ -1896,6 +1997,8 @@ impl Program {
         let mut dep_fn_table: Vec<Rc<FnDef>> = Vec::new();
         let mut fn_ptr_to_idx: BTreeMap<usize, usize> = BTreeMap::new();
 
+        drop(tables);
+        let modules = crate::ir_counts::Phase::start("lower: imported modules");
         for imp_mod in imported {
             let is_empty_only = imp_mod.aliases.is_empty()
                 && !imp_mod.import_all
@@ -2237,6 +2340,8 @@ impl Program {
             }
         }
 
+        drop(modules);
+        let _entry = crate::ir_counts::Phase::start("lower: entry module");
         let mut eq_groups: BTreeMap<String, Vec<FunEq>> = BTreeMap::new();
         let mut main_pending_classes: Vec<(String, usize, Option<Vec<FunEq>>)> = Vec::new();
         let mut main_pending_instances: Vec<(String, BTreeMap<String, Vec<FunEq>>)> = Vec::new();
@@ -4003,6 +4108,7 @@ fn compile_and_eval_inner(
         config,
         host,
         Some(&class_sites),
+        None,
     )
     .map_err(|diag| DiagnosticBag::new().with(locate_eval_span(diag, file, source)))
 }
@@ -4087,6 +4193,7 @@ pub(crate) fn eval_modules_with_host(
         config,
         host,
         None,
+        None,
     )
 }
 
@@ -4101,14 +4208,75 @@ pub(crate) fn eval_modules_with_host_and_entry(
     config: &EvalConfig,
     host: Option<&dyn HostEffectHandler>,
     class_sites: Option<&BTreeMap<String, ResolvedClassSites>>,
+    kept: Option<&KeptProgram>,
 ) -> Result<EvalOutcome, Diagnostic> {
-    let program = Program::from_modules_with_entry_and_host(
-        entry_module,
-        imported,
-        host_modules,
-        entry_module_key,
-        class_sites,
-    );
+    let program = kept.and_then(KeptProgram::take).unwrap_or_else(|| {
+        crate::ir_counts::phase("eval: lower", || {
+            Box::new(Program::from_modules_with_entry_and_host(
+                entry_module,
+                imported,
+                host_modules,
+                entry_module_key,
+                class_sites,
+            ))
+        })
+    });
+    let outcome = eval_program_function(&program, fn_name, args, config, host);
+    crate::ir_counts::phase("eval: drop program", || match kept {
+        Some(kept) => kept.put_back(program),
+        None => drop(program),
+    });
+    outcome
+}
+
+/// The program of a loaded project between the calls of its functions, so that only the first
+/// call lowers the modules. A call takes the program and puts it back, so a call that runs
+/// inside another one, or beside it, lowers its own.
+#[derive(Default)]
+pub(crate) struct KeptProgram(Mutex<Option<MovedProgram>>);
+
+/// A program that no run uses.
+struct MovedProgram(Box<Program>);
+
+// SAFETY: every `Rc` of a program is reachable only from the program: a run drops its values
+// before the program is put back, and its result is a [`Value`], which has no `Rc`. The whole
+// program therefore moves to another thread at once.
+unsafe impl Send for MovedProgram {}
+
+impl KeptProgram {
+    fn slot(&self) -> MutexGuard<'_, Option<MovedProgram>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn take(&self) -> Option<Box<Program>> {
+        self.slot().take().map(|kept| kept.0)
+    }
+
+    fn put_back(&self, program: Box<Program>) {
+        if !crate::ir_counts::trial(1) {
+            return;
+        }
+        program.classes.forget_calls();
+        let replaced = self.slot().replace(MovedProgram(program));
+        drop(replaced);
+    }
+}
+
+/// A copy of a loaded project lowers its own program.
+impl Clone for KeptProgram {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[allow(clippy::result_large_err)]
+fn eval_program_function(
+    program: &Program,
+    fn_name: &str,
+    args: Vec<Value>,
+    config: &EvalConfig,
+    host: Option<&dyn HostEffectHandler>,
+) -> Result<EvalOutcome, Diagnostic> {
     let fn_def = if let Some(f) = program.functions.get(fn_name).cloned() {
         f
     } else if let Some((mod_part, sym)) = fn_name
@@ -4130,8 +4298,10 @@ pub(crate) fn eval_modules_with_host_and_entry(
     };
     let runtime_args: Vec<RuntimeVal> = args.into_iter().map(value_to_runtime).collect();
     let ret_ty = fn_def.return_type.clone();
-    let mut machine = Machine::new(&program, config, host);
-    let mut res = machine.run_function(fn_def, runtime_args).map_err(|b| *b)?;
+    let mut machine = Machine::new(program, config, host);
+    let mut res =
+        crate::ir_counts::phase("eval: run", || machine.run_function(fn_def, runtime_args))
+            .map_err(|b| *b)?;
     let exit_code = machine.exit_code;
     if exit_code.is_none() {
         res.value = widen_value_for_type(res.value, ret_ty.as_ref(), &|ctor| {
@@ -4641,6 +4811,65 @@ enum Frame {
     },
     SubcallStop,
     ForceTopResult,
+}
+
+impl Control {
+    /// The name of the step in the counts of [`crate::ir_counts`].
+    fn kind(&self, kont: &[Frame]) -> crate::ir_counts::Kind {
+        match self {
+            Self::Eval { expr, .. } => expr.kind(),
+            Self::ApplyVal { .. } => kont.last().map_or("<end", Frame::kind),
+            Self::InvokeFn { .. } => "InvokeFn",
+            Self::MatchEqs { .. } => "MatchEqs",
+            Self::MatchCase { .. } => "MatchCase",
+            Self::Exit(_) => "Exit",
+        }
+    }
+}
+
+impl Frame {
+    fn kind(&self) -> crate::ir_counts::Kind {
+        match self {
+            Self::CallReturn { .. } => "<CallReturn",
+            Self::ForceThunk { .. } => "<ForceThunk",
+            Self::UnaryNeg { .. } => "<UnaryNeg",
+            Self::InRange { .. } => "<InRange",
+            Self::LocalEvidence { .. } => "<LocalEvidence",
+            Self::BinOpLhs { .. } => "<BinOpLhs",
+            Self::BinOpRhs { .. } => "<BinOpRhs",
+            Self::Compare { .. } => "<Compare",
+            Self::Planned { .. } => "<Planned",
+            Self::RetryBuiltin { .. } => "<RetryBuiltin",
+            Self::ShortCircuit { .. } => "<ShortCircuit",
+            Self::TernaryCond { .. } => "<TernaryCond",
+            Self::AppHead { .. } => "<AppHead",
+            Self::AppArg { .. } => "<AppArg",
+            Self::ApplyExcess { .. } => "<ApplyExcess",
+            Self::MakeTuple { .. } => "<MakeTuple",
+            Self::MakeList { .. } => "<MakeList",
+            Self::MakeRecord { .. } => "<MakeRecord",
+            Self::MakeAnonRecord { .. } => "<MakeAnonRecord",
+            Self::RecordUpdateBase { .. } => "<RecordUpdateBase",
+            Self::RecordUpdateOp { .. } => "<RecordUpdateOp",
+            Self::FieldAccess { .. } => "<FieldAccess",
+            Self::CaseScrutinee { .. } => "<CaseScrutinee",
+            Self::GuardCond { .. } => "<GuardCond",
+            Self::AssumeCond { .. } => "<AssumeCond",
+            Self::ResumeEqMatch { .. } => "<ResumeEqMatch",
+            Self::ResumeCaseMatch { .. } => "<ResumeCaseMatch",
+            Self::Handle { .. } => "<Handle",
+            Self::ResumeHandleReturn { .. } => "<ResumeHandleReturn",
+            Self::PerformArgs { .. } => "<PerformArgs",
+            Self::PerformForceHostArgs { .. } => "<PerformForceHostArgs",
+            Self::ResumeOpMatch { .. } => "<ResumeOpMatch",
+            Self::TailResumptiveResume { .. } => "<TailResumptiveResume",
+            Self::ForceBuiltinArgs { .. } => "<ForceBuiltinArgs",
+            Self::StdHo { .. } => "<StdHo",
+            Self::StdEffectHandler { .. } => "<StdEffectHandler",
+            Self::SubcallStop { .. } => "<SubcallStop",
+            Self::ForceTopResult { .. } => "<ForceTopResult",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -5545,6 +5774,7 @@ struct Machine<'a> {
     rng: TestRng,
     stats: EvalStats,
     profiler: Option<EvalProfilerState>,
+    executed: Option<Box<crate::ir_counts::Executed>>,
     /// Compares values, and counts the steps of this run.
     order: ValueOrder<'a>,
     _reentrant_guard: Option<ReentrantChildGuard>,
@@ -5704,6 +5934,7 @@ impl<'a> Machine<'a> {
             rng: TestRng::new(config.seed),
             stats: EvalStats::default(),
             profiler,
+            executed: crate::ir_counts::Executed::start(),
             order,
             _reentrant_guard: reentrant_guard,
             non_tail_depth: 0,
@@ -5723,6 +5954,7 @@ impl<'a> Machine<'a> {
             rng: TestRng::new(self.config.seed),
             stats: EvalStats::default(),
             profiler: None,
+            executed: crate::ir_counts::Executed::start(),
             order: ValueOrder::new(
                 self.program,
                 Rc::new(StepMeter::new(self.effective_config.step_limit, None)),
@@ -5847,6 +6079,9 @@ impl<'a> Machine<'a> {
                 return Ok(self.finish_result(Value::Unit));
             }
             self.tick()?;
+            if let Some(executed) = &mut self.executed {
+                executed.step(control.kind(&self.kont));
+            }
             control = match control {
                 Control::Exit(code) => {
                     self.exit_code = Some(code);
@@ -6179,6 +6414,9 @@ impl<'a> Machine<'a> {
                 global_target,
             } => {
                 if *is_local {
+                    if let Some(executed) = &mut self.executed {
+                        executed.lookup(env.depth_of(name));
+                    }
                     if let Some(val) = env.lookup(name) {
                         return self.resolve_var_from_env_val(val, tail);
                     }
@@ -9059,6 +9297,9 @@ impl<'a> Machine<'a> {
             }
             if let Err(e) = self.tick() {
                 break Err(e);
+            }
+            if let Some(executed) = &mut self.executed {
+                executed.step(control.kind(&self.kont));
             }
             control = match control {
                 Control::Exit(code) => {

@@ -842,6 +842,7 @@ impl<'a> Methods<'a> {
             rng: TestRng::new(self.config.seed),
             stats: EvalStats::default(),
             profiler: None,
+            executed: crate::ir_counts::Executed::start(),
             order: ValueOrder::new(self.program, Rc::clone(meter)),
             _reentrant_guard: None,
             non_tail_depth: self.depth,

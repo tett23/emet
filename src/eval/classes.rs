@@ -391,6 +391,12 @@ impl ClassRuntime {
         self.share(passed)
     }
 
+    /// Forgets the calls of a finished run, whose positions a diagnostic of the next one
+    /// must not show.
+    pub(super) fn forget_calls(&self) {
+        self.calls.borrow_mut().clear();
+    }
+
     pub(super) fn share(&self, evidence: Evidence) -> Rc<Evidence> {
         let mut all = self.evidence.borrow_mut();
         if let Some(shared) = all.get(&evidence) {

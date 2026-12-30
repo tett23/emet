@@ -19,7 +19,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::eval::{
     DEFAULT_STEP_LIMIT, EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule,
-    ResolvedEvalImport, Value, eval_modules_with_host_and_entry,
+    KeptProgram, ResolvedEvalImport, Value, eval_modules_with_host_and_entry,
 };
 use crate::ffi::parse_rat_str;
 use crate::fmt::format_source;
@@ -456,21 +456,24 @@ impl EmbedEngine {
         provider: &dyn SourceProvider,
         parallel_parse: bool,
     ) -> Result<LoadedProgram, DiagnosticBag> {
-        let checked = check_project_modules_with_provider_overlay_host_options_profile_and_parallel(
-            root_dir,
-            &BTreeMap::new(),
-            provider,
-            &self.host_modules,
-            self.eval_config.closure_only,
-            self.eval_config.allowed_effects.as_ref(),
-            None,
-            parallel_parse,
-            &[],
-        );
+        let checked = crate::ir_counts::phase("load: parse and check", || {
+            check_project_modules_with_provider_overlay_host_options_profile_and_parallel(
+                root_dir,
+                &BTreeMap::new(),
+                provider,
+                &self.host_modules,
+                self.eval_config.closure_only,
+                self.eval_config.allowed_effects.as_ref(),
+                None,
+                parallel_parse,
+                &[],
+            )
+        });
         if checked.bag.has_errors(false) || checked.resolution.topological_order.is_none() {
             return Err(checked.bag);
         }
 
+        let _phase = crate::ir_counts::Phase::start("load: after the check");
         let res = checked.resolution;
         let order = res.topological_order.as_deref().unwrap_or(&[]);
         let entry_id = res.entry_module.clone();
@@ -615,6 +618,7 @@ impl EmbedEngine {
             host_handler: self.host_handler.clone(),
             eval_config: self.eval_config.clone(),
             exports,
+            lowered: KeptProgram::default(),
         })
     }
 
@@ -860,6 +864,7 @@ pub struct LoadedProgram {
     host_handler: Option<Arc<dyn HostEffectHandler + Send + Sync>>,
     eval_config: EvalConfig,
     exports: Vec<ExportInfo>,
+    lowered: KeptProgram,
 }
 
 impl std::fmt::Debug for LoadedProgram {
@@ -927,6 +932,7 @@ impl LoadedProgram {
             config,
             host_ref,
             Some(&self.resolved_class_sites),
+            Some(&self.lowered),
         )
         .map_err(|d| DiagnosticBag::new().with(d))
     }

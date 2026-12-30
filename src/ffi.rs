@@ -194,6 +194,17 @@ impl HostEffectHandler for CAbiHostHandler {
                 &mut out,
             )
         };
+        let bytes = if out.ptr.is_null() {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(out.ptr, out.len) }
+        };
+        crate::ffi_record::event(
+            b'H',
+            0,
+            rc,
+            &[effect.as_bytes(), op.as_bytes(), &encoded_args, bytes],
+        );
         decode_c_callback_result(rc, out, &format!("{effect}.{op}")).map_err(|b| *b)
     }
 }
@@ -288,6 +299,30 @@ pub unsafe extern "C" fn emet_engine_set_host_callback(
 /// be readable for `spec_cbor_len` bytes, and `out_diag_cbor` must be valid when non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn emet_engine_register_host_module_cbor(
+    engine: *mut EmetEngine,
+    spec_cbor_ptr: *const u8,
+    spec_cbor_len: usize,
+    fn_callback: EmetHostFnCallback,
+    user_data: *mut c_void,
+    out_diag_cbor: *mut EmetBytes,
+) -> i32 {
+    let rc = crate::ir_counts::phase("emet_engine_register_host_module_cbor", || unsafe {
+        emet_engine_register_host_module_cbor_inner(
+            engine,
+            spec_cbor_ptr,
+            spec_cbor_len,
+            fn_callback,
+            user_data,
+            out_diag_cbor,
+        )
+    });
+    if let Some(spec) = unsafe { read_cbor_slice(spec_cbor_ptr, spec_cbor_len) } {
+        crate::ffi_record::event(b'M', engine as usize, rc, &[spec]);
+    }
+    rc
+}
+
+unsafe fn emet_engine_register_host_module_cbor_inner(
     engine: *mut EmetEngine,
     spec_cbor_ptr: *const u8,
     spec_cbor_len: usize,
@@ -411,6 +446,31 @@ pub unsafe extern "C" fn emet_load_memory_project(
     out_program: *mut *mut EmetProgram,
     out_diag_cbor: *mut EmetBytes,
 ) -> i32 {
+    let rc = crate::ir_counts::phase("emet_load_memory_project", || unsafe {
+        emet_load_memory_project_inner(
+            engine,
+            files_cbor_ptr,
+            files_cbor_len,
+            out_program,
+            out_diag_cbor,
+        )
+    });
+    if let Some(files) = unsafe { read_cbor_slice(files_cbor_ptr, files_cbor_len) }
+        && !out_program.is_null()
+    {
+        let program = (unsafe { *out_program } as u64).to_le_bytes();
+        crate::ffi_record::event(b'L', engine as usize, rc, &[files, &program]);
+    }
+    rc
+}
+
+unsafe fn emet_load_memory_project_inner(
+    engine: *const EmetEngine,
+    files_cbor_ptr: *const u8,
+    files_cbor_len: usize,
+    out_program: *mut *mut EmetProgram,
+    out_diag_cbor: *mut EmetBytes,
+) -> i32 {
     match catch_unwind(AssertUnwindSafe(|| {
         if !out_program.is_null() {
             unsafe {
@@ -488,6 +548,7 @@ pub unsafe extern "C" fn emet_load_memory_project(
 pub unsafe extern "C" fn emet_program_free(program: *mut EmetProgram) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if !program.is_null() {
+            crate::ffi_record::event(b'F', program as usize, 0, &[]);
             unsafe {
                 drop(Box::from_raw(program));
             }
@@ -503,6 +564,25 @@ pub unsafe extern "C" fn emet_program_free(program: *mut EmetProgram) {
 /// must be readable for `req_cbor_len` bytes, and `out_resp_cbor` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn emet_call_cbor(
+    program: *const EmetProgram,
+    req_cbor_ptr: *const u8,
+    req_cbor_len: usize,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    let rc = crate::ir_counts::phase("emet_call_cbor", || unsafe {
+        emet_call_cbor_inner(program, req_cbor_ptr, req_cbor_len, out_resp_cbor)
+    });
+    if let Some(req) = unsafe { read_cbor_slice(req_cbor_ptr, req_cbor_len) }
+        && !out_resp_cbor.is_null()
+    {
+        let out = unsafe { &*out_resp_cbor };
+        let resp = unsafe { read_cbor_slice(out.ptr, out.len) }.unwrap_or(&[]);
+        crate::ffi_record::event(b'C', program as usize, rc, &[req, resp]);
+    }
+    rc
+}
+
+unsafe fn emet_call_cbor_inner(
     program: *const EmetProgram,
     req_cbor_ptr: *const u8,
     req_cbor_len: usize,
@@ -575,11 +655,19 @@ pub unsafe extern "C" fn emet_call_cbor(
                     .map_or(JsonValue::Null, |c| JsonValue::Number(c.to_string()));
                 let resp = JsonValue::Object(vec![
                     ("ok".into(), JsonValue::Bool(true)),
-                    ("value".into(), value_to_json(&outcome.result.value)),
+                    (
+                        "value".into(),
+                        crate::ir_counts::phase("call: value to json", || {
+                            value_to_json(&outcome.result.value)
+                        }),
+                    ),
                     ("stats".into(), stats_obj),
                     ("exit_code".into(), exit_val),
                 ]);
-                write_json_as_cbor(out_resp_cbor, &resp);
+                crate::ir_counts::phase("call: json to cbor", || {
+                    write_json_as_cbor(out_resp_cbor, &resp);
+                    drop(resp);
+                });
                 0
             }
             Err(bag) => {
@@ -691,6 +779,21 @@ pub unsafe extern "C" fn emet_compile_cbor(
 /// must be readable for `req_cbor_len` bytes, and `out_resp_cbor` must be valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn emet_ide_query_cbor(
+    engine: *const EmetEngine,
+    req_cbor_ptr: *const u8,
+    req_cbor_len: usize,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    let rc = crate::ir_counts::phase("emet_ide_query_cbor", || unsafe {
+        emet_ide_query_cbor_inner(engine, req_cbor_ptr, req_cbor_len, out_resp_cbor)
+    });
+    if let Some(req) = unsafe { read_cbor_slice(req_cbor_ptr, req_cbor_len) } {
+        crate::ffi_record::event(b'Q', engine as usize, rc, &[req]);
+    }
+    rc
+}
+
+unsafe fn emet_ide_query_cbor_inner(
     engine: *const EmetEngine,
     req_cbor_ptr: *const u8,
     req_cbor_len: usize,
