@@ -11,6 +11,7 @@ mod classes;
 mod comparison;
 mod integers;
 mod name;
+mod names;
 mod typeclassopedia;
 mod unit;
 
@@ -767,8 +768,11 @@ impl HandlerFrame {
     }
 }
 
-#[derive(Debug, Clone)]
-struct TypeHint {
+/// The type that a call has to give. Every call of a function shares it.
+type TypeHint = Rc<HintedType>;
+
+#[derive(Debug)]
+struct HintedType {
     head: String,
     ty: TypeExpr,
 }
@@ -3894,10 +3898,10 @@ fn type_expr_head_name(ty: &TypeExpr) -> Option<String> {
 
 fn type_expr_hint_from(ty: &TypeExpr) -> Option<TypeHint> {
     let head = type_expr_head_name(ty)?;
-    Some(TypeHint {
+    Some(Rc::new(HintedType {
         head,
         ty: unwrap_sig_wrappers(ty).clone(),
-    })
+    }))
 }
 
 fn unwrap_sig_wrappers(mut ty: &TypeExpr) -> &TypeExpr {
@@ -10107,8 +10111,8 @@ impl<'a> Machine<'a> {
         if let Some(result) = self.eval_typeclassopedia(name, &args, tail) {
             return result;
         }
-        match (name, args.as_slice()) {
-            ("Maybe.bind", [_, _]) => {
+        match (names::id(name), args.as_slice()) {
+            (names::MAYBE_BIND, [_, _]) => {
                 let f = args.pop().unwrap();
                 let m = args.pop().unwrap();
                 match m {
@@ -10129,7 +10133,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02101", "Maybe.bind expects Maybe")),
                 }
             }
-            ("Functor.fmap", [_, _]) => {
+            (names::FUNCTOR_FMAP, [_, _]) => {
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 match x {
@@ -10248,7 +10252,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02114", "no Functor instance for runtime value")),
                 }
             }
-            ("Functor.mapConst", [_, _]) => {
+            (names::FUNCTOR_MAP_CONST, [_, _]) => {
                 let fb = args.pop().unwrap();
                 let a = args.pop().unwrap();
                 Ok(Control::ApplyVal {
@@ -10256,7 +10260,7 @@ impl<'a> Machine<'a> {
                     tail,
                 })
             }
-            ("Applicative.pure", [_]) => {
+            (names::APPLICATIVE_PURE, [_]) => {
                 let x = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.as_str());
                 Ok(Control::ApplyVal {
@@ -10264,7 +10268,7 @@ impl<'a> Machine<'a> {
                     tail,
                 })
             }
-            ("Applicative.ap", [_, _]) => {
+            (names::APPLICATIVE_AP, [_, _]) => {
                 let ma = args.pop().unwrap();
                 let mf = args.pop().unwrap();
                 match (mf, ma) {
@@ -10412,7 +10416,7 @@ impl<'a> Machine<'a> {
                     )),
                 }
             }
-            ("Applicative.liftA2", [_, _, _]) => {
+            (names::APPLICATIVE_LIFT_A2, [_, _, _]) => {
                 let mb = args.pop().unwrap();
                 let ma = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -10567,7 +10571,7 @@ impl<'a> Machine<'a> {
                     )),
                 }
             }
-            ("Monad.bind", [_, _]) => {
+            (names::MONAD_BIND, [_, _]) => {
                 let f = args.pop().unwrap();
                 let m = args.pop().unwrap();
                 match m {
@@ -10620,7 +10624,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02114", "no Monad instance for runtime value")),
                 }
             }
-            ("Monad.seq", [_, _]) => {
+            (names::MONAD_SEQ, [_, _]) => {
                 let mb = args.pop().unwrap();
                 let ma = args.pop().unwrap();
                 match ma {
@@ -10672,7 +10676,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02114", "no Monad instance for runtime value")),
                 }
             }
-            ("MonadFail.fail", [RuntimeVal::String(_)]) => {
+            (names::MONAD_FAIL_FAIL, [RuntimeVal::String(_)]) => {
                 let head = self.target_type_hints.last().map(|h| h.head.as_str());
                 let val = match head {
                     Some("List") => vec_to_list_val(Vec::new()),
@@ -10680,7 +10684,7 @@ impl<'a> Machine<'a> {
                 };
                 Ok(Control::ApplyVal { val, tail })
             }
-            ("Foldable.foldMap", [_, _]) => {
+            (names::FOLDABLE_FOLD_MAP, [_, _]) => {
                 let container = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> =
@@ -10702,7 +10706,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Foldable.foldr", [_, _, _]) => {
+            (names::FOLDABLE_FOLDR, [_, _, _]) => {
                 let container = args.pop().unwrap();
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -10719,7 +10723,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val: init, tail })
                 }
             }
-            ("Foldable.foldl'", [_, _, _]) => {
+            (names::FOLDABLE_FOLDL_PRIME, [_, _, _]) => {
                 let container = args.pop().unwrap();
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -10737,7 +10741,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val: init, tail })
                 }
             }
-            ("Traversable.traverse" | "Traversable.mapM", [_, _]) => {
+            (names::TRAVERSABLE_TRAVERSE | names::TRAVERSABLE_MAP_M, [_, _]) => {
                 let container = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.as_str());
@@ -10789,7 +10793,7 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            ("Traversable.sequenceA" | "Traversable.sequence", [_]) => {
+            (names::TRAVERSABLE_SEQUENCE_A | names::TRAVERSABLE_SEQUENCE, [_]) => {
                 let container = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.clone());
                 match container {
@@ -10834,7 +10838,7 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            ("Foldable.mapM_", [_, _]) => {
+            (names::FOLDABLE_MAP_M_, [_, _]) => {
                 let container = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.as_str());
@@ -10857,7 +10861,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Foldable.sequence_", [_]) => {
+            (names::FOLDABLE_SEQUENCE_, [_]) => {
                 let container = args.pop().unwrap();
                 let head = self.target_type_hints.last().map(|h| h.head.clone());
                 let elems =
@@ -10874,7 +10878,7 @@ impl<'a> Machine<'a> {
                 };
                 Ok(Control::ApplyVal { val, tail })
             }
-            ("Function.until", [_, _, _]) => {
+            (names::FUNCTION_UNTIL, [_, _, _]) => {
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let p = args.pop().unwrap();
@@ -10886,12 +10890,12 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(p, vec![x], false)
             }
-            ("Function.apply", [_, _]) => {
+            (names::FUNCTION_APPLY, [_, _]) => {
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 self.apply_saturated_ctrl(f, vec![x], tail)
             }
-            ("Function.compose", [_, _, _]) => {
+            (names::FUNCTION_COMPOSE, [_, _, _]) => {
                 let x = args.pop().unwrap();
                 let g = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -10899,13 +10903,13 @@ impl<'a> Machine<'a> {
                     .push(Frame::StdHo(StdHoState::ApplyOuter { outer: f, tail }));
                 self.apply_saturated_ctrl(g, vec![x], false)
             }
-            ("Function.flip", [_, _, _]) => {
+            (names::FUNCTION_FLIP, [_, _, _]) => {
                 let a = args.pop().unwrap();
                 let b = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 self.apply_saturated_ctrl(f, vec![a, b], tail)
             }
-            ("Function.on", [_, _, _, _]) => {
+            (names::FUNCTION_ON, [_, _, _, _]) => {
                 let y = args.pop().unwrap();
                 let x = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -10918,13 +10922,13 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(f, vec![x], false)
             }
-            ("Tuple.curry", [_, _, _]) => {
+            (names::TUPLE_CURRY, [_, _, _]) => {
                 let b = args.pop().unwrap();
                 let a = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Tuple(fields![a, b])], tail)
             }
-            ("Tuple.uncurry", [_, RuntimeVal::Tuple(_)]) => {
+            (names::TUPLE_UNCURRY, [_, RuntimeVal::Tuple(_)]) => {
                 let tup = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let RuntimeVal::Tuple(elems) = tup else {
@@ -10932,7 +10936,7 @@ impl<'a> Machine<'a> {
                 };
                 self.apply_saturated_ctrl(f, elems.into_vec(), tail)
             }
-            ("Maybe.maybe", [_, _, _]) => {
+            (names::MAYBE_MAYBE, [_, _, _]) => {
                 let m = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let def = args.pop().unwrap();
@@ -10953,7 +10957,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02101", "Maybe.maybe expects Maybe")),
                 }
             }
-            ("Maybe.map", [_, _]) => {
+            (names::MAYBE_MAP, [_, _]) => {
                 let m = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 match m {
@@ -10975,7 +10979,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02101", "Maybe.map expects Maybe")),
                 }
             }
-            ("Either.either", [_, _, _]) => {
+            (names::EITHER_EITHER, [_, _, _]) => {
                 let e = args.pop().unwrap();
                 let fr = args.pop().unwrap();
                 let fl = args.pop().unwrap();
@@ -10999,7 +11003,7 @@ impl<'a> Machine<'a> {
                     _ => Err(Self::err("E02101", "Either.either expects Either")),
                 }
             }
-            ("List.map", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_MAP, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11018,7 +11022,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("String.map", [_, RuntimeVal::String(_)]) => {
+            (names::STRING_MAP, [_, RuntimeVal::String(_)]) => {
                 let Some(RuntimeVal::String(s)) = args.pop() else {
                     unreachable!();
                 };
@@ -11039,7 +11043,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.foldl'", [_, _, RuntimeVal::List(_)]) => {
+            (names::LIST_FOLDL_PRIME, [_, _, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -11055,7 +11059,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val: init, tail })
                 }
             }
-            ("List.foldr", [_, _, RuntimeVal::List(_)]) => {
+            (names::LIST_FOLDR, [_, _, RuntimeVal::List(_)]) => {
                 let mut rem = pop_list_vec(&mut args);
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -11070,7 +11074,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val: init, tail })
                 }
             }
-            ("List.select", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_SELECT, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11090,7 +11094,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.concatMap", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_CONCAT_MAP, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11109,7 +11113,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.any", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_ANY, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11127,7 +11131,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.all", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_ALL, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11145,7 +11149,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.find", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_FIND, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11164,7 +11168,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.takeWhile", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_TAKE_WHILE, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11184,7 +11188,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.dropWhile", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_DROP_WHILE, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11203,7 +11207,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.zipWith", [_, RuntimeVal::List(_), RuntimeVal::List(_)]) => {
+            (names::LIST_ZIP_WITH, [_, RuntimeVal::List(_), RuntimeVal::List(_)]) => {
                 let ys = pop_list_vec(&mut args);
                 let xs = pop_list_vec(&mut args);
                 let f = args.pop().unwrap();
@@ -11225,7 +11229,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.scanl", [_, _, RuntimeVal::List(_)]) => {
+            (names::LIST_SCANL, [_, _, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -11246,7 +11250,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.scanl1", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_SCANL1, [_, RuntimeVal::List(_)]) => {
                 let xs = pop_list_vec(&mut args);
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<RuntimeVal> = xs.into();
@@ -11273,7 +11277,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.scanr", [_, _, RuntimeVal::List(_)]) => {
+            (names::LIST_SCANR, [_, _, RuntimeVal::List(_)]) => {
                 let mut rem = pop_list_vec(&mut args);
                 let init = args.pop().unwrap();
                 let f = args.pop().unwrap();
@@ -11293,7 +11297,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.scanr1", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_SCANR1, [_, RuntimeVal::List(_)]) => {
                 let mut rem = pop_list_vec(&mut args);
                 let f = args.pop().unwrap();
                 if let Some(last) = rem.pop() {
@@ -11319,7 +11323,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.span" | "List.break", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_SPAN | names::LIST_BREAK, [_, RuntimeVal::List(_)]) => {
                 let invert = name == "List.break";
                 let xs = pop_list_vec(&mut args);
                 let p = args.pop().unwrap();
@@ -11345,7 +11349,7 @@ impl<'a> Machine<'a> {
                 }
             }
             (
-                "List.zipWith3",
+                names::LIST_ZIP_WITH3,
                 [
                     _,
                     RuntimeVal::List(_),
@@ -11379,11 +11383,11 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("ST.runST", [_]) | ("Mut.runMut", [_]) => {
+            (names::ST_RUN_ST, [_]) | (names::MUT_RUN_MUT, [_]) => {
                 let f = args.pop().unwrap();
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], tail)
             }
-            ("Map.map", [_, _]) => {
+            (names::MAP_MAP, [_, _]) => {
                 let m = args.pop().unwrap();
                 let f = args.pop().unwrap();
                 let mut rem: VecDeque<(RuntimeVal, RuntimeVal)> = unpack_map_entries(&m)?.into();
@@ -11403,7 +11407,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.sortBy", [_, RuntimeVal::List(_)]) => {
+            (names::LIST_SORT_BY, [_, RuntimeVal::List(_)]) => {
                 let mut xs = pop_list_vec(&mut args);
                 let cmp = args.pop().unwrap();
                 xs = merge_sort(xs, &mut |a, b| {
@@ -11428,7 +11432,7 @@ impl<'a> Machine<'a> {
                     tail,
                 })
             }
-            ("Effect.runReader", [r_val, thunk]) => {
+            (names::EFFECT_RUN_READER, [r_val, thunk]) => {
                 let r = r_val.clone();
                 let f = thunk.clone();
                 self.kont.push(Frame::StdEffectHandler {
@@ -11438,13 +11442,13 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("Effect.asks", [f]) => {
+            (names::EFFECT_ASKS, [f]) => {
                 let func = f.clone();
                 self.kont
                     .push(Frame::StdHo(StdHoState::ReaderAsks { f: func, tail }));
                 self.dispatch_perform(Some("Reader"), "ask", vec![RuntimeVal::Unit], false)
             }
-            ("Effect.local", [f, thunk]) => {
+            (names::EFFECT_LOCAL, [f, thunk]) => {
                 let func = f.clone();
                 let thk = thunk.clone();
                 self.kont
@@ -11455,7 +11459,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.dispatch_perform(Some("Reader"), "ask", vec![RuntimeVal::Unit], false)
             }
-            ("Effect.runState", [s_val, thunk]) => {
+            (names::EFFECT_RUN_STATE, [s_val, thunk]) => {
                 let s = s_val.clone();
                 let f = thunk.clone();
                 self.kont.push(Frame::StdEffectHandler {
@@ -11468,7 +11472,7 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("Effect.evalState", [s_val, thunk]) => {
+            (names::EFFECT_EVAL_STATE, [s_val, thunk]) => {
                 let s = s_val.clone();
                 let f = thunk.clone();
                 self.kont.push(Frame::StdEffectHandler {
@@ -11481,7 +11485,7 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("Effect.execState", [s_val, thunk]) => {
+            (names::EFFECT_EXEC_STATE, [s_val, thunk]) => {
                 let s = s_val.clone();
                 let f = thunk.clone();
                 self.kont.push(Frame::StdEffectHandler {
@@ -11494,34 +11498,34 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("Effect.gets", [f]) => {
+            (names::EFFECT_GETS, [f]) => {
                 let func = f.clone();
                 self.kont
                     .push(Frame::StdHo(StdHoState::StateGets { f: func, tail }));
                 self.dispatch_perform(Some("State"), "get", vec![RuntimeVal::Unit], false)
             }
-            ("Effect.modify", [f]) => {
+            (names::EFFECT_MODIFY, [f]) => {
                 let func = f.clone();
                 self.kont
                     .push(Frame::StdHo(StdHoState::StateModifyApply { f: func, tail }));
                 self.dispatch_perform(Some("State"), "get", vec![RuntimeVal::Unit], false)
             }
-            (wname, [thunk])
-                if wname == "Effect.runWriter"
-                    || wname.starts_with("Effect.runWriter::")
-                    || wname == "Effect.execWriter"
-                    || wname.starts_with("Effect.execWriter::")
-                    || wname == "Effect.listen"
-                    || wname.starts_with("Effect.listen::") =>
+            (_, [thunk])
+                if name == "Effect.runWriter"
+                    || name.starts_with("Effect.runWriter::")
+                    || name == "Effect.execWriter"
+                    || name.starts_with("Effect.execWriter::")
+                    || name == "Effect.listen"
+                    || name.starts_with("Effect.listen::") =>
             {
-                let mode = if wname.starts_with("Effect.execWriter") {
+                let mode = if name.starts_with("Effect.execWriter") {
                     WriterHandlerMode::Exec
-                } else if wname.starts_with("Effect.listen") {
+                } else if name.starts_with("Effect.listen") {
                     WriterHandlerMode::Listen
                 } else {
                     WriterHandlerMode::Run
                 };
-                let mempty_fallback = if let Some((_, head)) = wname.split_once("::") {
+                let mempty_fallback = if let Some((_, head)) = name.split_once("::") {
                     mempty_for_head_name(head)
                 } else {
                     let hint = self.target_type_hints.last().map(|h| &h.ty);
@@ -11540,7 +11544,7 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("builtin.told" | "builtin.toldAgain", [thunk]) => {
+            (names::BUILTIN_TOLD | names::BUILTIN_TOLD_AGAIN, [thunk]) => {
                 let mode = if name == "builtin.told" {
                     WriterHandlerMode::Told
                 } else {
@@ -11558,7 +11562,7 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(thunk.clone(), vec![RuntimeVal::Unit], false)
             }
-            ("Effect.runExcept", [thunk]) => {
+            (names::EFFECT_RUN_EXCEPT, [thunk]) => {
                 let f = thunk.clone();
                 self.kont.push(Frame::StdEffectHandler {
                     kind: StdEffectKind::ExceptRun,
@@ -11567,7 +11571,7 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("Effect.catchError", [thunk, handler]) => {
+            (names::EFFECT_CATCH_ERROR, [thunk, handler]) => {
                 let f = thunk.clone();
                 let h = handler.clone();
                 self.kont.push(Frame::StdEffectHandler {
@@ -11577,7 +11581,7 @@ impl<'a> Machine<'a> {
                 });
                 self.apply_saturated_ctrl(f, vec![RuntimeVal::Unit], false)
             }
-            ("Effect.rethrowEither", [either_val]) => match either_val {
+            (names::EFFECT_RETHROW_EITHER, [either_val]) => match either_val {
                 RuntimeVal::Data {
                     ctor_name, fields, ..
                 } if ctor_name == "Left" && fields.len() == 1 => self.dispatch_perform(
@@ -11594,7 +11598,7 @@ impl<'a> Machine<'a> {
                 }),
                 _ => Err(Self::err("E02101", "Effect.rethrowEither expects Either")),
             },
-            ("Functor.void", [fa]) => {
+            (names::FUNCTOR_VOID, [fa]) => {
                 let c_unit = RuntimeVal::BuiltinFn {
                     name: Name::of(&"Function.const"),
                     arity: 2,
@@ -11602,7 +11606,7 @@ impl<'a> Machine<'a> {
                 };
                 self.eval_builtin_fn_control("Functor.fmap", vec![c_unit, fa.clone()], tail)
             }
-            ("Functor.replace", [a, fb]) => {
+            (names::FUNCTOR_REPLACE, [a, fb]) => {
                 let c_a = RuntimeVal::BuiltinFn {
                     name: Name::of(&"Function.const"),
                     arity: 2,
@@ -11610,7 +11614,7 @@ impl<'a> Machine<'a> {
                 };
                 self.eval_builtin_fn_control("Functor.fmap", vec![c_a, fb.clone()], tail)
             }
-            ("Applicative.when", [RuntimeVal::Bool(cond), act]) => {
+            (names::APPLICATIVE_WHEN, [RuntimeVal::Bool(cond), act]) => {
                 if *cond {
                     Ok(Control::ApplyVal {
                         val: act.clone(),
@@ -11625,7 +11629,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Applicative.unless", [RuntimeVal::Bool(cond), act]) => {
+            (names::APPLICATIVE_UNLESS, [RuntimeVal::Bool(cond), act]) => {
                 if !*cond {
                     Ok(Control::ApplyVal {
                         val: act.clone(),
@@ -11640,7 +11644,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Monad.join", [mma]) => {
+            (names::MONAD_JOIN, [mma]) => {
                 let id_fn = RuntimeVal::BuiltinFn {
                     name: Name::of(&"Function.id"),
                     arity: 1,
@@ -11648,10 +11652,10 @@ impl<'a> Machine<'a> {
                 };
                 self.eval_builtin_fn_control("Monad.bind", vec![mma.clone(), id_fn], tail)
             }
-            ("Monad.bindFlip", [f, ma]) => {
+            (names::MONAD_BIND_FLIP, [f, ma]) => {
                 self.eval_builtin_fn_control("Monad.bind", vec![ma.clone(), f.clone()], tail)
             }
-            ("Monad.kleisli", [f, g, x]) => {
+            (names::MONAD_KLEISLI, [f, g, x]) => {
                 let g_cl = g.clone();
                 let f_cl = f.clone();
                 let x_cl = x.clone();
@@ -11659,10 +11663,10 @@ impl<'a> Machine<'a> {
                     .push(Frame::StdHo(StdHoState::MonadKleisli { g: g_cl, tail }));
                 self.apply_saturated_ctrl(f_cl, vec![x_cl], false)
             }
-            (mname, [p, RuntimeVal::List(c)])
-                if mname == "Monad.filterM" || mname.starts_with("Monad.filterM::") =>
+            (_, [p, RuntimeVal::List(c)])
+                if name == "Monad.filterM" || name.starts_with("Monad.filterM::") =>
             {
-                let monad_head = mname
+                let monad_head = name
                     .split_once("::")
                     .map(|(_, h)| h.to_string())
                     .or_else(|| self.target_type_hints.last().map(|h| h.head.clone()));
@@ -11688,10 +11692,10 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            (mname, [f, acc, RuntimeVal::List(c)])
-                if mname == "Monad.foldM" || mname.starts_with("Monad.foldM::") =>
+            (_, [f, acc, RuntimeVal::List(c)])
+                if name == "Monad.foldM" || name.starts_with("Monad.foldM::") =>
             {
-                let monad_head = mname
+                let monad_head = name
                     .split_once("::")
                     .map(|(_, h)| h.to_string())
                     .or_else(|| self.target_type_hints.last().map(|h| h.head.clone()));
@@ -11713,7 +11717,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Monad.replicateM", [n, ma]) => {
+            (names::MONAD_REPLICATE_M, [n, ma]) => {
                 let count = runtime_int_to_length(n)?;
                 if count == 0 {
                     let head = runtime_val_type_name(ma)
@@ -11726,21 +11730,18 @@ impl<'a> Machine<'a> {
                 let list_of_ma = vec_to_list_val(vec![ma.clone(); count]);
                 self.eval_builtin_fn_control("Traversable.sequence", vec![list_of_ma], tail)
             }
-            ("Monad.forM", [ta, f]) | ("Traversable.for", [ta, f]) => self.eval_builtin_fn_control(
-                "Traversable.traverse",
-                vec![f.clone(), ta.clone()],
-                tail,
-            ),
-            ("Foldable.traverse_", [f, ta]) => {
+            (names::MONAD_FOR_M, [ta, f]) | (names::TRAVERSABLE_FOR, [ta, f]) => self
+                .eval_builtin_fn_control("Traversable.traverse", vec![f.clone(), ta.clone()], tail),
+            (names::FOLDABLE_TRAVERSE_, [f, ta]) => {
                 self.eval_builtin_fn_control("Foldable.mapM_", vec![f.clone(), ta.clone()], tail)
             }
-            ("Foldable.for_", [ta, f]) => {
+            (names::FOLDABLE_FOR_, [ta, f]) => {
                 self.eval_builtin_fn_control("Foldable.mapM_", vec![f.clone(), ta.clone()], tail)
             }
-            ("Foldable.sequenceA_", [tfa]) => {
+            (names::FOLDABLE_SEQUENCE_A_, [tfa]) => {
                 self.eval_builtin_fn_control("Foldable.sequence_", vec![tfa.clone()], tail)
             }
-            ("Ord.comparing", [f, x, y]) => {
+            (names::ORD_COMPARING, [f, x, y]) => {
                 let func = f.clone();
                 let x_cl = x.clone();
                 let y_cl = y.clone();
@@ -11751,7 +11752,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(func, vec![x_cl], false)
             }
-            ("List.partition", [p, RuntimeVal::List(c)]) => {
+            (names::LIST_PARTITION, [p, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let pred = p.clone();
@@ -11774,7 +11775,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.groupBy", [eq, RuntimeVal::List(c)]) => {
+            (names::LIST_GROUP_BY, [eq, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 let Some(first) = rem.pop_front() else {
                     return Ok(Control::ApplyVal {
@@ -11800,7 +11801,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.nubBy", [eq, RuntimeVal::List(c)]) => {
+            (names::LIST_NUB_BY, [eq, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 let Some(first) = rem.pop_front() else {
                     return Ok(Control::ApplyVal {
@@ -11827,7 +11828,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.deleteBy", [eq, target, RuntimeVal::List(c)]) => {
+            (names::LIST_DELETE_BY, [eq, target, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let eq_fn = eq.clone();
@@ -11848,7 +11849,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.unionBy", [eq, RuntimeVal::List(cx), RuntimeVal::List(cy)]) => {
+            (names::LIST_UNION_BY, [eq, RuntimeVal::List(cx), RuntimeVal::List(cy)]) => {
                 let xs = list_cell_to_vec(cx);
                 let mut rem_y: VecDeque<RuntimeVal> = list_cell_to_vec(cy).into();
                 let Some(first_y) = rem_y.pop_front() else {
@@ -11890,7 +11891,7 @@ impl<'a> Machine<'a> {
                     self.apply_saturated_ctrl(eq_fn, vec![cur_x, first_y], false)
                 }
             }
-            ("List.intersectBy", [eq, RuntimeVal::List(cx), RuntimeVal::List(cy)]) => {
+            (names::LIST_INTERSECT_BY, [eq, RuntimeVal::List(cx), RuntimeVal::List(cy)]) => {
                 let ys = list_cell_to_vec(cy);
                 let mut rem_x: VecDeque<RuntimeVal> = list_cell_to_vec(cx).into();
                 if ys.is_empty() || rem_x.is_empty() {
@@ -11913,7 +11914,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(eq_fn, vec![first_x, first_y], false)
             }
-            ("List.insertBy", [cmp, elem, RuntimeVal::List(c)]) => {
+            (names::LIST_INSERT_BY, [cmp, elem, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let cmp_fn = cmp.clone();
@@ -11934,7 +11935,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.sortOn", [f, RuntimeVal::List(c)]) => {
+            (names::LIST_SORT_ON, [f, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
@@ -11953,7 +11954,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.findIndex", [p, RuntimeVal::List(c)]) => {
+            (names::LIST_FIND_INDEX, [p, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let pred = p.clone();
@@ -11971,7 +11972,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.findIndices", [p, RuntimeVal::List(c)]) => {
+            (names::LIST_FIND_INDICES, [p, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let pred = p.clone();
@@ -11990,8 +11991,8 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.minimumBy", [cmp, RuntimeVal::List(c)])
-            | ("List.maximumBy", [cmp, RuntimeVal::List(c)]) => {
+            (names::LIST_MINIMUM_BY, [cmp, RuntimeVal::List(c)])
+            | (names::LIST_MAXIMUM_BY, [cmp, RuntimeVal::List(c)]) => {
                 let find_max = name == "List.maximumBy";
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 let Some(best) = rem.pop_front() else {
@@ -12018,7 +12019,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("List.unfoldr", [f, seed]) => {
+            (names::LIST_UNFOLDR, [f, seed]) => {
                 let func = f.clone();
                 let sd = seed.clone();
                 self.kont.push(Frame::StdHo(StdHoState::Unfoldr {
@@ -12028,7 +12029,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(func, vec![sd], false)
             }
-            ("List.iterateN", [n_val, f, x]) => {
+            (names::LIST_ITERATE_N, [n_val, f, x]) => {
                 let n = expect_int(n_val)?;
                 if n <= BigInt::zero() {
                     return Ok(Control::ApplyVal {
@@ -12067,7 +12068,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(func, vec![cur], false)
             }
-            ("List.mapMaybe", [f, RuntimeVal::List(c)]) => {
+            (names::LIST_MAP_MAYBE, [f, RuntimeVal::List(c)]) => {
                 let mut rem: VecDeque<RuntimeVal> = list_cell_to_vec(c).into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
@@ -12085,7 +12086,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("NonEmpty.map", [f, ne]) => {
+            (names::NON_EMPTY_MAP, [f, ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut rem: VecDeque<RuntimeVal> = elems.into();
                 let head = rem.pop_front().unwrap();
@@ -12097,7 +12098,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(func, vec![head], false)
             }
-            ("NonEmpty.foldl1", [f, ne]) => {
+            (names::NON_EMPTY_FOLDL1, [f, ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut rem: VecDeque<RuntimeVal> = elems.into();
                 let head = rem.pop_front().unwrap();
@@ -12113,7 +12114,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val: head, tail })
                 }
             }
-            ("NonEmpty.foldr1", [f, ne]) => {
+            (names::NON_EMPTY_FOLDR1, [f, ne]) => {
                 let mut elems = unpack_non_empty(ne)?;
                 let init = elems.pop().unwrap();
                 if let Some(prev) = elems.pop() {
@@ -12128,7 +12129,7 @@ impl<'a> Machine<'a> {
                     Ok(Control::ApplyVal { val: init, tail })
                 }
             }
-            ("Vec.map", [f, vec_val]) => {
+            (names::VEC_MAP, [f, vec_val]) => {
                 let mut rem: VecDeque<RuntimeVal> = unpack_vec_elems(vec_val)?.into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
@@ -12146,7 +12147,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Vec.foldl", [f, init, vec_val]) => {
+            (names::VEC_FOLDL, [f, init, vec_val]) => {
                 let mut rem: VecDeque<RuntimeVal> = unpack_vec_elems(vec_val)?.into();
                 if let Some(first) = rem.pop_front() {
                     let func = f.clone();
@@ -12164,7 +12165,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Vec.foldr", [f, init, vec_val]) => {
+            (names::VEC_FOLDR, [f, init, vec_val]) => {
                 let mut rem = unpack_vec_elems(vec_val)?;
                 if let Some(last) = rem.pop() {
                     let func = f.clone();
@@ -12182,7 +12183,7 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            ("Vec.withReplicate", [n_val, elem, cb]) => {
+            (names::VEC_WITH_REPLICATE, [n_val, elem, cb]) => {
                 let n = expect_int(n_val)?;
                 if n.is_neg() {
                     return Ok(Control::ApplyVal {
@@ -12209,7 +12210,7 @@ impl<'a> Machine<'a> {
                     .push(Frame::StdHo(StdHoState::WrapJustTail { tail }));
                 self.apply_saturated_ctrl(cb_fn, vec![v], false)
             }
-            ("Either.mapLeft", [f, either_val]) => match either_val {
+            (names::EITHER_MAP_LEFT, [f, either_val]) => match either_val {
                 RuntimeVal::Data {
                     ctor_name, fields, ..
                 } if ctor_name == "Left" && fields.len() == 1 => {
@@ -12227,7 +12228,7 @@ impl<'a> Machine<'a> {
                 }),
                 _ => Err(Self::err("E02101", "Either.mapLeft expects Either")),
             },
-            ("Either.fromLeftWith", [f, either_val]) => match either_val {
+            (names::EITHER_FROM_LEFT_WITH, [f, either_val]) => match either_val {
                 RuntimeVal::Data {
                     ctor_name, fields, ..
                 } if ctor_name == "Left" && fields.len() == 1 => Ok(Control::ApplyVal {
@@ -12241,7 +12242,7 @@ impl<'a> Machine<'a> {
                 }
                 _ => Err(Self::err("E02101", "Either.fromLeftWith expects Either")),
             },
-            ("Either.fromRightWith", [f, either_val]) => match either_val {
+            (names::EITHER_FROM_RIGHT_WITH, [f, either_val]) => match either_val {
                 RuntimeVal::Data {
                     ctor_name, fields, ..
                 } if ctor_name == "Right" && fields.len() == 1 => Ok(Control::ApplyVal {
@@ -12255,7 +12256,7 @@ impl<'a> Machine<'a> {
                 }
                 _ => Err(Self::err("E02101", "Either.fromRightWith expects Either")),
             },
-            ("Void.vacuous", [fv]) => {
+            (names::VOID_VACUOUS, [fv]) => {
                 let abs = RuntimeVal::BuiltinFn {
                     name: Name::of(&"Void.absurd"),
                     arity: 1,
@@ -12263,10 +12264,10 @@ impl<'a> Machine<'a> {
                 };
                 self.eval_builtin_fn_control("Functor.fmap", vec![abs, fv.clone()], tail)
             }
-            ("Function.pipe", [x, f]) => {
+            (names::FUNCTION_PIPE, [x, f]) => {
                 self.apply_saturated_ctrl(f.clone(), vec![x.clone()], tail)
             }
-            ("Function.fix", [f, x]) => {
+            (names::FUNCTION_FIX, [f, x]) => {
                 let fix_f = RuntimeVal::BuiltinFn {
                     name: Name::of(&"Function.fix"),
                     arity: 2,
@@ -12274,7 +12275,7 @@ impl<'a> Machine<'a> {
                 };
                 self.apply_saturated_ctrl(f.clone(), vec![fix_f, x.clone()], tail)
             }
-            ("Function.bracket", [acquire, release, use_fn]) => {
+            (names::FUNCTION_BRACKET, [acquire, release, use_fn]) => {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
@@ -12286,7 +12287,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
             }
-            ("Function.bracketEither", [acquire, release, use_fn]) => {
+            (names::FUNCTION_BRACKET_EITHER, [acquire, release, use_fn]) => {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
@@ -12298,7 +12299,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
             }
-            ("Function.bracketExcept", [acquire, release, use_fn]) => {
+            (names::FUNCTION_BRACKET_EXCEPT, [acquire, release, use_fn]) => {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
@@ -12310,7 +12311,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
             }
-            ("Function.withLinear", [acquire, release, use_fn]) => {
+            (names::FUNCTION_WITH_LINEAR, [acquire, release, use_fn]) => {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
@@ -12322,7 +12323,7 @@ impl<'a> Machine<'a> {
                 }));
                 self.apply_saturated_ctrl(acq, vec![RuntimeVal::Unit], false)
             }
-            ("Function.withLinearEither", [acquire, release, use_fn]) => {
+            (names::FUNCTION_WITH_LINEAR_EITHER, [acquire, release, use_fn]) => {
                 let acq = acquire.clone();
                 let rel = release.clone();
                 let usef = use_fn.clone();
@@ -14369,12 +14370,12 @@ impl<'a> Machine<'a> {
             let val = self.eval_builtin_fn(method, args)?;
             return integers::in_range(ty, val);
         }
-        match (name, args) {
-            ("show", [v]) => show_metered(v, &mut self.work())
+        match (names::id(name), args) {
+            (names::SHOW, [v]) => show_metered(v, &mut self.work())
                 .map(RuntimeVal::String)
                 .map_err(map_num_err),
-            ("not", [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
-            ("builtin.enclose", [value, RuntimeVal::String(shown)]) => {
+            (names::NOT, [RuntimeVal::Bool(b)]) => Ok(RuntimeVal::Bool(!b)),
+            (names::BUILTIN_ENCLOSE, [value, RuntimeVal::String(shown)]) => {
                 let shown = if is_compound(value) {
                     format!("({shown})")
                 } else {
@@ -14382,35 +14383,43 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::String(shown))
             }
-            ("eq" | "Eq.neq" | "compare" | "Ord.ordering" | "Ord.min" | "Ord.max", [a, b]) => {
+            (
+                names::EQ
+                | names::EQ_NEQ
+                | names::COMPARE
+                | names::ORD_ORDERING
+                | names::ORD_MIN
+                | names::ORD_MAX,
+                [a, b],
+            ) => {
                 let op = CompareOp::method(name).expect("a method that compares");
                 self.order.choose(op, a.clone(), b.clone())
             }
             (
-                "Ord.getDown",
+                names::ORD_GET_DOWN,
                 [
                     RuntimeVal::Data {
                         type_name, fields, ..
                     },
                 ],
             ) if type_name == "Down" && fields.len() == 1 => Ok(fields[0].clone()),
-            ("Bool.bool", [f_val, t_val, RuntimeVal::Bool(cond)]) => {
+            (names::BOOL_BOOL, [f_val, t_val, RuntimeVal::Bool(cond)]) => {
                 Ok(if *cond { t_val } else { f_val }.clone())
             }
-            ("Void.absurd", [_]) => Err(Self::err(
+            (names::VOID_ABSURD, [_]) => Err(Self::err(
                 "E02101",
                 "Void.absurd called on uninhabited Void",
             )),
-            ("Function.id", [x]) => Ok(x.clone()),
-            ("Function.const", [a, _]) => Ok(a.clone()),
-            ("Function.asTypeOf", [x, _]) => Ok(x.clone()),
-            ("Tuple.fst", [RuntimeVal::Tuple(xs)]) if xs.len() >= 2 => Ok(xs[0].clone()),
-            ("Tuple.snd", [RuntimeVal::Tuple(xs)]) if xs.len() >= 2 => Ok(xs[1].clone()),
-            ("Tuple.swap", [RuntimeVal::Tuple(xs)]) if xs.len() == 2 => {
+            (names::FUNCTION_ID, [x]) => Ok(x.clone()),
+            (names::FUNCTION_CONST, [a, _]) => Ok(a.clone()),
+            (names::FUNCTION_AS_TYPE_OF, [x, _]) => Ok(x.clone()),
+            (names::TUPLE_FST, [RuntimeVal::Tuple(xs)]) if xs.len() >= 2 => Ok(xs[0].clone()),
+            (names::TUPLE_SND, [RuntimeVal::Tuple(xs)]) if xs.len() >= 2 => Ok(xs[1].clone()),
+            (names::TUPLE_SWAP, [RuntimeVal::Tuple(xs)]) if xs.len() == 2 => {
                 Ok(RuntimeVal::Tuple(fields![xs[1].clone(), xs[0].clone()]))
             }
             (
-                "Maybe.fromMaybe",
+                names::MAYBE_FROM_MAYBE,
                 [
                     def,
                     RuntimeVal::Data {
@@ -14424,13 +14433,13 @@ impl<'a> Machine<'a> {
                     Ok(def.clone())
                 }
             }
-            ("Maybe.isJust", [RuntimeVal::Data { ctor_name, .. }]) => {
+            (names::MAYBE_IS_JUST, [RuntimeVal::Data { ctor_name, .. }]) => {
                 Ok(RuntimeVal::Bool(ctor_name == "Just"))
             }
-            ("Maybe.isNothing", [RuntimeVal::Data { ctor_name, .. }]) => {
+            (names::MAYBE_IS_NOTHING, [RuntimeVal::Data { ctor_name, .. }]) => {
                 Ok(RuntimeVal::Bool(ctor_name == "Nothing"))
             }
-            ("Maybe.catMaybes", [RuntimeVal::List(c)]) => {
+            (names::MAYBE_CAT_MAYBES, [RuntimeVal::List(c)]) => {
                 let out: Vec<RuntimeVal> = list_cell_to_vec(c)
                     .into_iter()
                     .filter_map(|v| match v {
@@ -14445,7 +14454,7 @@ impl<'a> Machine<'a> {
                 Ok(vec_to_list_val(out))
             }
             (
-                "Maybe.maybeToList",
+                names::MAYBE_MAYBE_TO_LIST,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
@@ -14458,16 +14467,16 @@ impl<'a> Machine<'a> {
                     Ok(vec_to_list_val(Vec::new()))
                 }
             }
-            ("Maybe.pure", [x]) => Ok(make_just(x.clone())),
-            ("Maybe.fail", [_]) => Ok(make_nothing()),
-            ("Either.isLeft", [RuntimeVal::Data { ctor_name, .. }]) => {
+            (names::MAYBE_PURE, [x]) => Ok(make_just(x.clone())),
+            (names::MAYBE_FAIL, [_]) => Ok(make_nothing()),
+            (names::EITHER_IS_LEFT, [RuntimeVal::Data { ctor_name, .. }]) => {
                 Ok(RuntimeVal::Bool(ctor_name == "Left"))
             }
-            ("Either.isRight", [RuntimeVal::Data { ctor_name, .. }]) => {
+            (names::EITHER_IS_RIGHT, [RuntimeVal::Data { ctor_name, .. }]) => {
                 Ok(RuntimeVal::Bool(ctor_name == "Right"))
             }
             (
-                "Either.fromLeft",
+                names::EITHER_FROM_LEFT,
                 [
                     def,
                     RuntimeVal::Data {
@@ -14482,7 +14491,7 @@ impl<'a> Machine<'a> {
                 }
             }
             (
-                "Either.fromRight",
+                names::EITHER_FROM_RIGHT,
                 [
                     def,
                     RuntimeVal::Data {
@@ -14496,7 +14505,7 @@ impl<'a> Machine<'a> {
                     Ok(def.clone())
                 }
             }
-            ("Either.lefts", [RuntimeVal::List(c)]) => {
+            (names::EITHER_LEFTS, [RuntimeVal::List(c)]) => {
                 let out = list_cell_to_vec(c)
                     .into_iter()
                     .filter_map(|v| match v {
@@ -14510,7 +14519,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(out))
             }
-            ("Either.rights", [RuntimeVal::List(c)]) => {
+            (names::EITHER_RIGHTS, [RuntimeVal::List(c)]) => {
                 let out = list_cell_to_vec(c)
                     .into_iter()
                     .filter_map(|v| match v {
@@ -14524,7 +14533,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(out))
             }
-            ("Either.partitionEithers", [RuntimeVal::List(c)]) => {
+            (names::EITHER_PARTITION_EITHERS, [RuntimeVal::List(c)]) => {
                 let mut lefts = Vec::new();
                 let mut rights = Vec::new();
                 for v in list_cell_to_vec(c) {
@@ -14556,15 +14565,15 @@ impl<'a> Machine<'a> {
                     vec_to_list_val(rights),
                 ]))
             }
-            ("List.empty", []) => Ok(vec_to_list_val(Vec::new())),
-            ("List.length", [RuntimeVal::List(c)]) => {
+            (names::LIST_EMPTY, []) => Ok(vec_to_list_val(Vec::new())),
+            (names::LIST_LENGTH, [RuntimeVal::List(c)]) => {
                 let len = list_cell_to_vec(c).len() as i64;
                 Ok(RuntimeVal::Int(BigInt::from_i64(len)))
             }
-            ("List.null" | "List.isEmpty", [RuntimeVal::List(c)]) => {
+            (names::LIST_NULL | names::LIST_IS_EMPTY, [RuntimeVal::List(c)]) => {
                 Ok(RuntimeVal::Bool(list_uncons(c).is_none()))
             }
-            ("List.at", [idx, RuntimeVal::List(c)]) => {
+            (names::LIST_AT, [idx, RuntimeVal::List(c)]) => {
                 let nat_idx = match idx {
                     RuntimeVal::Nat(n) => Some(n.clone()),
                     RuntimeVal::Int(i) if !i.is_neg() => Some(i.magnitude().clone()),
@@ -14590,7 +14599,7 @@ impl<'a> Machine<'a> {
                     Some((h, _)) => make_just(h),
                 })
             }
-            ("List.range", [start_v, end_v]) => {
+            (names::LIST_RANGE, [start_v, end_v]) => {
                 let start = expect_int(start_v)?;
                 let end = expect_int(end_v)?;
                 if start > end {
@@ -14630,19 +14639,19 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(out))
             }
-            ("List.head", [RuntimeVal::List(c)]) => match list_uncons(c) {
+            (names::LIST_HEAD, [RuntimeVal::List(c)]) => match list_uncons(c) {
                 None => Ok(make_nothing()),
                 Some((h, _)) => Ok(make_just(h)),
             },
-            ("List.tail", [RuntimeVal::List(c)]) => match list_uncons(c) {
+            (names::LIST_TAIL, [RuntimeVal::List(c)]) => match list_uncons(c) {
                 None => Ok(make_nothing()),
                 Some((_, t)) => Ok(make_just(RuntimeVal::List(t))),
             },
-            ("List.last", [RuntimeVal::List(c)]) => {
+            (names::LIST_LAST, [RuntimeVal::List(c)]) => {
                 let xs = list_cell_to_vec(c);
                 Ok(xs.last().cloned().map_or_else(make_nothing, make_just))
             }
-            ("List.init", [RuntimeVal::List(c)]) => {
+            (names::LIST_INIT, [RuntimeVal::List(c)]) => {
                 let mut xs = list_cell_to_vec(c);
                 if xs.is_empty() {
                     Ok(make_nothing())
@@ -14651,12 +14660,12 @@ impl<'a> Machine<'a> {
                     Ok(make_just(vec_to_list_val(xs)))
                 }
             }
-            ("List.reverse", [RuntimeVal::List(c)]) => {
+            (names::LIST_REVERSE, [RuntimeVal::List(c)]) => {
                 let mut xs = list_cell_to_vec(c);
                 xs.reverse();
                 Ok(vec_to_list_val(xs))
             }
-            ("List.concat", [RuntimeVal::List(c)]) => {
+            (names::LIST_CONCAT, [RuntimeVal::List(c)]) => {
                 let mut out = Vec::new();
                 for inner in list_cell_to_vec(c) {
                     let RuntimeVal::List(ic) = inner else {
@@ -14666,12 +14675,12 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(out))
             }
-            ("List.append", [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
+            (names::LIST_APPEND, [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
                 let mut out = list_cell_to_vec(a);
                 out.extend(list_cell_to_vec(b));
                 Ok(vec_to_list_val(out))
             }
-            ("List.take", [n, RuntimeVal::List(c)]) => {
+            (names::LIST_TAKE, [n, RuntimeVal::List(c)]) => {
                 let count = runtime_int_to_usize(n);
                 let mut xs = Vec::with_capacity(count.min(1024));
                 let mut cur = Rc::clone(c);
@@ -14684,7 +14693,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(xs))
             }
-            ("List.drop", [n, RuntimeVal::List(c)]) => {
+            (names::LIST_DROP, [n, RuntimeVal::List(c)]) => {
                 let count = runtime_int_to_usize(n);
                 let mut cur = Rc::clone(c);
                 for _ in 0..count {
@@ -14695,7 +14704,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::List(cur))
             }
-            ("List.elem", [needle, RuntimeVal::List(c)]) => {
+            (names::LIST_ELEM, [needle, RuntimeVal::List(c)]) => {
                 for item in list_cell_to_vec(c) {
                     if compare_vals(needle, &item, &self.order)? == Ordering::Equal {
                         return Ok(RuntimeVal::Bool(true));
@@ -14703,7 +14712,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(false))
             }
-            ("List.notElem", [needle, RuntimeVal::List(c)]) => {
+            (names::LIST_NOT_ELEM, [needle, RuntimeVal::List(c)]) => {
                 for item in list_cell_to_vec(c) {
                     if compare_vals(needle, &item, &self.order)? == Ordering::Equal {
                         return Ok(RuntimeVal::Bool(false));
@@ -14711,7 +14720,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
-            ("List.lookup", [needle, RuntimeVal::List(c)]) => {
+            (names::LIST_LOOKUP, [needle, RuntimeVal::List(c)]) => {
                 for item in list_cell_to_vec(c) {
                     let RuntimeVal::Tuple(mut pair) = item else {
                         return Err(Self::err("E02101", "List.lookup expects list of pairs"));
@@ -14727,7 +14736,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(make_nothing())
             }
-            ("List.splitAt", [n, RuntimeVal::List(c)]) => {
+            (names::LIST_SPLIT_AT, [n, RuntimeVal::List(c)]) => {
                 let xs = list_cell_to_vec(c);
                 let i = expect_int(n)?;
                 let split_idx = if i <= BigInt::zero() {
@@ -14745,7 +14754,7 @@ impl<'a> Machine<'a> {
                     vec_to_list_val(right),
                 ]))
             }
-            ("List.zip", [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
+            (names::LIST_ZIP, [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
                 let xs = list_cell_to_vec(a);
                 let ys = list_cell_to_vec(b);
                 let zipped = xs
@@ -14756,7 +14765,7 @@ impl<'a> Machine<'a> {
                 Ok(vec_to_list_val(zipped))
             }
             (
-                "List.zip3",
+                names::LIST_ZIP3,
                 [
                     RuntimeVal::List(a),
                     RuntimeVal::List(b),
@@ -14774,7 +14783,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(zipped))
             }
-            ("List.unzip", [RuntimeVal::List(c)]) => {
+            (names::LIST_UNZIP, [RuntimeVal::List(c)]) => {
                 let mut lefts = Vec::new();
                 let mut rights = Vec::new();
                 for item in list_cell_to_vec(c) {
@@ -14792,7 +14801,7 @@ impl<'a> Machine<'a> {
                     vec_to_list_val(rights),
                 ]))
             }
-            ("List.unzip3", [RuntimeVal::List(c)]) => {
+            (names::LIST_UNZIP3, [RuntimeVal::List(c)]) => {
                 let mut as_ = Vec::new();
                 let mut bs = Vec::new();
                 let mut cs = Vec::new();
@@ -14813,13 +14822,13 @@ impl<'a> Machine<'a> {
                     vec_to_list_val(cs),
                 ]))
             }
-            ("List.minimum", [RuntimeVal::List(c)]) => {
+            (names::LIST_MINIMUM, [RuntimeVal::List(c)]) => {
                 list_extremum(c, CompareOp::Min, &self.order)
             }
-            ("List.maximum", [RuntimeVal::List(c)]) => {
+            (names::LIST_MAXIMUM, [RuntimeVal::List(c)]) => {
                 list_extremum(c, CompareOp::Max, &self.order)
             }
-            ("List.sum", [RuntimeVal::List(c)]) => {
+            (names::LIST_SUM, [RuntimeVal::List(c)]) => {
                 let mut acc = BigInt::from_i64(0);
                 for item in list_cell_to_vec(c) {
                     let Some(i) = to_numeric(&item).and_then(|n| n.widen_to_int()) else {
@@ -14829,7 +14838,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Int(acc))
             }
-            ("List.product", [RuntimeVal::List(c)]) => {
+            (names::LIST_PRODUCT, [RuntimeVal::List(c)]) => {
                 let mut acc = BigInt::from_i64(1);
                 for item in list_cell_to_vec(c) {
                     let Some(i) = to_numeric(&item).and_then(|n| n.widen_to_int()) else {
@@ -14839,7 +14848,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Int(acc))
             }
-            ("List.and", [RuntimeVal::List(c)]) => {
+            (names::LIST_AND, [RuntimeVal::List(c)]) => {
                 for item in list_cell_to_vec(c) {
                     if !matches!(item, RuntimeVal::Bool(true)) {
                         return Ok(RuntimeVal::Bool(false));
@@ -14847,7 +14856,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
-            ("List.or", [RuntimeVal::List(c)]) => {
+            (names::LIST_OR, [RuntimeVal::List(c)]) => {
                 for item in list_cell_to_vec(c) {
                     if matches!(item, RuntimeVal::Bool(true)) {
                         return Ok(RuntimeVal::Bool(true));
@@ -14855,12 +14864,12 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(false))
             }
-            ("List.sort", [RuntimeVal::List(c)]) => {
+            (names::LIST_SORT, [RuntimeVal::List(c)]) => {
                 let mut xs = list_cell_to_vec(c);
                 xs = merge_sort(xs, &mut |a, b| compare_vals(a, b, &self.order))?;
                 Ok(vec_to_list_val(xs))
             }
-            ("List.nub", [RuntimeVal::List(c)]) => {
+            (names::LIST_NUB, [RuntimeVal::List(c)]) => {
                 let mut out: Vec<RuntimeVal> = Vec::new();
                 for item in list_cell_to_vec(c) {
                     let mut seen = false;
@@ -14876,7 +14885,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(out))
             }
-            ("List.intersperse", [sep, RuntimeVal::List(c)]) => {
+            (names::LIST_INTERSPERSE, [sep, RuntimeVal::List(c)]) => {
                 let xs = list_cell_to_vec(c);
                 let mut out = Vec::new();
                 for (i, item) in xs.into_iter().enumerate() {
@@ -14887,7 +14896,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(out))
             }
-            ("List.intercalate", [RuntimeVal::List(sep_c), RuntimeVal::List(c)]) => {
+            (names::LIST_INTERCALATE, [RuntimeVal::List(sep_c), RuntimeVal::List(c)]) => {
                 let sep = list_cell_to_vec(sep_c);
                 let mut out = Vec::new();
                 for (i, inner) in list_cell_to_vec(c).into_iter().enumerate() {
@@ -14904,58 +14913,58 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(out))
             }
-            ("List.replicate", [n, elem]) => {
+            (names::LIST_REPLICATE, [n, elem]) => {
                 let count = runtime_int_to_length(n)?;
                 Ok(vec_to_list_val(vec![elem.clone(); count]))
             }
-            ("List.group", [RuntimeVal::List(c)]) => {
+            (names::LIST_GROUP, [RuntimeVal::List(c)]) => {
                 eval_list_group(&list_cell_to_vec(c), &self.order)
             }
-            ("List.inits", [RuntimeVal::List(c)]) => Ok(eval_list_inits(&list_cell_to_vec(c))),
-            ("List.tails", [RuntimeVal::List(c)]) => Ok(eval_list_tails(&list_cell_to_vec(c))),
-            ("List.isPrefixOf", [RuntimeVal::List(p), RuntimeVal::List(xs)]) => {
+            (names::LIST_INITS, [RuntimeVal::List(c)]) => Ok(eval_list_inits(&list_cell_to_vec(c))),
+            (names::LIST_TAILS, [RuntimeVal::List(c)]) => Ok(eval_list_tails(&list_cell_to_vec(c))),
+            (names::LIST_IS_PREFIX_OF, [RuntimeVal::List(p), RuntimeVal::List(xs)]) => {
                 Ok(RuntimeVal::Bool(eval_list_is_prefix(
                     &list_cell_to_vec(p),
                     &list_cell_to_vec(xs),
                     &self.order,
                 )?))
             }
-            ("List.isSuffixOf", [RuntimeVal::List(s), RuntimeVal::List(xs)]) => {
+            (names::LIST_IS_SUFFIX_OF, [RuntimeVal::List(s), RuntimeVal::List(xs)]) => {
                 Ok(RuntimeVal::Bool(eval_list_is_suffix(
                     &list_cell_to_vec(s),
                     &list_cell_to_vec(xs),
                     &self.order,
                 )?))
             }
-            ("List.isInfixOf", [RuntimeVal::List(sub), RuntimeVal::List(xs)]) => {
+            (names::LIST_IS_INFIX_OF, [RuntimeVal::List(sub), RuntimeVal::List(xs)]) => {
                 Ok(RuntimeVal::Bool(eval_list_is_infix(
                     &list_cell_to_vec(sub),
                     &list_cell_to_vec(xs),
                     &self.order,
                 )?))
             }
-            ("List.stripPrefix", [RuntimeVal::List(p), RuntimeVal::List(xs)]) => {
+            (names::LIST_STRIP_PREFIX, [RuntimeVal::List(p), RuntimeVal::List(xs)]) => {
                 eval_list_strip_prefix(&list_cell_to_vec(p), &list_cell_to_vec(xs), &self.order)
             }
-            ("List.delete", [target, RuntimeVal::List(c)]) => {
+            (names::LIST_DELETE, [target, RuntimeVal::List(c)]) => {
                 eval_list_delete(target, list_cell_to_vec(c), &self.order)
             }
-            ("List.union", [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
+            (names::LIST_UNION, [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
                 eval_list_union(list_cell_to_vec(a), list_cell_to_vec(b), &self.order)
             }
-            ("List.intersect", [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
+            (names::LIST_INTERSECT, [RuntimeVal::List(a), RuntimeVal::List(b)]) => {
                 eval_list_intersect(list_cell_to_vec(a), &list_cell_to_vec(b), &self.order)
             }
-            ("List.insert", [elem, RuntimeVal::List(c)]) => {
+            (names::LIST_INSERT, [elem, RuntimeVal::List(c)]) => {
                 eval_list_insert(elem, list_cell_to_vec(c), &self.order)
             }
-            ("List.elemIndex", [target, RuntimeVal::List(c)]) => {
+            (names::LIST_ELEM_INDEX, [target, RuntimeVal::List(c)]) => {
                 eval_list_elem_index(target, &list_cell_to_vec(c), &self.order)
             }
-            ("List.elemIndices", [target, RuntimeVal::List(c)]) => {
+            (names::LIST_ELEM_INDICES, [target, RuntimeVal::List(c)]) => {
                 eval_list_elem_indices(target, &list_cell_to_vec(c), &self.order)
             }
-            ("NonEmpty.fromList", [RuntimeVal::List(c)]) => match list_uncons(c) {
+            (names::NON_EMPTY_FROM_LIST, [RuntimeVal::List(c)]) => match list_uncons(c) {
                 None => Ok(make_nothing()),
                 Some((h, t)) => Ok(make_just(RuntimeVal::Data {
                     type_name: Name::of(&"NonEmpty"),
@@ -14967,7 +14976,7 @@ impl<'a> Machine<'a> {
                 })),
             },
             (
-                "NonEmpty.toList",
+                names::NON_EMPTY_TO_LIST,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
@@ -14983,7 +14992,7 @@ impl<'a> Machine<'a> {
                 ))))
             }
             (
-                "NonEmpty.head",
+                names::NON_EMPTY_HEAD,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
@@ -14991,32 +15000,32 @@ impl<'a> Machine<'a> {
                 ],
             ) if ctor_name == "NonEmpty" && fields.len() == 2 => Ok(fields[0].clone()),
             (
-                "NonEmpty.tail",
+                names::NON_EMPTY_TAIL,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
                     },
                 ],
             ) if ctor_name == "NonEmpty" && fields.len() == 2 => Ok(fields[1].clone()),
-            ("NonEmpty.last", [ne]) => {
+            (names::NON_EMPTY_LAST, [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 Ok(elems.into_iter().last().unwrap())
             }
-            ("NonEmpty.init", [ne]) => {
+            (names::NON_EMPTY_INIT, [ne]) => {
                 let mut elems = unpack_non_empty(ne)?;
                 elems.pop();
                 Ok(vec_to_list_val(elems))
             }
-            ("NonEmpty.length", [ne]) => {
+            (names::NON_EMPTY_LENGTH, [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 Ok(RuntimeVal::Int(BigInt::from_i64(elems.len() as i64)))
             }
-            ("NonEmpty.reverse", [ne]) => {
+            (names::NON_EMPTY_REVERSE, [ne]) => {
                 let mut elems = unpack_non_empty(ne)?;
                 elems.reverse();
                 pack_non_empty(elems)
             }
-            ("NonEmpty.minimum", [ne]) => {
+            (names::NON_EMPTY_MINIMUM, [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut iter = elems.into_iter();
                 let first = iter.next().unwrap();
@@ -15024,7 +15033,7 @@ impl<'a> Machine<'a> {
                     self.order.choose(CompareOp::Min, best, item)
                 })
             }
-            ("NonEmpty.maximum", [ne]) => {
+            (names::NON_EMPTY_MAXIMUM, [ne]) => {
                 let elems = unpack_non_empty(ne)?;
                 let mut iter = elems.into_iter();
                 let first = iter.next().unwrap();
@@ -15032,12 +15041,12 @@ impl<'a> Machine<'a> {
                     self.order.choose(CompareOp::Max, best, item)
                 })
             }
-            ("NonEmpty.cons", [x, ne]) => {
+            (names::NON_EMPTY_CONS, [x, ne]) => {
                 let mut elems = vec![x.clone()];
                 elems.extend(unpack_non_empty(ne)?);
                 pack_non_empty(elems)
             }
-            ("NonEmpty.uncons", [ne]) => {
+            (names::NON_EMPTY_UNCONS, [ne]) => {
                 let mut elems = unpack_non_empty(ne)?;
                 let head = elems.remove(0);
                 let tail_opt = if elems.is_empty() {
@@ -15047,17 +15056,19 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Tuple(fields![head, tail_opt]))
             }
-            ("NonEmpty.append", [ne1, ne2]) => {
+            (names::NON_EMPTY_APPEND, [ne1, ne2]) => {
                 let mut elems = unpack_non_empty(ne1)?;
                 elems.extend(unpack_non_empty(ne2)?);
                 pack_non_empty(elems)
             }
-            ("NonEmpty.sort1", [ne]) => {
+            (names::NON_EMPTY_SORT1, [ne]) => {
                 let mut elems = unpack_non_empty(ne)?;
                 elems = merge_sort(elems, &mut |a, b| compare_vals(a, b, &self.order))?;
                 pack_non_empty(elems)
             }
-            ("NonEmpty.group1", [ne]) => eval_nonempty_group1(&unpack_non_empty(ne)?, &self.order),
+            (names::NON_EMPTY_GROUP1, [ne]) => {
+                eval_nonempty_group1(&unpack_non_empty(ne)?, &self.order)
+            }
             _ if is_evaluator_builtin(name) => {
                 let meter = Rc::clone(&self.order.meter);
                 dispatch_packed_builtin(name, args, &mut &*meter, |callback, values| {
@@ -15065,34 +15076,44 @@ impl<'a> Machine<'a> {
                 })
                 .ok_or_else(|| Self::err("E02102", format!("unknown builtin `{name}`")))?
             }
-            ("Char.isAlpha", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_alphabetic())),
-            ("Char.isAlphaNum", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_alphanumeric())),
-            ("Char.isSpace", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_whitespace())),
-            ("Char.isUpper", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_uppercase())),
-            ("Char.isLower", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_lowercase())),
-            ("Char.toUpper", [RuntimeVal::Char(c)]) => {
+            (names::CHAR_IS_ALPHA, [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Bool(c.is_alphabetic()))
+            }
+            (names::CHAR_IS_ALPHA_NUM, [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Bool(c.is_alphanumeric()))
+            }
+            (names::CHAR_IS_SPACE, [RuntimeVal::Char(c)]) => {
+                Ok(RuntimeVal::Bool(c.is_whitespace()))
+            }
+            (names::CHAR_IS_UPPER, [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_uppercase())),
+            (names::CHAR_IS_LOWER, [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_lowercase())),
+            (names::CHAR_TO_UPPER, [RuntimeVal::Char(c)]) => {
                 Ok(RuntimeVal::Char(c.to_uppercase().next().unwrap_or(*c)))
             }
-            ("Char.toLower", [RuntimeVal::Char(c)]) => {
+            (names::CHAR_TO_LOWER, [RuntimeVal::Char(c)]) => {
                 Ok(RuntimeVal::Char(c.to_lowercase().next().unwrap_or(*c)))
             }
-            ("Char.isControl", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_control())),
-            ("Char.isPrint", [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(!c.is_control())),
-            ("String.toUpper", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_uppercase())),
-            ("String.toLower", [RuntimeVal::String(s)]) => Ok(RuntimeVal::String(s.to_lowercase())),
-            ("String.fromInt", [v]) => expect_int(v)?
+            (names::CHAR_IS_CONTROL, [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(c.is_control())),
+            (names::CHAR_IS_PRINT, [RuntimeVal::Char(c)]) => Ok(RuntimeVal::Bool(!c.is_control())),
+            (names::STRING_TO_UPPER, [RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::String(s.to_uppercase()))
+            }
+            (names::STRING_TO_LOWER, [RuntimeVal::String(s)]) => {
+                Ok(RuntimeVal::String(s.to_lowercase()))
+            }
+            (names::STRING_FROM_INT, [v]) => expect_int(v)?
                 .to_decimal(&mut self.work())
                 .map(RuntimeVal::String)
                 .map_err(map_num_err),
-            ("String.fromNat", [v]) => match v {
+            (names::STRING_FROM_NAT, [v]) => match v {
                 RuntimeVal::Nat(n) => n.to_decimal(&mut self.work()),
                 RuntimeVal::Int(i) if !i.is_neg() => i.to_decimal(&mut self.work()),
                 _ => return Err(Self::err("E02101", "String.fromNat expects Nat")),
             }
             .map(RuntimeVal::String)
             .map_err(map_num_err),
-            ("String.fromRat", args) => self.eval_rat_function(name, args),
-            ("String.toNat", [RuntimeVal::String(s)]) => {
+            (names::STRING_FROM_RAT, args) => self.eval_rat_function(name, args),
+            (names::STRING_TO_NAT, [RuntimeVal::String(s)]) => {
                 if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
                     Ok(make_nothing())
                 } else {
@@ -15103,44 +15124,44 @@ impl<'a> Machine<'a> {
                     }
                 }
             }
-            ("Bytes.empty", []) => Ok(pack_bytes(&[][..])),
-            ("Bytes.singleton", [b]) => {
+            (names::BYTES_EMPTY, []) => Ok(pack_bytes(&[][..])),
+            (names::BYTES_SINGLETON, [b]) => {
                 let byte = runtime_int_to_u8(b)?;
                 Ok(pack_bytes(&[byte][..]))
             }
-            ("Bytes.fromList", [RuntimeVal::List(c)]) => {
+            (names::BYTES_FROM_LIST, [RuntimeVal::List(c)]) => {
                 let bytes = list_cell_to_vec(c)
                     .iter()
                     .map(runtime_int_to_u8)
                     .collect::<EvalRes<Vec<_>>>()?;
                 Ok(pack_bytes(bytes))
             }
-            ("Bytes.toList", [b]) => Ok(bytes_runtime_list(&unpack_bytes(b)?)),
-            ("Bytes.fromString", [RuntimeVal::String(s)]) => Ok(pack_bytes(s.as_bytes())),
-            ("Bytes.toString", [b]) => {
+            (names::BYTES_TO_LIST, [b]) => Ok(bytes_runtime_list(&unpack_bytes(b)?)),
+            (names::BYTES_FROM_STRING, [RuntimeVal::String(s)]) => Ok(pack_bytes(s.as_bytes())),
+            (names::BYTES_TO_STRING, [b]) => {
                 let bytes = unpack_bytes(b)?;
                 match std::str::from_utf8(&bytes) {
                     Ok(s) => Ok(make_just(RuntimeVal::String(s.to_owned()))),
                     Err(_) => Ok(make_nothing()),
                 }
             }
-            ("Bytes.length", [b]) => {
+            (names::BYTES_LENGTH, [b]) => {
                 let bytes = unpack_bytes(b)?;
                 Ok(RuntimeVal::Int(BigInt::from_i64(bytes.len() as i64)))
             }
-            ("Bytes.null", [b]) => {
+            (names::BYTES_NULL, [b]) => {
                 let bytes = unpack_bytes(b)?;
                 Ok(RuntimeVal::Bool(bytes.is_empty()))
             }
-            ("Bytes.concat", [a, b]) => concat_bytes(a, b),
-            ("Bytes.concatList", [RuntimeVal::List(c)]) => {
+            (names::BYTES_CONCAT, [a, b]) => concat_bytes(a, b),
+            (names::BYTES_CONCAT_LIST, [RuntimeVal::List(c)]) => {
                 let mut out = Vec::new();
                 for item in list_cell_to_vec(c) {
                     out.extend_from_slice(&unpack_bytes(&item)?);
                 }
                 Ok(pack_bytes(out))
             }
-            ("Bytes.slice", [start, end, b]) => {
+            (names::BYTES_SLICE, [start, end, b]) => {
                 let start = runtime_int_to_usize(start);
                 let end = runtime_int_to_usize(end);
                 let slice = match b {
@@ -15149,7 +15170,7 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Bytes(slice))
             }
-            ("Bytes.index", [b, idx]) => {
+            (names::BYTES_INDEX, [b, idx]) => {
                 let bytes = unpack_bytes(b)?;
                 let Some(raw) = runtime_int_to_i64(idx) else {
                     return Ok(make_nothing());
@@ -15161,16 +15182,18 @@ impl<'a> Machine<'a> {
                     make_just(RuntimeVal::Nat(BigNat::from_u64(u64::from(byte))))
                 }))
             }
-            ("Bytes.sha256", [b]) => {
+            (names::BYTES_SHA256, [b]) => {
                 let bytes = unpack_bytes(b)?;
                 let digest = crate::runtime::crypto::Sha256::digest(&bytes);
                 Ok(pack_bytes(digest.as_slice()))
             }
-            ("Map.empty", []) => Ok(RuntimeVal::MapTree(crate::containers::AvlMapNode::empty())),
-            ("Map.singleton", [k, v]) => Ok(RuntimeVal::MapTree(
+            (names::MAP_EMPTY, []) => {
+                Ok(RuntimeVal::MapTree(crate::containers::AvlMapNode::empty()))
+            }
+            (names::MAP_SINGLETON, [k, v]) => Ok(RuntimeVal::MapTree(
                 crate::containers::AvlMapNode::singleton(k.clone(), v.clone()),
             )),
-            ("Map.insert", [k, v, m]) => {
+            (names::MAP_INSERT, [k, v, m]) => {
                 let tree = unpack_map_tree(m)?;
                 let updated = crate::containers::AvlMapNode::insert(
                     &tree,
@@ -15180,7 +15203,7 @@ impl<'a> Machine<'a> {
                 )?;
                 Ok(RuntimeVal::MapTree(updated))
             }
-            ("Map.lookup", [k, m]) => {
+            (names::MAP_LOOKUP, [k, m]) => {
                 let tree = unpack_map_tree(m)?;
                 match crate::containers::AvlMapNode::lookup(&tree, k, &mut |x, y| {
                     compare_vals(x, y, &self.order)
@@ -15189,14 +15212,14 @@ impl<'a> Machine<'a> {
                     None => Ok(make_nothing()),
                 }
             }
-            ("Map.delete", [k, m]) => {
+            (names::MAP_DELETE, [k, m]) => {
                 let tree = unpack_map_tree(m)?;
                 let updated = crate::containers::AvlMapNode::delete(&tree, k, &mut |x, y| {
                     compare_vals(x, y, &self.order)
                 })?;
                 Ok(RuntimeVal::MapTree(updated))
             }
-            ("Map.member", [k, m]) => {
+            (names::MAP_MEMBER, [k, m]) => {
                 let tree = unpack_map_tree(m)?;
                 let found = crate::containers::AvlMapNode::lookup(&tree, k, &mut |x, y| {
                     compare_vals(x, y, &self.order)
@@ -15204,12 +15227,12 @@ impl<'a> Machine<'a> {
                 .is_some();
                 Ok(RuntimeVal::Bool(found))
             }
-            ("Map.size", [m]) => {
+            (names::MAP_SIZE, [m]) => {
                 let n = unpack_map_tree(m)?.len() as i64;
                 Ok(RuntimeVal::Int(BigInt::from_i64(n)))
             }
-            ("Map.null", [m]) => Ok(RuntimeVal::Bool(unpack_map_tree(m)?.is_empty())),
-            ("Map.fromList", [RuntimeVal::List(c)]) => {
+            (names::MAP_NULL, [m]) => Ok(RuntimeVal::Bool(unpack_map_tree(m)?.is_empty())),
+            (names::MAP_FROM_LIST, [RuntimeVal::List(c)]) => {
                 let mut tree = crate::containers::AvlMapNode::empty();
                 for item in list_cell_to_vec(c) {
                     let RuntimeVal::Tuple(mut pair) = item else {
@@ -15226,7 +15249,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::MapTree(tree))
             }
-            ("Map.toList", [m]) => {
+            (names::MAP_TO_LIST, [m]) => {
                 let pairs = unpack_map_tree(m)?
                     .to_vec()
                     .into_iter()
@@ -15234,7 +15257,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(pairs))
             }
-            ("Map.keys", [m]) => {
+            (names::MAP_KEYS, [m]) => {
                 let ks = unpack_map_tree(m)?
                     .to_vec()
                     .into_iter()
@@ -15242,7 +15265,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(ks))
             }
-            ("Map.elems", [m]) => {
+            (names::MAP_ELEMS, [m]) => {
                 let vs = unpack_map_tree(m)?
                     .to_vec()
                     .into_iter()
@@ -15250,7 +15273,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(vs))
             }
-            ("Map.union", [a, b]) => {
+            (names::MAP_UNION, [a, b]) => {
                 let ta = unpack_map_tree(a)?;
                 let mut acc = unpack_map_tree(b)?;
                 for (k, v) in ta.to_vec() {
@@ -15260,7 +15283,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::MapTree(acc))
             }
-            ("Map.unionWith", [f, a, b]) => {
+            (names::MAP_UNION_WITH, [f, a, b]) => {
                 let ta = unpack_map_tree(a)?;
                 let mut acc = unpack_map_tree(b)?;
                 let order = self.order.clone();
@@ -15278,7 +15301,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::MapTree(acc))
             }
-            ("Map.intersection", [a, b]) => {
+            (names::MAP_INTERSECTION, [a, b]) => {
                 let ta = unpack_map_tree(a)?;
                 let tb = unpack_map_tree(b)?;
                 let mut out = Vec::new();
@@ -15295,7 +15318,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Map.intersectionWith", [f, a, b]) => {
+            (names::MAP_INTERSECTION_WITH, [f, a, b]) => {
                 let ta = unpack_map_tree(a)?;
                 let tb = unpack_map_tree(b)?;
                 let order = self.order.clone();
@@ -15314,7 +15337,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Map.difference", [a, b]) => {
+            (names::MAP_DIFFERENCE, [a, b]) => {
                 let ta = unpack_map_tree(a)?;
                 let tb = unpack_map_tree(b)?;
                 let mut out = Vec::new();
@@ -15331,7 +15354,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Map.filter", [p, m]) => {
+            (names::MAP_FILTER, [p, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let mut out = Vec::new();
                 for (k, v) in tm.to_vec() {
@@ -15345,7 +15368,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Map.filterWithKey", [p, m]) => {
+            (names::MAP_FILTER_WITH_KEY, [p, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let mut out = Vec::new();
                 for (k, v) in tm.to_vec() {
@@ -15359,7 +15382,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Map.mapWithKey", [f, m]) => {
+            (names::MAP_MAP_WITH_KEY, [f, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let mut out = Vec::new();
                 for (k, v) in tm.to_vec() {
@@ -15370,7 +15393,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Map.foldlWithKey", [f, z, m]) => {
+            (names::MAP_FOLDL_WITH_KEY, [f, z, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let mut acc = z.clone();
                 for (k, v) in tm.to_vec() {
@@ -15378,7 +15401,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(acc)
             }
-            ("Map.foldrWithKey", [f, z, m]) => {
+            (names::MAP_FOLDR_WITH_KEY, [f, z, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let mut acc = z.clone();
                 for (k, v) in tm.to_vec().into_iter().rev() {
@@ -15386,7 +15409,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(acc)
             }
-            ("Map.adjust", [f, k, m]) => {
+            (names::MAP_ADJUST, [f, k, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let order = self.order.clone();
                 if let Some(v) = crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
@@ -15402,7 +15425,7 @@ impl<'a> Machine<'a> {
                     Ok(RuntimeVal::MapTree(tm))
                 }
             }
-            ("Map.update", [f, k, m]) => {
+            (names::MAP_UPDATE, [f, k, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let order = self.order.clone();
                 if let Some(v) = crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
@@ -15431,7 +15454,7 @@ impl<'a> Machine<'a> {
                     Ok(RuntimeVal::MapTree(tm))
                 }
             }
-            ("Map.alter", [f, k, m]) => {
+            (names::MAP_ALTER, [f, k, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let order = self.order.clone();
                 let arg = match crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
@@ -15460,7 +15483,7 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::MapTree(updated))
             }
-            ("Map.findWithDefault", [def, k, m]) => {
+            (names::MAP_FIND_WITH_DEFAULT, [def, k, m]) => {
                 let tm = unpack_map_tree(m)?;
                 match crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
                     compare_vals(x, y, &self.order)
@@ -15469,21 +15492,21 @@ impl<'a> Machine<'a> {
                     None => Ok(def.clone()),
                 }
             }
-            ("Map.lookupMin", [m]) => {
+            (names::MAP_LOOKUP_MIN, [m]) => {
                 let tm = unpack_map_tree(m)?;
                 match crate::containers::AvlMapNode::lookup_min(&tm) {
                     Some((k, v)) => Ok(make_just(RuntimeVal::Tuple(fields![k, v]))),
                     None => Ok(make_nothing()),
                 }
             }
-            ("Map.lookupMax", [m]) => {
+            (names::MAP_LOOKUP_MAX, [m]) => {
                 let tm = unpack_map_tree(m)?;
                 match crate::containers::AvlMapNode::lookup_max(&tm) {
                     Some((k, v)) => Ok(make_just(RuntimeVal::Tuple(fields![k, v]))),
                     None => Ok(make_nothing()),
                 }
             }
-            ("Map.mapMaybe", [f, m]) => {
+            (names::MAP_MAP_MAYBE, [f, m]) => {
                 let tm = unpack_map_tree(m)?;
                 let mut out = Vec::new();
                 for (k, v) in tm.to_vec() {
@@ -15502,11 +15525,13 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("Set.empty", []) => Ok(RuntimeVal::SetTree(crate::containers::AvlSetNode::empty())),
-            ("Set.singleton", [x]) => Ok(RuntimeVal::SetTree(
+            (names::SET_EMPTY, []) => {
+                Ok(RuntimeVal::SetTree(crate::containers::AvlSetNode::empty()))
+            }
+            (names::SET_SINGLETON, [x]) => Ok(RuntimeVal::SetTree(
                 crate::containers::AvlSetNode::singleton(x.clone()),
             )),
-            ("Set.insert", [x, s]) => {
+            (names::SET_INSERT, [x, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let updated =
                     crate::containers::AvlSetNode::insert(&ts, x.clone(), &mut |a, b| {
@@ -15514,25 +15539,25 @@ impl<'a> Machine<'a> {
                     })?;
                 Ok(RuntimeVal::SetTree(updated))
             }
-            ("Set.delete", [x, s]) => {
+            (names::SET_DELETE, [x, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let updated = crate::containers::AvlSetNode::delete(&ts, x, &mut |a, b| {
                     compare_vals(a, b, &self.order)
                 })?;
                 Ok(RuntimeVal::SetTree(updated))
             }
-            ("Set.member", [x, s]) => {
+            (names::SET_MEMBER, [x, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let found = crate::containers::AvlSetNode::member(&ts, x, &mut |a, b| {
                     compare_vals(a, b, &self.order)
                 })?;
                 Ok(RuntimeVal::Bool(found))
             }
-            ("Set.size", [s]) => Ok(RuntimeVal::Int(BigInt::from_i64(
-                unpack_set_tree(s)?.len() as i64
+            (names::SET_SIZE, [s]) => Ok(RuntimeVal::Int(BigInt::from_i64(
+                unpack_set_tree(s)?.len() as i64,
             ))),
-            ("Set.null", [s]) => Ok(RuntimeVal::Bool(unpack_set_tree(s)?.is_empty())),
-            ("Set.fromList", [RuntimeVal::List(c)]) => {
+            (names::SET_NULL, [s]) => Ok(RuntimeVal::Bool(unpack_set_tree(s)?.is_empty())),
+            (names::SET_FROM_LIST, [RuntimeVal::List(c)]) => {
                 let mut acc = crate::containers::AvlSetNode::empty();
                 for item in list_cell_to_vec(c) {
                     acc = crate::containers::AvlSetNode::insert(&acc, item, &mut |a, b| {
@@ -15541,8 +15566,8 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::SetTree(acc))
             }
-            ("Set.toList", [s]) => Ok(vec_to_list_val(unpack_set_tree(s)?.to_vec())),
-            ("Set.union", [a, b]) => {
+            (names::SET_TO_LIST, [s]) => Ok(vec_to_list_val(unpack_set_tree(s)?.to_vec())),
+            (names::SET_UNION, [a, b]) => {
                 let ta = unpack_set_tree(a)?;
                 let mut acc = unpack_set_tree(b)?;
                 for item in ta.to_vec() {
@@ -15552,7 +15577,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::SetTree(acc))
             }
-            ("Set.intersection", [a, b]) => {
+            (names::SET_INTERSECTION, [a, b]) => {
                 let ta = unpack_set_tree(a)?;
                 let tb = unpack_set_tree(b)?;
                 let mut out = Vec::new();
@@ -15567,7 +15592,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlSetNode::from_sorted_slice(&out),
                 ))
             }
-            ("Set.difference", [a, b]) => {
+            (names::SET_DIFFERENCE, [a, b]) => {
                 let ta = unpack_set_tree(a)?;
                 let tb = unpack_set_tree(b)?;
                 let mut out = Vec::new();
@@ -15582,7 +15607,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlSetNode::from_sorted_slice(&out),
                 ))
             }
-            ("Set.isSubsetOf", [a, b]) => {
+            (names::SET_IS_SUBSET_OF, [a, b]) => {
                 let ta = unpack_set_tree(a)?;
                 let tb = unpack_set_tree(b)?;
                 if ta.len() > tb.len() {
@@ -15597,7 +15622,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
-            ("Set.filter", [p, s]) => {
+            (names::SET_FILTER, [p, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let mut out = Vec::new();
                 for item in ts.to_vec() {
@@ -15611,7 +15636,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlSetNode::from_sorted_slice(&out),
                 ))
             }
-            ("Set.map", [f, s]) => {
+            (names::SET_MAP, [f, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let mut acc = crate::containers::AvlSetNode::empty();
                 let order = self.order.clone();
@@ -15623,7 +15648,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::SetTree(acc))
             }
-            ("Set.foldl'", [f, z, s]) => {
+            (names::SET_FOLDL_PRIME, [f, z, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let mut acc = z.clone();
                 for item in ts.to_vec() {
@@ -15631,7 +15656,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(acc)
             }
-            ("Set.foldr", [f, z, s]) => {
+            (names::SET_FOLDR, [f, z, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let mut acc = z.clone();
                 for item in ts.to_vec().into_iter().rev() {
@@ -15639,7 +15664,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(acc)
             }
-            ("Set.disjoint", [a, b]) => {
+            (names::SET_DISJOINT, [a, b]) => {
                 let ta = unpack_set_tree(a)?;
                 let tb = unpack_set_tree(b)?;
                 for item in ta.to_vec() {
@@ -15651,7 +15676,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
-            ("Set.isProperSubsetOf", [a, b]) => {
+            (names::SET_IS_PROPER_SUBSET_OF, [a, b]) => {
                 let ta = unpack_set_tree(a)?;
                 let tb = unpack_set_tree(b)?;
                 if ta.len() >= tb.len() {
@@ -15666,7 +15691,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
-            ("Set.unions", [RuntimeVal::List(c)]) => {
+            (names::SET_UNIONS, [RuntimeVal::List(c)]) => {
                 let mut acc = crate::containers::AvlSetNode::empty();
                 for s in list_cell_to_vec(c) {
                     let ts = unpack_set_tree(&s)?;
@@ -15678,14 +15703,14 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::SetTree(acc))
             }
-            ("Set.lookupMin", [s]) => {
+            (names::SET_LOOKUP_MIN, [s]) => {
                 let ts = unpack_set_tree(s)?;
                 Ok(match crate::containers::AvlSetNode::lookup_min(&ts) {
                     Some(v) => make_just(v),
                     None => make_nothing(),
                 })
             }
-            ("Set.lookupMax", [s]) => {
+            (names::SET_LOOKUP_MAX, [s]) => {
                 let ts = unpack_set_tree(s)?;
                 Ok(match crate::containers::AvlSetNode::lookup_max(&ts) {
                     Some(v) => make_just(v),
@@ -15693,17 +15718,17 @@ impl<'a> Machine<'a> {
                 })
             }
             // ---- IntMap ----
-            ("IntMap.empty", []) => Ok(RuntimeVal::IntMapTree(
+            (names::INT_MAP_EMPTY, []) => Ok(RuntimeVal::IntMapTree(
                 crate::containers::AvlMapNode::empty(),
             )),
-            ("IntMap.singleton", [k, v]) => {
+            (names::INT_MAP_SINGLETON, [k, v]) => {
                 let key = runtime_int_to_i64(k)
                     .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
                 Ok(RuntimeVal::IntMapTree(
                     crate::containers::AvlMapNode::singleton(key, v.clone()),
                 ))
             }
-            ("IntMap.insert", [k, v, RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_INSERT, [k, v, RuntimeVal::IntMapTree(tree)]) => {
                 let key = runtime_int_to_i64(k)
                     .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
                 let updated =
@@ -15712,7 +15737,7 @@ impl<'a> Machine<'a> {
                     })?;
                 Ok(RuntimeVal::IntMapTree(updated))
             }
-            ("IntMap.lookup", [k, RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_LOOKUP, [k, RuntimeVal::IntMapTree(tree)]) => {
                 let key = runtime_int_to_i64(k)
                     .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
                 match crate::containers::AvlMapNode::lookup(tree, &key, &mut |x, y| {
@@ -15722,7 +15747,7 @@ impl<'a> Machine<'a> {
                     None => Ok(make_nothing()),
                 }
             }
-            ("IntMap.delete", [k, RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_DELETE, [k, RuntimeVal::IntMapTree(tree)]) => {
                 let key = runtime_int_to_i64(k)
                     .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
                 let updated = crate::containers::AvlMapNode::delete(tree, &key, &mut |x, y| {
@@ -15730,7 +15755,7 @@ impl<'a> Machine<'a> {
                 })?;
                 Ok(RuntimeVal::IntMapTree(updated))
             }
-            ("IntMap.member", [k, RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_MEMBER, [k, RuntimeVal::IntMapTree(tree)]) => {
                 let key = runtime_int_to_i64(k)
                     .ok_or_else(|| Self::err("E02101", "IntMap key must be Int"))?;
                 let found = crate::containers::AvlMapNode::lookup(tree, &key, &mut |x, y| {
@@ -15739,13 +15764,13 @@ impl<'a> Machine<'a> {
                 .is_some();
                 Ok(RuntimeVal::Bool(found))
             }
-            ("IntMap.size", [RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_SIZE, [RuntimeVal::IntMapTree(tree)]) => {
                 Ok(RuntimeVal::Int(BigInt::from_i64(tree.len() as i64)))
             }
-            ("IntMap.null", [RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_NULL, [RuntimeVal::IntMapTree(tree)]) => {
                 Ok(RuntimeVal::Bool(tree.is_empty()))
             }
-            ("IntMap.union", [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+            (names::INT_MAP_UNION, [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
                 let mut acc = Rc::clone(b);
                 for (k, v) in a.to_vec() {
                     acc = crate::containers::AvlMapNode::insert(&acc, k, v, &mut |x, y| {
@@ -15754,7 +15779,10 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::IntMapTree(acc))
             }
-            ("IntMap.unionWith", [f, RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+            (
+                names::INT_MAP_UNION_WITH,
+                [f, RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)],
+            ) => {
                 let mut acc = Rc::clone(b);
                 for (k, va) in a.to_vec() {
                     let existing = crate::containers::AvlMapNode::lookup(&acc, &k, &mut |x, y| {
@@ -15770,7 +15798,10 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::IntMapTree(acc))
             }
-            ("IntMap.intersection", [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+            (
+                names::INT_MAP_INTERSECTION,
+                [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)],
+            ) => {
                 let mut out = Vec::new();
                 for (k, v) in a.to_vec() {
                     if crate::containers::AvlMapNode::lookup(b, &k, &mut |x, y| {
@@ -15785,7 +15816,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("IntMap.difference", [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
+            (names::INT_MAP_DIFFERENCE, [RuntimeVal::IntMapTree(a), RuntimeVal::IntMapTree(b)]) => {
                 let mut out = Vec::new();
                 for (k, v) in a.to_vec() {
                     if crate::containers::AvlMapNode::lookup(b, &k, &mut |x, y| {
@@ -15800,7 +15831,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlMapNode::from_sorted_slice(&out),
                 ))
             }
-            ("IntMap.foldlWithKey", [f, z, RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_FOLDL_WITH_KEY, [f, z, RuntimeVal::IntMapTree(tree)]) => {
                 let mut acc = z.clone();
                 for (k, v) in tree.to_vec() {
                     acc = self.eval_pure_subcall(
@@ -15810,7 +15841,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(acc)
             }
-            ("IntMap.toList", [RuntimeVal::IntMapTree(tree)]) => {
+            (names::INT_MAP_TO_LIST, [RuntimeVal::IntMapTree(tree)]) => {
                 let pairs = tree
                     .to_vec()
                     .into_iter()
@@ -15820,7 +15851,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(pairs))
             }
-            ("IntMap.fromList", [RuntimeVal::List(c)]) => {
+            (names::INT_MAP_FROM_LIST, [RuntimeVal::List(c)]) => {
                 let mut tree = crate::containers::AvlMapNode::empty();
                 for item in list_cell_to_vec(c) {
                     let RuntimeVal::Tuple(mut pair) = item else {
@@ -15843,17 +15874,17 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::IntMapTree(tree))
             }
             // ---- IntSet ----
-            ("IntSet.empty", []) => Ok(RuntimeVal::IntSetTree(
+            (names::INT_SET_EMPTY, []) => Ok(RuntimeVal::IntSetTree(
                 crate::containers::AvlSetNode::empty(),
             )),
-            ("IntSet.singleton", [x]) => {
+            (names::INT_SET_SINGLETON, [x]) => {
                 let val = runtime_int_to_i64(x)
                     .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
                 Ok(RuntimeVal::IntSetTree(
                     crate::containers::AvlSetNode::singleton(val),
                 ))
             }
-            ("IntSet.insert", [x, RuntimeVal::IntSetTree(tree)]) => {
+            (names::INT_SET_INSERT, [x, RuntimeVal::IntSetTree(tree)]) => {
                 let val = runtime_int_to_i64(x)
                     .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
                 let updated = crate::containers::AvlSetNode::insert(tree, val, &mut |a, b| {
@@ -15861,7 +15892,7 @@ impl<'a> Machine<'a> {
                 })?;
                 Ok(RuntimeVal::IntSetTree(updated))
             }
-            ("IntSet.delete", [x, RuntimeVal::IntSetTree(tree)]) => {
+            (names::INT_SET_DELETE, [x, RuntimeVal::IntSetTree(tree)]) => {
                 let val = runtime_int_to_i64(x)
                     .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
                 let updated = crate::containers::AvlSetNode::delete(tree, &val, &mut |a, b| {
@@ -15869,7 +15900,7 @@ impl<'a> Machine<'a> {
                 })?;
                 Ok(RuntimeVal::IntSetTree(updated))
             }
-            ("IntSet.member", [x, RuntimeVal::IntSetTree(tree)]) => {
+            (names::INT_SET_MEMBER, [x, RuntimeVal::IntSetTree(tree)]) => {
                 let val = runtime_int_to_i64(x)
                     .ok_or_else(|| Self::err("E02101", "IntSet element must be Int"))?;
                 let found = crate::containers::AvlSetNode::member(tree, &val, &mut |a, b| {
@@ -15877,13 +15908,13 @@ impl<'a> Machine<'a> {
                 })?;
                 Ok(RuntimeVal::Bool(found))
             }
-            ("IntSet.size", [RuntimeVal::IntSetTree(tree)]) => {
+            (names::INT_SET_SIZE, [RuntimeVal::IntSetTree(tree)]) => {
                 Ok(RuntimeVal::Int(BigInt::from_i64(tree.len() as i64)))
             }
-            ("IntSet.null", [RuntimeVal::IntSetTree(tree)]) => {
+            (names::INT_SET_NULL, [RuntimeVal::IntSetTree(tree)]) => {
                 Ok(RuntimeVal::Bool(tree.is_empty()))
             }
-            ("IntSet.union", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+            (names::INT_SET_UNION, [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
                 let mut acc = Rc::clone(b);
                 for x in a.to_vec() {
                     acc = crate::containers::AvlSetNode::insert(&acc, x, &mut |p, q| {
@@ -15892,7 +15923,10 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::IntSetTree(acc))
             }
-            ("IntSet.intersection", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+            (
+                names::INT_SET_INTERSECTION,
+                [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)],
+            ) => {
                 let mut out = Vec::new();
                 for x in a.to_vec() {
                     if crate::containers::AvlSetNode::member(b, &x, &mut |p, q| {
@@ -15905,7 +15939,7 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlSetNode::from_sorted_slice(&out),
                 ))
             }
-            ("IntSet.difference", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+            (names::INT_SET_DIFFERENCE, [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
                 let mut out = Vec::new();
                 for x in a.to_vec() {
                     if !crate::containers::AvlSetNode::member(b, &x, &mut |p, q| {
@@ -15918,7 +15952,10 @@ impl<'a> Machine<'a> {
                     crate::containers::AvlSetNode::from_sorted_slice(&out),
                 ))
             }
-            ("IntSet.isSubsetOf", [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)]) => {
+            (
+                names::INT_SET_IS_SUBSET_OF,
+                [RuntimeVal::IntSetTree(a), RuntimeVal::IntSetTree(b)],
+            ) => {
                 if a.len() > b.len() {
                     return Ok(RuntimeVal::Bool(false));
                 }
@@ -15931,7 +15968,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Bool(true))
             }
-            ("IntSet.toList", [RuntimeVal::IntSetTree(tree)]) => {
+            (names::INT_SET_TO_LIST, [RuntimeVal::IntSetTree(tree)]) => {
                 let items = tree
                     .to_vec()
                     .into_iter()
@@ -15939,7 +15976,7 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(items))
             }
-            ("IntSet.fromList", [RuntimeVal::List(c)]) => {
+            (names::INT_SET_FROM_LIST, [RuntimeVal::List(c)]) => {
                 let mut tree = crate::containers::AvlSetNode::empty();
                 for item in list_cell_to_vec(c) {
                     let val = runtime_int_to_i64(&item)
@@ -15953,7 +15990,7 @@ impl<'a> Machine<'a> {
             // ---- Sequence ----
             // ---- Tree ----
             (
-                "Tree.rootLabel",
+                names::TREE_ROOT_LABEL,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
@@ -15961,14 +15998,14 @@ impl<'a> Machine<'a> {
                 ],
             ) if ctor_name == "Node" && fields.len() == 2 => Ok(fields[0].clone()),
             (
-                "Tree.subForest",
+                names::TREE_SUB_FOREST,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
                     },
                 ],
             ) if ctor_name == "Node" && fields.len() == 2 => Ok(fields[1].clone()),
-            ("Tree.flatten", [t]) => {
+            (names::TREE_FLATTEN, [t]) => {
                 fn go(val: &RuntimeVal, out: &mut Vec<RuntimeVal>) -> EvalRes<()> {
                     let RuntimeVal::Data {
                         ctor_name, fields, ..
@@ -15992,7 +16029,7 @@ impl<'a> Machine<'a> {
                 go(t, &mut out)?;
                 Ok(vec_to_list_val(out))
             }
-            ("Tree.levels", [t]) => {
+            (names::TREE_LEVELS, [t]) => {
                 let mut result = Vec::new();
                 let mut queue = vec![t.clone()];
                 while !queue.is_empty() {
@@ -16018,8 +16055,8 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(result))
             }
-            ("Tree.unfoldTree", [f, seed]) => self.eval_unfold_tree(f.clone(), seed.clone()),
-            ("Tree.unfoldForest", [f, RuntimeVal::List(c)]) => {
+            (names::TREE_UNFOLD_TREE, [f, seed]) => self.eval_unfold_tree(f.clone(), seed.clone()),
+            (names::TREE_UNFOLD_FOREST, [f, RuntimeVal::List(c)]) => {
                 let mut out = Vec::new();
                 for seed in list_cell_to_vec(c) {
                     out.push(self.eval_unfold_tree(f.clone(), seed)?);
@@ -16027,7 +16064,7 @@ impl<'a> Machine<'a> {
                 Ok(vec_to_list_val(out))
             }
             // ---- Graph ----
-            ("Graph.buildG", [RuntimeVal::Tuple(bounds), RuntimeVal::List(edges_cell)])
+            (names::GRAPH_BUILD_G, [RuntimeVal::Tuple(bounds), RuntimeVal::List(edges_cell)])
                 if bounds.len() == 2 =>
             {
                 let lo = runtime_int_to_i64(&bounds[0])
@@ -16052,13 +16089,13 @@ impl<'a> Machine<'a> {
                     crate::containers::GraphData::build((lo, hi), raw_edges),
                 )))
             }
-            ("Graph.vertices", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+            (names::GRAPH_VERTICES, [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
                 g.vertices()
                     .into_iter()
                     .map(|v| RuntimeVal::Int(BigInt::from_i64(v)))
                     .collect(),
             )),
-            ("Graph.edges", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+            (names::GRAPH_EDGES, [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
                 g.edge_list
                     .iter()
                     .map(|&(u, v)| {
@@ -16069,13 +16106,13 @@ impl<'a> Machine<'a> {
                     })
                     .collect(),
             )),
-            ("Graph.topSort", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+            (names::GRAPH_TOP_SORT, [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
                 g.top_sort()
                     .into_iter()
                     .map(|v| RuntimeVal::Int(BigInt::from_i64(v)))
                     .collect(),
             )),
-            ("Graph.scc", [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
+            (names::GRAPH_SCC, [RuntimeVal::GraphVal(g)]) => Ok(vec_to_list_val(
                 g.scc()
                     .into_iter()
                     .map(|comp| {
@@ -16087,7 +16124,7 @@ impl<'a> Machine<'a> {
                     })
                     .collect(),
             )),
-            ("Graph.reachable", [RuntimeVal::GraphVal(g), v]) => {
+            (names::GRAPH_REACHABLE, [RuntimeVal::GraphVal(g), v]) => {
                 let start = runtime_int_to_i64(v)
                     .ok_or_else(|| Self::err("E02101", "Graph.reachable vertex must be Int"))?;
                 Ok(vec_to_list_val(
@@ -16097,7 +16134,7 @@ impl<'a> Machine<'a> {
                         .collect(),
                 ))
             }
-            ("Graph.path", [RuntimeVal::GraphVal(g), u, v]) => {
+            (names::GRAPH_PATH, [RuntimeVal::GraphVal(g), u, v]) => {
                 let start = runtime_int_to_i64(u)
                     .ok_or_else(|| Self::err("E02101", "Graph.path vertex must be Int"))?;
                 let goal = runtime_int_to_i64(v)
@@ -16105,23 +16142,23 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Bool(g.path(start, goal)))
             }
             // ---- Ix ----
-            ("Ix.range", [RuntimeVal::Tuple(bounds)]) if bounds.len() == 2 => {
+            (names::IX_RANGE, [RuntimeVal::Tuple(bounds)]) if bounds.len() == 2 => {
                 let xs = ix_range(&bounds[0], &bounds[1])?;
                 Ok(vec_to_list_val(xs))
             }
-            ("Ix.index", [RuntimeVal::Tuple(bounds), i]) if bounds.len() == 2 => {
+            (names::IX_INDEX, [RuntimeVal::Tuple(bounds), i]) if bounds.len() == 2 => {
                 let idx = ix_index(&bounds[0], &bounds[1], i)?;
                 Ok(RuntimeVal::Int(BigInt::from_i64(idx)))
             }
-            ("Ix.inRange", [RuntimeVal::Tuple(bounds), i]) if bounds.len() == 2 => {
+            (names::IX_IN_RANGE, [RuntimeVal::Tuple(bounds), i]) if bounds.len() == 2 => {
                 Ok(RuntimeVal::Bool(ix_in_range(&bounds[0], &bounds[1], i)?))
             }
-            ("Ix.rangeSize", [RuntimeVal::Tuple(bounds)]) if bounds.len() == 2 => {
+            (names::IX_RANGE_SIZE, [RuntimeVal::Tuple(bounds)]) if bounds.len() == 2 => {
                 let sz = ix_range_size(&bounds[0], &bounds[1])?;
                 Ok(RuntimeVal::Int(BigInt::from_i64(sz)))
             }
             // ---- Array ----
-            ("Array.array", [RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
+            (names::ARRAY_ARRAY, [RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
                 if bounds.len() == 2 =>
             {
                 let lo = bounds[0].clone();
@@ -16159,7 +16196,7 @@ impl<'a> Machine<'a> {
                     elems: Rc::from(elems),
                 }))))
             }
-            ("Array.listArray", [RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
+            (names::ARRAY_LIST_ARRAY, [RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
                 if bounds.len() == 2 =>
             {
                 let lo = bounds[0].clone();
@@ -16178,10 +16215,10 @@ impl<'a> Machine<'a> {
                     elems,
                 }))))
             }
-            ("Array.bounds", [RuntimeVal::ArrayVal(arr)]) => {
+            (names::ARRAY_BOUNDS, [RuntimeVal::ArrayVal(arr)]) => {
                 Ok(RuntimeVal::Tuple(fields![arr.lo.clone(), arr.hi.clone()]))
             }
-            ("Array.at", [RuntimeVal::ArrayVal(arr), key]) => {
+            (names::ARRAY_AT, [RuntimeVal::ArrayVal(arr), key]) => {
                 if !ix_in_range(&arr.lo, &arr.hi, key)? {
                     return Ok(make_nothing());
                 }
@@ -16192,11 +16229,13 @@ impl<'a> Machine<'a> {
                     Ok(make_just(arr.elems[idx as usize].clone()))
                 }
             }
-            ("Array.elems", [RuntimeVal::ArrayVal(arr)]) => Ok(vec_to_list_val(arr.elems.to_vec())),
-            ("Array.indices", [RuntimeVal::ArrayVal(arr)]) => {
+            (names::ARRAY_ELEMS, [RuntimeVal::ArrayVal(arr)]) => {
+                Ok(vec_to_list_val(arr.elems.to_vec()))
+            }
+            (names::ARRAY_INDICES, [RuntimeVal::ArrayVal(arr)]) => {
                 Ok(vec_to_list_val(ix_range(&arr.lo, &arr.hi)?))
             }
-            ("Array.assocs", [RuntimeVal::ArrayVal(arr)]) => {
+            (names::ARRAY_ASSOCS, [RuntimeVal::ArrayVal(arr)]) => {
                 let idxs = ix_range(&arr.lo, &arr.hi)?;
                 let pairs = idxs
                     .into_iter()
@@ -16205,9 +16244,10 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(vec_to_list_val(pairs))
             }
-            ("Array.accumArray", [f, init, RuntimeVal::Tuple(bounds), RuntimeVal::List(c)])
-                if bounds.len() == 2 =>
-            {
+            (
+                names::ARRAY_ACCUM_ARRAY,
+                [f, init, RuntimeVal::Tuple(bounds), RuntimeVal::List(c)],
+            ) if bounds.len() == 2 => {
                 let lo = bounds[0].clone();
                 let hi = bounds[1].clone();
                 let sz = ix_range_size(&lo, &hi)?;
@@ -16240,7 +16280,7 @@ impl<'a> Machine<'a> {
                     elems: Rc::from(acc),
                 }))))
             }
-            ("Array.ixmap", [RuntimeVal::Tuple(bounds), f, RuntimeVal::ArrayVal(arr)])
+            (names::ARRAY_IXMAP, [RuntimeVal::Tuple(bounds), f, RuntimeVal::ArrayVal(arr)])
                 if bounds.len() == 2 =>
             {
                 let lo = bounds[0].clone();
@@ -16264,16 +16304,16 @@ impl<'a> Machine<'a> {
                     elems: Rc::from(elems),
                 }))))
             }
-            ("Array.denseFromList", [RuntimeVal::List(c)]) => {
+            (names::ARRAY_DENSE_FROM_LIST, [RuntimeVal::List(c)]) => {
                 Ok(RuntimeVal::DenseArrayVal(Rc::from(list_cell_to_vec(c))))
             }
-            ("Array.denseToList", [RuntimeVal::DenseArrayVal(elems)]) => {
+            (names::ARRAY_DENSE_TO_LIST, [RuntimeVal::DenseArrayVal(elems)]) => {
                 Ok(vec_to_list_val(elems.to_vec()))
             }
-            ("Array.denseLength", [RuntimeVal::DenseArrayVal(elems)]) => {
+            (names::ARRAY_DENSE_LENGTH, [RuntimeVal::DenseArrayVal(elems)]) => {
                 Ok(RuntimeVal::Int(BigInt::from_i64(elems.len() as i64)))
             }
-            ("Array.denseAt", [RuntimeVal::DenseArrayVal(elems), idx]) => {
+            (names::ARRAY_DENSE_AT, [RuntimeVal::DenseArrayVal(elems), idx]) => {
                 let Some(i) = runtime_int_to_i64(idx) else {
                     return Ok(make_nothing());
                 };
@@ -16283,34 +16323,34 @@ impl<'a> Machine<'a> {
                     Ok(make_just(elems[i as usize].clone()))
                 }
             }
-            ("Array.denseSlice", [start, end, RuntimeVal::DenseArrayVal(elems)]) => {
+            (names::ARRAY_DENSE_SLICE, [start, end, RuntimeVal::DenseArrayVal(elems)]) => {
                 let len = elems.len();
                 let s = runtime_int_to_usize(start).min(len);
                 let e = runtime_int_to_usize(end).clamp(s, len);
                 Ok(RuntimeVal::DenseArrayVal(Rc::from(elems[s..e].to_vec())))
             }
             // ---- The positions of an array (Emet ADR 0156) ----
-            ("builtin.refill", [RuntimeVal::ArrayVal(arr), RuntimeVal::List(elems)]) => {
+            (names::BUILTIN_REFILL, [RuntimeVal::ArrayVal(arr), RuntimeVal::List(elems)]) => {
                 Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
                     lo: arr.lo.clone(),
                     hi: arr.hi.clone(),
                     elems: list_cell_to_vec(elems).into(),
                 })))
             }
-            ("builtin.refill", [map, RuntimeVal::List(elems)]) => {
+            (names::BUILTIN_REFILL, [map, RuntimeVal::List(elems)]) => {
                 let keys = unpack_map_entries(map)?.into_iter().map(|(key, _)| key);
                 Ok(pack_map_entries(
                     keys.zip(list_cell_to_vec(elems)).collect(),
                 ))
             }
-            ("builtin.positions", [len]) => {
+            (names::BUILTIN_POSITIONS, [len]) => {
                 let last = runtime_int_to_usize(len) as i64 - 1;
                 Ok(RuntimeVal::Tuple(fields![
                     RuntimeVal::Int(BigInt::from_i64(0)),
                     RuntimeVal::Int(BigInt::from_i64(last)),
                 ]))
             }
-            ("builtin.rebound", [RuntimeVal::Tuple(bounds), RuntimeVal::ArrayVal(arr)])
+            (names::BUILTIN_REBOUND, [RuntimeVal::Tuple(bounds), RuntimeVal::ArrayVal(arr)])
                 if bounds.len() == 2 =>
             {
                 Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
@@ -16319,7 +16359,7 @@ impl<'a> Machine<'a> {
                     elems: Rc::clone(&arr.elems),
                 })))
             }
-            ("builtin.slots", [RuntimeVal::ArrayVal(arr)]) => {
+            (names::BUILTIN_SLOTS, [RuntimeVal::ArrayVal(arr)]) => {
                 let last = arr.elems.len() as i64 - 1;
                 Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
                     lo: RuntimeVal::Int(BigInt::from_i64(0)),
@@ -16328,7 +16368,7 @@ impl<'a> Machine<'a> {
                 })))
             }
             (
-                "builtin.newMutSlots" | "builtin.newSTSlots",
+                names::BUILTIN_NEW_MUT_SLOTS | names::BUILTIN_NEW_STSLOTS,
                 [RuntimeVal::Tuple(bounds), len, init],
             ) if bounds.len() == 2 => {
                 let elems = vec![init.clone(); runtime_int_to_usize(len)];
@@ -16340,7 +16380,10 @@ impl<'a> Machine<'a> {
                     },
                 ))))
             }
-            ("builtin.readMutSlot" | "builtin.readSTSlot", [RuntimeVal::MutArrayVal(arr), at]) => {
+            (
+                names::BUILTIN_READ_MUT_SLOT | names::BUILTIN_READ_STSLOT,
+                [RuntimeVal::MutArrayVal(arr), at],
+            ) => {
                 let arr = arr.borrow();
                 let at = runtime_int_to_i64(at).and_then(|at| usize::try_from(at).ok());
                 Ok(match at.and_then(|at| arr.elems.get(at)) {
@@ -16349,7 +16392,7 @@ impl<'a> Machine<'a> {
                 })
             }
             (
-                "builtin.writeMutSlot" | "builtin.writeSTSlot",
+                names::BUILTIN_WRITE_MUT_SLOT | names::BUILTIN_WRITE_STSLOT,
                 [RuntimeVal::MutArrayVal(arr), at, value],
             ) => {
                 let mut arr = arr.borrow_mut();
@@ -16359,25 +16402,25 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Bool(is_written))
             }
             // ---- ST / Mut ----
-            ("ST.newSTRef", [v]) | ("Mut.newMutRef", [v]) => Ok(RuntimeVal::MutRefVal(Rc::new(
-                std::cell::RefCell::new(v.clone()),
-            ))),
-            ("ST.readSTRef", [RuntimeVal::MutRefVal(cell)])
-            | ("Mut.readMutRef", [RuntimeVal::MutRefVal(cell)]) => Ok(cell.borrow().clone()),
-            ("ST.writeSTRef", [RuntimeVal::MutRefVal(cell), v])
-            | ("Mut.writeMutRef", [RuntimeVal::MutRefVal(cell), v]) => {
+            (names::ST_NEW_STREF, [v]) | (names::MUT_NEW_MUT_REF, [v]) => Ok(
+                RuntimeVal::MutRefVal(Rc::new(std::cell::RefCell::new(v.clone()))),
+            ),
+            (names::ST_READ_STREF, [RuntimeVal::MutRefVal(cell)])
+            | (names::MUT_READ_MUT_REF, [RuntimeVal::MutRefVal(cell)]) => Ok(cell.borrow().clone()),
+            (names::ST_WRITE_STREF, [RuntimeVal::MutRefVal(cell), v])
+            | (names::MUT_WRITE_MUT_REF, [RuntimeVal::MutRefVal(cell), v]) => {
                 *cell.borrow_mut() = v.clone();
                 Ok(RuntimeVal::Unit)
             }
-            ("ST.modifySTRef", [RuntimeVal::MutRefVal(cell), f])
-            | ("Mut.modifyMutRef", [RuntimeVal::MutRefVal(cell), f]) => {
+            (names::ST_MODIFY_STREF, [RuntimeVal::MutRefVal(cell), f])
+            | (names::MUT_MODIFY_MUT_REF, [RuntimeVal::MutRefVal(cell), f]) => {
                 let cur = cell.borrow().clone();
                 let next = self.eval_pure_subcall(f.clone(), vec![cur])?;
                 *cell.borrow_mut() = next;
                 Ok(RuntimeVal::Unit)
             }
-            ("ST.newSTArray", [RuntimeVal::Tuple(bounds), init])
-            | ("Mut.newMutArray", [RuntimeVal::Tuple(bounds), init])
+            (names::ST_NEW_STARRAY, [RuntimeVal::Tuple(bounds), init])
+            | (names::MUT_NEW_MUT_ARRAY, [RuntimeVal::Tuple(bounds), init])
                 if bounds.len() == 2 =>
             {
                 let lo = bounds[0].clone();
@@ -16388,8 +16431,8 @@ impl<'a> Machine<'a> {
                     MutArrayData { lo, hi, elems },
                 ))))
             }
-            ("ST.readSTArray", [RuntimeVal::MutArrayVal(arr), key])
-            | ("Mut.readMutArray", [RuntimeVal::MutArrayVal(arr), key]) => {
+            (names::ST_READ_STARRAY, [RuntimeVal::MutArrayVal(arr), key])
+            | (names::MUT_READ_MUT_ARRAY, [RuntimeVal::MutArrayVal(arr), key]) => {
                 let arr = arr.borrow();
                 if !ix_in_range(&arr.lo, &arr.hi, key)? {
                     return Ok(make_nothing());
@@ -16401,8 +16444,8 @@ impl<'a> Machine<'a> {
                     Ok(make_just(arr.elems[idx as usize].clone()))
                 }
             }
-            ("ST.writeSTArray", [RuntimeVal::MutArrayVal(arr), key, val])
-            | ("Mut.writeMutArray", [RuntimeVal::MutArrayVal(arr), key, val]) => {
+            (names::ST_WRITE_STARRAY, [RuntimeVal::MutArrayVal(arr), key, val])
+            | (names::MUT_WRITE_MUT_ARRAY, [RuntimeVal::MutArrayVal(arr), key, val]) => {
                 let mut arr = arr.borrow_mut();
                 if !ix_in_range(&arr.lo, &arr.hi, key)? {
                     return Ok(RuntimeVal::Bool(false));
@@ -16415,13 +16458,13 @@ impl<'a> Machine<'a> {
                     Ok(RuntimeVal::Bool(true))
                 }
             }
-            ("ST.boundsSTArray", [RuntimeVal::MutArrayVal(arr)])
-            | ("Mut.boundsMutArray", [RuntimeVal::MutArrayVal(arr)]) => {
+            (names::ST_BOUNDS_STARRAY, [RuntimeVal::MutArrayVal(arr)])
+            | (names::MUT_BOUNDS_MUT_ARRAY, [RuntimeVal::MutArrayVal(arr)]) => {
                 let arr = arr.borrow();
                 Ok(RuntimeVal::Tuple(fields![arr.lo.clone(), arr.hi.clone()]))
             }
-            ("ST.freeze", [RuntimeVal::MutArrayVal(arr)])
-            | ("Mut.freezeMutArray", [RuntimeVal::MutArrayVal(arr)]) => {
+            (names::ST_FREEZE, [RuntimeVal::MutArrayVal(arr)])
+            | (names::MUT_FREEZE_MUT_ARRAY, [RuntimeVal::MutArrayVal(arr)]) => {
                 let arr = arr.borrow();
                 Ok(RuntimeVal::ArrayVal(Rc::new(ArrayData {
                     lo: arr.lo.clone(),
@@ -16429,7 +16472,7 @@ impl<'a> Machine<'a> {
                     elems: Rc::from(arr.elems.clone()),
                 })))
             }
-            ("ST.thaw", [RuntimeVal::ArrayVal(arr)]) => Ok(RuntimeVal::MutArrayVal(Rc::new(
+            (names::ST_THAW, [RuntimeVal::ArrayVal(arr)]) => Ok(RuntimeVal::MutArrayVal(Rc::new(
                 std::cell::RefCell::new(MutArrayData {
                     lo: arr.lo.clone(),
                     hi: arr.hi.clone(),
@@ -16438,7 +16481,7 @@ impl<'a> Machine<'a> {
             ))),
             // ---- Vec / Fin / Type.Equality ----
             (
-                "Vec.head",
+                names::VEC_HEAD,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
@@ -16446,14 +16489,14 @@ impl<'a> Machine<'a> {
                 ],
             ) if ctor_name == "Cons" && fields.len() == 2 => Ok(fields[0].clone()),
             (
-                "Vec.tail",
+                names::VEC_TAIL,
                 [
                     RuntimeVal::Data {
                         ctor_name, fields, ..
                     },
                 ],
             ) if ctor_name == "Cons" && fields.len() == 2 => Ok(fields[1].clone()),
-            ("Vec.append", [xs, ys]) => {
+            (names::VEC_APPEND, [xs, ys]) => {
                 fn go(xs: &RuntimeVal, ys: &RuntimeVal) -> EvalRes<RuntimeVal> {
                     match xs {
                         RuntimeVal::Data { ctor_name, .. } if ctor_name == "Nil" => Ok(ys.clone()),
@@ -16475,7 +16518,7 @@ impl<'a> Machine<'a> {
                 }
                 go(xs, ys)
             }
-            ("Vec.zipWith", [f, xs, ys]) => {
+            (names::VEC_ZIP_WITH, [f, xs, ys]) => {
                 let mut x_vec = Vec::new();
                 let mut cur_x = xs.clone();
                 while let RuntimeVal::Data {
@@ -16526,7 +16569,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(acc)
             }
-            ("Vec.index", [xs, fin]) => {
+            (names::VEC_INDEX, [xs, fin]) => {
                 let mut idx = 0usize;
                 let mut cur_f = fin.clone();
                 while let RuntimeVal::Data {
@@ -16564,7 +16607,7 @@ impl<'a> Machine<'a> {
                     Err(Self::err("E02101", "Vec.index out of bounds"))
                 }
             }
-            ("Vec.toList", [xs]) => {
+            (names::VEC_TO_LIST, [xs]) => {
                 let mut out = Vec::new();
                 let mut cur = xs.clone();
                 while let RuntimeVal::Data {
@@ -16580,7 +16623,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(vec_to_list_val(out))
             }
-            ("Vec.length", [xs]) => {
+            (names::VEC_LENGTH, [xs]) => {
                 let mut len = 0i64;
                 let mut cur = xs.clone();
                 while let RuntimeVal::Data {
@@ -16596,26 +16639,26 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Int(BigInt::from_i64(len)))
             }
-            ("Vec.reverse", [xs]) => {
+            (names::VEC_REVERSE, [xs]) => {
                 let mut elems = unpack_vec_elems(xs)?;
                 elems.reverse();
                 Ok(pack_vec_elems(elems))
             }
-            ("Vec.init", [xs]) => {
+            (names::VEC_INIT, [xs]) => {
                 let mut elems = unpack_vec_elems(xs)?;
                 if elems.pop().is_none() {
                     return Err(Self::err("E02101", "Vec.init on empty Vec"));
                 }
                 Ok(pack_vec_elems(elems))
             }
-            ("Vec.last", [xs]) => {
+            (names::VEC_LAST, [xs]) => {
                 let elems = unpack_vec_elems(xs)?;
                 elems
                     .into_iter()
                     .last()
                     .ok_or_else(|| Self::err("E02101", "Vec.last on empty Vec"))
             }
-            ("Vec.zip", [xs, ys]) => {
+            (names::VEC_ZIP, [xs, ys]) => {
                 let xv = unpack_vec_elems(xs)?;
                 let yv = unpack_vec_elems(ys)?;
                 let zipped = xv
@@ -16625,16 +16668,16 @@ impl<'a> Machine<'a> {
                     .collect();
                 Ok(pack_vec_elems(zipped))
             }
-            ("Vec.snoc", [xs, elem]) => {
+            (names::VEC_SNOC, [xs, elem]) => {
                 let mut elems = unpack_vec_elems(xs)?;
                 elems.push(elem.clone());
                 Ok(pack_vec_elems(elems))
             }
-            ("Vec.replicate", [snat, elem]) => {
+            (names::VEC_REPLICATE, [snat, elem]) => {
                 let count = unpack_snat_len(snat)?;
                 Ok(pack_vec_elems(vec![elem.clone(); count]))
             }
-            ("Vec.safeIndex", [xs, idx_val]) => {
+            (names::VEC_SAFE_INDEX, [xs, idx_val]) => {
                 let Some(idx) = runtime_int_to_i64(idx_val) else {
                     return Ok(make_nothing());
                 };
@@ -16647,7 +16690,7 @@ impl<'a> Machine<'a> {
                     .cloned()
                     .map_or_else(make_nothing, make_just))
             }
-            ("Fin.toInt", [fin]) => {
+            (names::FIN_TO_INT, [fin]) => {
                 let mut idx = 0i64;
                 let mut cur = fin.clone();
                 while let RuntimeVal::Data {
@@ -16663,7 +16706,7 @@ impl<'a> Machine<'a> {
                 }
                 Ok(RuntimeVal::Int(BigInt::from_i64(idx)))
             }
-            ("Fin.fromInt", [bound, val]) => {
+            (names::FIN_FROM_INT, [bound, val]) => {
                 let Some(b) = runtime_int_to_i64(bound) else {
                     return Ok(make_nothing());
                 };
@@ -16672,16 +16715,16 @@ impl<'a> Machine<'a> {
                 };
                 Ok(build_fin_in_bound(b, v))
             }
-            ("Fin.weaken", [fin]) => Ok(fin.clone()),
-            ("Fin.absurd0", [_]) => Err(Self::err("E02101", "Fin.absurd0 called on Fin 0")),
-            ("Fin.fromIntBounded", [snat, val]) => {
+            (names::FIN_WEAKEN, [fin]) => Ok(fin.clone()),
+            (names::FIN_ABSURD0, [_]) => Err(Self::err("E02101", "Fin.absurd0 called on Fin 0")),
+            (names::FIN_FROM_INT_BOUNDED, [snat, val]) => {
                 let bound = unpack_snat_len(snat)? as i64;
                 let Some(v) = runtime_int_to_i64(val) else {
                     return Ok(make_nothing());
                 };
                 Ok(build_fin_in_bound(bound, v))
             }
-            ("Type.Equality.sym", [_refl]) => Ok(RuntimeVal::Data {
+            (names::TYPE_EQUALITY_SYM, [_refl]) => Ok(RuntimeVal::Data {
                 type_name: Name::of(&"EqType"),
                 ctor_name: Name::of(&"Refl"),
                 type_module: None,
@@ -16689,7 +16732,7 @@ impl<'a> Machine<'a> {
                 field_names: None,
                 test_registration: None,
             }),
-            ("Type.Equality.trans", [_r1, _r2]) => Ok(RuntimeVal::Data {
+            (names::TYPE_EQUALITY_TRANS, [_r1, _r2]) => Ok(RuntimeVal::Data {
                 type_name: Name::of(&"EqType"),
                 ctor_name: Name::of(&"Refl"),
                 type_module: None,
@@ -16697,41 +16740,41 @@ impl<'a> Machine<'a> {
                 field_names: None,
                 test_registration: None,
             }),
-            ("Type.Equality.castWith", [_refl, x]) => Ok(x.clone()),
-            ("Read.read", [RuntimeVal::String(s)]) => {
+            (names::TYPE_EQUALITY_CAST_WITH, [_refl, x]) => Ok(x.clone()),
+            (names::READ_READ, [RuntimeVal::String(s)]) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 read_for_type_expr(s, hint, &mut self.work())
             }
-            ("Read.readInt", [RuntimeVal::String(s)]) => read_number(
+            (names::READ_READ_INT, [RuntimeVal::String(s)]) => read_number(
                 BigInt::from_decimal(s.trim(), &mut self.work()),
                 RuntimeVal::Int,
             ),
-            ("Enum.succ", [v]) => enum_step(v, 1, &mut self.work()),
-            ("Enum.pred", [v]) => enum_step(v, -1, &mut self.work()),
-            ("Enum.toEnum", [n]) => {
+            (names::ENUM_SUCC, [v]) => enum_step(v, 1, &mut self.work()),
+            (names::ENUM_PRED, [v]) => enum_step(v, -1, &mut self.work()),
+            (names::ENUM_TO_ENUM, [n]) => {
                 let i = runtime_int_to_i64(n)
                     .ok_or_else(|| Self::err("E04104", "Enum.toEnum index out of range"))?;
                 let head = self.target_type_hints.last().map(|h| h.head.as_str());
                 enum_from_int(i, head)
             }
-            ("Enum.fromEnum", [v]) => Ok(RuntimeVal::Int(BigInt::from_i64(enum_to_int(v)?))),
-            ("Enum.enumFromTo", [start_v, end_v]) => {
+            (names::ENUM_FROM_ENUM, [v]) => Ok(RuntimeVal::Int(BigInt::from_i64(enum_to_int(v)?))),
+            (names::ENUM_ENUM_FROM_TO, [start_v, end_v]) => {
                 let remaining = self.order.meter.remaining();
                 eval_enum_range(start_v, None, end_v, remaining)
             }
-            ("Enum.enumFromThenTo", [start_v, next_v, end_v]) => {
+            (names::ENUM_ENUM_FROM_THEN_TO, [start_v, next_v, end_v]) => {
                 let remaining = self.order.meter.remaining();
                 eval_enum_range(start_v, Some(next_v), end_v, remaining)
             }
-            ("Bounded.minBound", []) => {
+            (names::BOUNDED_MIN_BOUND, []) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(bounded_for_type_expr(hint, false))
             }
-            ("Bounded.maxBound", []) => {
+            (names::BOUNDED_MAX_BOUND, []) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(bounded_for_type_expr(hint, true))
             }
-            ("Num.abs", [n]) => match n {
+            (names::NUM_ABS, [n]) => match n {
                 RuntimeVal::Rat(r) => {
                     let is_neg = r.numerator().is_neg();
                     Ok(RuntimeVal::Rat(if is_neg { r.negate() } else { r.clone() }))
@@ -16741,11 +16784,11 @@ impl<'a> Machine<'a> {
                     Ok(RuntimeVal::Int(if i.is_neg() { i.negate() } else { i }))
                 }
             },
-            ("Num.negate", [n]) => match n {
+            (names::NUM_NEGATE, [n]) => match n {
                 RuntimeVal::Rat(r) => Ok(RuntimeVal::Rat(r.negate())),
                 _ => Ok(RuntimeVal::Int(expect_int(n)?.negate())),
             },
-            ("Num.signum", [n]) => match n {
+            (names::NUM_SIGNUM, [n]) => match n {
                 RuntimeVal::Rat(r) => {
                     let s = if r.is_zero() {
                         0
@@ -16768,44 +16811,46 @@ impl<'a> Machine<'a> {
                     Ok(RuntimeVal::Int(BigInt::from_i64(s)))
                 }
             },
-            ("Num.subtract", [a, b]) => eval_binop(
+            (names::NUM_SUBTRACT, [a, b]) => eval_binop(
                 BinOp::Sub,
                 b.clone(),
                 a.clone(),
                 self.effective_config.max_return_spread,
                 &mut self.work(),
             ),
-            ("Real.toRational", [n]) => Ok(RuntimeVal::Rat(expect_rat(n)?)),
-            ("Integral.toInteger", [n]) => Ok(RuntimeVal::Int(expect_int(n)?)),
-            ("Fractional.recip", [v]) => {
+            (names::REAL_TO_RATIONAL, [n]) => Ok(RuntimeVal::Rat(expect_rat(n)?)),
+            (names::INTEGRAL_TO_INTEGER, [n]) => Ok(RuntimeVal::Int(expect_int(n)?)),
+            (names::FRACTIONAL_RECIP, [v]) => {
                 let r = expect_rat(v)?;
                 let inv = BigRat::one()
                     .checked_div(&r, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(inv))
             }
-            ("Fractional.fromRational", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
-            ("Fractional.realToFrac", [RuntimeVal::Floating(x)]) => {
+            (names::FRACTIONAL_FROM_RATIONAL, [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
+            (names::FRACTIONAL_REAL_TO_FRAC, [RuntimeVal::Floating(x)]) => {
                 let rat = x.to_rat(&mut self.work()).map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(rat))
             }
-            ("Fractional.realToFrac", [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
-            ("RealFrac.properFraction", [_v]) => self.eval_builtin_fn("Ratio.properFraction", args),
-            ("RealFrac.floor", [_v]) => self.eval_builtin_fn("Ratio.floor", args),
-            ("RealFrac.ceiling", [_v]) => self.eval_builtin_fn("Ratio.ceiling", args),
-            ("RealFrac.truncate", [_v]) => self.eval_builtin_fn("Ratio.truncate", args),
-            ("RealFrac.round", [_v]) => self.eval_builtin_fn("Ratio.round", args),
-            ("Semigroup.append", [a, b]) => semigroup_append_vals(
+            (names::FRACTIONAL_REAL_TO_FRAC, [v]) => Ok(RuntimeVal::Rat(expect_rat(v)?)),
+            (names::REAL_FRAC_PROPER_FRACTION, [_v]) => {
+                self.eval_builtin_fn("Ratio.properFraction", args)
+            }
+            (names::REAL_FRAC_FLOOR, [_v]) => self.eval_builtin_fn("Ratio.floor", args),
+            (names::REAL_FRAC_CEILING, [_v]) => self.eval_builtin_fn("Ratio.ceiling", args),
+            (names::REAL_FRAC_TRUNCATE, [_v]) => self.eval_builtin_fn("Ratio.truncate", args),
+            (names::REAL_FRAC_ROUND, [_v]) => self.eval_builtin_fn("Ratio.round", args),
+            (names::SEMIGROUP_APPEND, [a, b]) => semigroup_append_vals(
                 a.clone(),
                 b.clone(),
                 &self.joined_order(),
                 &self.program.derived_via,
             ),
-            ("Monoid.mempty", []) => {
+            (names::MONOID_MEMPTY, []) => {
                 let hint = self.target_type_hints.last().map(|h| &h.ty);
                 Ok(mempty_for_type_expr(hint))
             }
-            ("Monoid.mconcat", [RuntimeVal::List(cell)]) => {
+            (names::MONOID_MCONCAT, [RuntimeVal::List(cell)]) => {
                 let xs = list_cell_to_vec(cell);
                 let mut iter = xs.into_iter();
                 if let Some(mut acc) = iter.next() {
@@ -16823,12 +16868,12 @@ impl<'a> Machine<'a> {
                     Ok(mempty_for_type_expr(hint))
                 }
             }
-            ("Int.abs", [n]) => {
+            (names::INT_ABS, [n]) => {
                 let i = expect_int(n)?;
                 Ok(RuntimeVal::Int(if i.is_neg() { i.negate() } else { i }))
             }
-            ("Int.negate", [n]) => Ok(RuntimeVal::Int(expect_int(n)?.negate())),
-            ("Int.signum", [n]) => {
+            (names::INT_NEGATE, [n]) => Ok(RuntimeVal::Int(expect_int(n)?.negate())),
+            (names::INT_SIGNUM, [n]) => {
                 let i = expect_int(n)?;
                 let s = if i.is_zero() {
                     0
@@ -16839,57 +16884,63 @@ impl<'a> Machine<'a> {
                 };
                 Ok(RuntimeVal::Int(BigInt::from_i64(s)))
             }
-            ("Int.toRat", args) => self.eval_rat_function(name, args),
-            ("Integral.even", [n]) => {
+            (names::INT_TO_RAT, args) => self.eval_rat_function(name, args),
+            (names::INTEGRAL_EVEN, [n]) => {
                 let (_, rem) = expect_int(n)?
                     .div_rem_trunc(&BigInt::from_i64(2), &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Bool(rem.is_zero()))
             }
-            ("Integral.odd", [n]) => {
+            (names::INTEGRAL_ODD, [n]) => {
                 let (_, rem) = expect_int(n)?
                     .div_rem_trunc(&BigInt::from_i64(2), &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Bool(!rem.is_zero()))
             }
             (
-                "Integral.quot" | "Integral.rem" | "Integral.quotRem" | "Integral.div"
-                | "Integral.mod" | "Integral.divMod" | "Integral.gcd" | "Integral.lcm",
+                names::INTEGRAL_QUOT
+                | names::INTEGRAL_REM
+                | names::INTEGRAL_QUOT_REM
+                | names::INTEGRAL_DIV
+                | names::INTEGRAL_MOD
+                | names::INTEGRAL_DIV_MOD
+                | names::INTEGRAL_GCD
+                | names::INTEGRAL_LCM,
                 [a, b],
             ) => integers::integral(name, a, b, &mut self.work()),
-            ("Word.fromNat", [RuntimeVal::Nat(n)]) => Ok(RuntimeVal::Nat(n.clone())),
+            (names::WORD_FROM_NAT, [RuntimeVal::Nat(n)]) => Ok(RuntimeVal::Nat(n.clone())),
             (
-                "Ratio.make"
-                | "Ratio.fromInt"
-                | "Ratio.numerator"
-                | "Ratio.denominator"
-                | "Ratio.recip"
-                | "Ratio.properFraction"
-                | "Ratio.floor"
-                | "Ratio.ceiling"
-                | "Ratio.truncate"
-                | "Ratio.round",
+                names::RATIO_MAKE
+                | names::RATIO_FROM_INT
+                | names::RATIO_NUMERATOR
+                | names::RATIO_DENOMINATOR
+                | names::RATIO_RECIP
+                | names::RATIO_PROPER_FRACTION
+                | names::RATIO_FLOOR
+                | names::RATIO_CEILING
+                | names::RATIO_TRUNCATE
+                | names::RATIO_ROUND,
                 args,
             ) => self.eval_rat_function(name, args),
-            ("Ratio.add", [a, b]) => {
+            (names::RATIO_ADD, [a, b]) => {
                 let r = expect_rat(a)?
                     .checked_add(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
-            ("Ratio.sub", [a, b]) => {
+            (names::RATIO_SUB, [a, b]) => {
                 let r = expect_rat(a)?
                     .checked_sub(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
-            ("Ratio.mul", [a, b]) => {
+            (names::RATIO_MUL, [a, b]) => {
                 let r = expect_rat(a)?
                     .checked_mul(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;
                 Ok(RuntimeVal::Rat(r))
             }
-            ("Ratio.div", [a, b]) => {
+            (names::RATIO_DIV, [a, b]) => {
                 let r = expect_rat(a)?
                     .checked_div(&expect_rat(b)?, &mut self.work())
                     .map_err(map_num_err)?;

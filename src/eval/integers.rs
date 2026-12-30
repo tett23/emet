@@ -278,9 +278,16 @@ pub(super) fn typed_name(canonical: &str, ty: FixedTy) -> String {
     format!("{canonical}::{ty}")
 }
 
+/// Where the `::` before the type is in the name of a method at a type. This runs for every
+/// builtin, and a search for a pattern first builds tables for it.
+fn type_separator(name: &str) -> Option<usize> {
+    name.as_bytes().windows(2).position(|pair| pair == b"::")
+}
+
 /// The method and the type that [`typed_name`] joined.
 pub(super) fn split_typed_name(name: &str) -> Option<(&str, FixedTy)> {
-    let (canonical, ty) = name.split_once("::")?;
+    let at = type_separator(name)?;
+    let (canonical, ty) = (&name[..at], &name[at + 2..]);
     has_range(canonical).then_some(())?;
     Some((canonical, FixedTy::from_name(ty)?))
 }
@@ -306,6 +313,9 @@ pub(super) fn call_floating(
     args: &[RuntimeVal],
     meter: &mut impl WorkMeter,
 ) -> Option<EvalRes<RuntimeVal>> {
+    let is_floating =
+        name.starts_with("Float.") || name.starts_with("Double.") || type_separator(name).is_some();
+    is_floating.then_some(())?;
     let (width, op) = floating::function(name)?;
     let args: Option<Vec<_>> = args
         .iter()
