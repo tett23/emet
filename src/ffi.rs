@@ -492,6 +492,49 @@ pub unsafe extern "C" fn emet_program_free(program: *mut EmetProgram) {
     }));
 }
 
+/// Writes the exports of the entry module of `program`, in the form of the `exports` query
+/// of [`emet_ide_query_cbor`]. They were found when the program was loaded, so nothing is
+/// parsed or checked again. The diagnostics are the warnings and notices of that check.
+///
+/// # Safety
+///
+/// `program` must be a valid non-null pointer to [`EmetProgram`], and `out_resp_cbor` must
+/// be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn emet_program_exports_cbor(
+    program: *const EmetProgram,
+    out_resp_cbor: *mut EmetBytes,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| {
+        if !out_resp_cbor.is_null() {
+            unsafe {
+                *out_resp_cbor = EmetBytes::empty();
+            }
+        }
+        if program.is_null() {
+            write_err_cbor(out_resp_cbor, "null program pointer", None);
+            return 2;
+        }
+        let program = unsafe { &(*program).inner };
+        let resp = JsonValue::Object(vec![
+            ("ok".into(), JsonValue::Bool(true)),
+            (
+                "result".into(),
+                exports_to_json(program.exports(), program.diagnostics()),
+            ),
+        ]);
+        write_json_as_cbor(out_resp_cbor, &resp);
+        0
+    })) {
+        Ok(rc) => rc,
+        Err(payload) => {
+            let msg = format!("panic caught at FFI boundary: {}", panic_msg(payload));
+            write_err_cbor(out_resp_cbor, &msg, None);
+            -1
+        }
+    }
+}
+
 /// Invokes a function in `program` with CBOR-encoded request and response payloads.
 ///
 /// # Safety
@@ -1013,13 +1056,7 @@ fn dispatch_ide_query(
             } else {
                 return Err((2, "missing `source` or matching file".to_owned(), None));
             };
-            Ok(JsonValue::Object(vec![
-                (
-                    "exports".into(),
-                    JsonValue::Array(exports.iter().map(export_info_to_json).collect()),
-                ),
-                ("diagnostics".into(), diagnostics_to_json(&bag)),
-            ]))
+            Ok(exports_to_json(&exports, &bag))
         }
         "imports" => {
             let clean = file.trim_start_matches("./").trim_start_matches('/');
@@ -1844,6 +1881,16 @@ fn type_struct_to_json(ts: &TypeStruct) -> JsonValue {
     }
 }
 
+fn exports_to_json(exports: &[ExportInfo], bag: &DiagnosticBag) -> JsonValue {
+    JsonValue::Object(vec![
+        (
+            "exports".into(),
+            JsonValue::Array(exports.iter().map(export_info_to_json).collect()),
+        ),
+        ("diagnostics".into(), diagnostics_to_json(bag)),
+    ])
+}
+
 fn export_info_to_json(exp: &ExportInfo) -> JsonValue {
     JsonValue::Object(vec![
         ("name".into(), JsonValue::String(exp.name.clone())),
@@ -2564,5 +2611,61 @@ mod tests {
         let cfg = cfg_opt.expect("config present");
         assert!(cfg.closure_only);
         assert_eq!(cfg.allowed_effects, Some(allowed));
+    }
+
+    unsafe fn taken(buf: EmetBytes) -> JsonValue {
+        let value = parse_cbor(unsafe { slice::from_raw_parts(buf.ptr, buf.len) });
+        unsafe { emet_buffer_free(buf) };
+        value.expect("a CBOR response")
+    }
+
+    #[test]
+    fn exports_of_a_program_are_those_of_the_query() {
+        let text = |s: &str| JsonValue::String(s.to_owned());
+        let files = JsonValue::Object(vec![
+            (
+                "emet.toml".into(),
+                text("[package]\nname = \"p\"\nversion = \"0.1.0\"\nentry = \"src/main.emet\"\n"),
+            ),
+            (
+                "src/main.emet".into(),
+                text(
+                    "@inline\npub twice :: Nat -> Nat\ntwice n = n + n\n  where {\n    unused = 1\n  }\n\nhidden :: Nat\nhidden = 1\n",
+                ),
+            ),
+        ]);
+        let load = encode_cbor(&JsonValue::Object(vec![("files".into(), files.clone())])).unwrap();
+        let query = encode_cbor(&JsonValue::Object(vec![
+            ("kind".into(), text("exports")),
+            ("file".into(), text("src/main.emet")),
+            ("files".into(), files),
+        ]))
+        .unwrap();
+        let engine = emet_engine_new();
+        let mut program = std::ptr::null_mut();
+        let mut out = EmetBytes::empty();
+        unsafe {
+            let rc = emet_load_memory_project(
+                engine,
+                load.as_ptr(),
+                load.len(),
+                &raw mut program,
+                &raw mut out,
+            );
+            assert_eq!(rc, 0);
+            emet_buffer_free(out);
+            let mut out = EmetBytes::empty();
+            assert_eq!(emet_program_exports_cbor(program, &raw mut out), 0);
+            let from_program = taken(out);
+            let mut out = EmetBytes::empty();
+            let rc = emet_ide_query_cbor(engine, query.as_ptr(), query.len(), &raw mut out);
+            assert_eq!(rc, 0);
+            assert_eq!(from_program, taken(out));
+            let mut out = EmetBytes::empty();
+            assert_eq!(emet_program_exports_cbor(std::ptr::null(), &raw mut out), 2);
+            emet_buffer_free(out);
+            emet_program_free(program);
+            emet_engine_free(engine);
+        }
     }
 }

@@ -77,6 +77,11 @@ int32_t emet_load_memory_project(
 
 void emet_program_free(EmetProgram *program);
 
+int32_t emet_program_exports_cbor(
+    const EmetProgram *program,
+    EmetBytes *out_resp_cbor
+);
+
 int32_t emet_call_cbor(
     const EmetProgram *program,
     const uint8_t *req_cbor_ptr,

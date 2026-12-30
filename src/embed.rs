@@ -615,6 +615,7 @@ impl EmbedEngine {
             host_handler: self.host_handler.clone(),
             eval_config: self.eval_config.clone(),
             exports,
+            diagnostics: checked.bag,
         })
     }
 
@@ -860,6 +861,8 @@ pub struct LoadedProgram {
     host_handler: Option<Arc<dyn HostEffectHandler + Send + Sync>>,
     eval_config: EvalConfig,
     exports: Vec<ExportInfo>,
+    /// What the check reported, without an error.
+    diagnostics: DiagnosticBag,
 }
 
 impl std::fmt::Debug for LoadedProgram {
@@ -876,6 +879,12 @@ impl LoadedProgram {
     #[must_use]
     pub fn exports(&self) -> &[ExportInfo] {
         &self.exports
+    }
+
+    /// Returns the warnings and notices of the check of the program.
+    #[must_use]
+    pub const fn diagnostics(&self) -> &DiagnosticBag {
+        &self.diagnostics
     }
 
     /// Returns the parsed `emet.toml` project manifest.
