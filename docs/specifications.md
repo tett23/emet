@@ -1391,4 +1391,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted`）
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
 - [ADR 0180: 構文解析の結果を入口の間で共有し、読み込んだプログラムから公開関数の一覧を返す](adr/0180-share-parsed-modules-between-entry-points.md)（`accepted-pending`）
-- [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`proposed`）
+- [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`accepted-pending`）
