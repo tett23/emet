@@ -6,6 +6,7 @@ mod comparison;
 pub mod compiler;
 pub mod containers;
 pub mod cst;
+mod cst_cbor;
 pub mod diagnostic;
 pub mod effects;
 pub mod embed;
