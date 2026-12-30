@@ -1,6 +1,6 @@
 # ADR 0182: 関数の呼び出しのステップと、評価器のフレームの大きさを変えない
 
-Status: proposed
+Status: rejected
 
 ## 文脈
 
