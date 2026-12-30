@@ -13,6 +13,7 @@ use crate::syntax::{BinOp, Expr, FloatWidth, Spanned};
 use crate::typesys::{Ty, head_con_name};
 
 use super::classes::ClassRuntime;
+use super::name::Name;
 use super::{
     Env, EvalExpr, EvalExprRef, EvalQualifiedTarget, EvalRes, LowerCtx, Machine, RuntimeVal,
     expect_int, fields, list_cell_to_vec, lower_selected_expr, make_just, make_nothing,
@@ -151,11 +152,11 @@ pub(super) fn lower_numbers(
             let arity = crate::stdlib::lookup_by_canonical(&canonical)?.arity;
             Some(EvalExprRef::new(match ty {
                 NumberTy::Fixed(ty) => EvalExpr::Qualified(EvalQualifiedTarget::Builtin {
-                    canonical: Rc::from(typed_name(&canonical, ty)),
+                    canonical: Name::from(typed_name(&canonical, ty)),
                     arity,
                 }),
                 ty => EvalExpr::NumberMethod {
-                    canonical,
+                    canonical: Name::from(canonical),
                     arity,
                     ty,
                     fallback: lower_selected_expr(expr, locals, ctx),
@@ -277,9 +278,16 @@ pub(super) fn typed_name(canonical: &str, ty: FixedTy) -> String {
     format!("{canonical}::{ty}")
 }
 
+/// Where the `::` before the type is in the name of a method at a type. This runs for every
+/// builtin, and a search for a pattern first builds tables for it.
+fn type_separator(name: &str) -> Option<usize> {
+    name.as_bytes().windows(2).position(|pair| pair == b"::")
+}
+
 /// The method and the type that [`typed_name`] joined.
 pub(super) fn split_typed_name(name: &str) -> Option<(&str, FixedTy)> {
-    let (canonical, ty) = name.split_once("::")?;
+    let at = type_separator(name)?;
+    let (canonical, ty) = (&name[..at], &name[at + 2..]);
     has_range(canonical).then_some(())?;
     Some((canonical, FixedTy::from_name(ty)?))
 }
@@ -305,6 +313,9 @@ pub(super) fn call_floating(
     args: &[RuntimeVal],
     meter: &mut impl WorkMeter,
 ) -> Option<EvalRes<RuntimeVal>> {
+    let is_floating =
+        name.starts_with("Float.") || name.starts_with("Double.") || type_separator(name).is_some();
+    is_floating.then_some(())?;
     let (width, op) = floating::function(name)?;
     let args: Option<Vec<_>> = args
         .iter()

@@ -159,7 +159,7 @@ impl ComparisonRef {
             Planned::Values(plan)
         };
         RuntimeVal::BuiltinFn {
-            name: PLANNED.to_owned(),
+            name: Name::from(PLANNED),
             arity: self.arity + 2,
             args: fields![planned.encode(), RuntimeVal::String(self.name.to_string())],
         }
@@ -391,6 +391,12 @@ impl ClassRuntime {
         self.share(passed)
     }
 
+    /// Forgets the calls of a finished run, whose positions a diagnostic of the next one
+    /// must not show.
+    pub(super) fn forget_calls(&self) {
+        self.calls.borrow_mut().clear();
+    }
+
     pub(super) fn share(&self, evidence: Evidence) -> Rc<Evidence> {
         let mut all = self.evidence.borrow_mut();
         if let Some(shared) = all.get(&evidence) {
@@ -560,7 +566,7 @@ impl ClassRuntime {
         let is_structural = matches!(self.plan_node(plan), CompareNode::Structural);
         if is_structural && CompareOp::operator_of(&reference.name).is_none() {
             return RuntimeVal::BuiltinFn {
-                name: reference.name.to_string(),
+                name: Name::from(&reference.name),
                 arity: reference.arity,
                 args: Fields::default(),
             };
@@ -698,13 +704,13 @@ impl ClassRuntime {
         };
         let kind = self.compare_kind(plan);
         let name = module.map_or_else(
-            || type_name.clone(),
+            || type_name.to_string(),
             |module| crate::typesys::declared_name(type_name, module),
         );
         let name = if self.plans.borrow().data(&name).is_some() {
             name
         } else {
-            type_name.clone()
+            type_name.to_string()
         };
         let closed = self.plans.borrow().closed_type(&name, &self.types.borrow());
         if let Some(ty) = closed {
@@ -805,7 +811,9 @@ impl ClassRuntime {
         let plans = self.plans.borrow();
         let mut fields = |ty| {
             let ctors = plans.fields(&name, ty, &mut types)?;
-            ctors.into_iter().find(|(ctor, _)| ctor == ctor_name)
+            ctors
+                .into_iter()
+                .find(|(ctor, _)| ctor.as_str() == ctor_name.as_str())
         };
         match (fields(from), fields(to)) {
             (Some((_, from)), Some((_, to))) => from.into_iter().zip(to).collect(),

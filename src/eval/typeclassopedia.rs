@@ -1,3 +1,5 @@
+use super::name::Name;
+use super::names;
 use super::{
     Control, EvalRes, Fields, Frame, LazySpec, Machine, MemoCell, MemoCellInner, ResolvedThunk,
     RuntimeVal, StdHoState, StepResult, ThunkState, list_cell_to_vec, make_just, make_nothing,
@@ -9,7 +11,7 @@ use std::sync::Arc;
 
 fn closure(name: &str, args: Vec<RuntimeVal>, remaining: usize) -> RuntimeVal {
     RuntimeVal::BuiltinFn {
-        name: name.to_owned(),
+        name: Name::from(name),
         arity: args.len() + remaining,
         args: args.into(),
     }
@@ -17,8 +19,8 @@ fn closure(name: &str, args: Vec<RuntimeVal>, remaining: usize) -> RuntimeVal {
 
 pub(super) fn wrapper(type_name: &str, constructor: &str, value: RuntimeVal) -> RuntimeVal {
     RuntimeVal::Data {
-        type_name: type_name.to_owned(),
-        ctor_name: constructor.to_owned(),
+        type_name: Name::from(type_name),
+        ctor_name: Name::from(constructor),
         type_module: None,
         fields: crate::eval::fields![value],
         field_names: None,
@@ -74,7 +76,7 @@ fn monad_head(fun: &RuntimeVal) -> Option<String> {
         RuntimeVal::PartialFn { fn_def, .. } => {
             fn_def.return_type.as_ref().and_then(type_expr_head_name)
         }
-        RuntimeVal::PartialCtor { type_name, .. } => Some(type_name.clone()),
+        RuntimeVal::PartialCtor { type_name, .. } => Some(type_name.to_string()),
         RuntimeVal::BuiltinFn { args, .. } => args.first().and_then(|arg| match arg {
             RuntimeVal::String(tag) => Some(tag.clone()),
             _ => None,
@@ -264,8 +266,8 @@ impl Machine<'_> {
                 let mut remaining = Rc::clone(rest);
                 while let Some((head, tail)) = list_uncons(&remaining) {
                     suffixes.push(RuntimeVal::Data {
-                        type_name: "NonEmpty".to_owned(),
-                        ctor_name: "NonEmpty".to_owned(),
+                        type_name: Name::of(&"NonEmpty"),
+                        ctor_name: Name::of(&"NonEmpty"),
                         type_module: None,
                         fields: crate::eval::fields![head, RuntimeVal::List(Rc::clone(&tail))],
                         field_names: None,
@@ -288,18 +290,18 @@ impl Machine<'_> {
         args: &[RuntimeVal],
         tail: bool,
     ) -> Option<EvalRes<Control>> {
-        let result = match (name, args) {
-            ("Alternative.empty" | "MonadPlus.mzero", []) => {
+        let result = match (names::find(name), args) {
+            (names::ALTERNATIVE_EMPTY | names::MONAD_PLUS_MZERO, []) => {
                 return_value(self.alternative_empty(), tail)
             }
-            ("Alternative.alt" | "MonadPlus.mplus", [left, right]) => self
+            (names::ALTERNATIVE_ALT | names::MONAD_PLUS_MPLUS, [left, right]) => self
                 .choice(left, right)
                 .and_then(|val| return_value(val, tail)),
-            ("__typeclass_guard_list", [RuntimeVal::Bool(condition)]) => {
+            (names::__TYPECLASS_GUARD_LIST, [RuntimeVal::Bool(condition)]) => {
                 let unit = condition.then_some(RuntimeVal::Unit);
                 return_value(vec_to_list_val(unit.into_iter().collect()), tail)
             }
-            ("__typeclass_guard_maybe", [RuntimeVal::Bool(condition)]) => {
+            (names::__TYPECLASS_GUARD_MAYBE, [RuntimeVal::Bool(condition)]) => {
                 let value = if *condition {
                     make_just(RuntimeVal::Unit)
                 } else {
@@ -307,7 +309,7 @@ impl Machine<'_> {
                 };
                 return_value(value, tail)
             }
-            ("Alternative.guard", [RuntimeVal::Bool(true)]) => return_value(
+            (names::ALTERNATIVE_GUARD, [RuntimeVal::Bool(true)]) => return_value(
                 if self.alternative_kind() {
                     vec_to_list_val(vec![RuntimeVal::Unit])
                 } else {
@@ -315,113 +317,131 @@ impl Machine<'_> {
                 },
                 tail,
             ),
-            ("Alternative.guard", [RuntimeVal::Bool(false)]) => {
+            (names::ALTERNATIVE_GUARD, [RuntimeVal::Bool(false)]) => {
                 return_value(self.alternative_empty(), tail)
             }
-            ("__typeclass_alternative_empty_maybe", []) => return_value(make_nothing(), tail),
-            ("__typeclass_alternative_empty_list", []) => {
+            (names::__TYPECLASS_ALTERNATIVE_EMPTY_MAYBE, []) => return_value(make_nothing(), tail),
+            (names::__TYPECLASS_ALTERNATIVE_EMPTY_LIST, []) => {
                 return_value(vec_to_list_val(Vec::new()), tail)
             }
-            ("__typeclass_alternative_fold_maybe", [value]) => self.asum(value, Some(false), tail),
-            ("__typeclass_alternative_fold_list", [value]) => self.asum(value, Some(true), tail),
-            ("Alternative.optional", [value]) => self.optional(value, tail),
-            ("Alternative.asum" | "MonadPlus.msum", [value]) => self.asum(value, None, tail),
+            (names::__TYPECLASS_ALTERNATIVE_FOLD_MAYBE, [value]) => {
+                self.asum(value, Some(false), tail)
+            }
+            (names::__TYPECLASS_ALTERNATIVE_FOLD_LIST, [value]) => {
+                self.asum(value, Some(true), tail)
+            }
+            (names::ALTERNATIVE_OPTIONAL, [value]) => self.optional(value, tail),
+            (names::ALTERNATIVE_ASUM | names::MONAD_PLUS_MSUM, [value]) => {
+                self.asum(value, None, tail)
+            }
             (
-                "Contravariant.getPredicate"
-                | "Contravariant.getComparison"
-                | "Contravariant.getEquivalence"
-                | "Contravariant.getOp"
-                | "Identity.runIdentity"
-                | "Arrow.runKleisli",
+                names::CONTRAVARIANT_GET_PREDICATE
+                | names::CONTRAVARIANT_GET_COMPARISON
+                | names::CONTRAVARIANT_GET_EQUIVALENCE
+                | names::CONTRAVARIANT_GET_OP
+                | names::IDENTITY_RUN_IDENTITY
+                | names::ARROW_RUN_KLEISLI,
                 [value],
             ) => unary_field(value)
                 .ok_or_else(|| Self::err("E02101", "expected a unary constructor"))
                 .and_then(|val| return_value(val, tail)),
-            ("Contravariant.contramap", [mapper, wrapped]) => self.contramap(mapper, wrapped, tail),
-            ("Contravariant.phantom", [value]) => self.phantom(value, tail),
-            ("Profunctor.dimap", [before, after, fun]) => return_value(
+            (names::CONTRAVARIANT_CONTRAMAP, [mapper, wrapped]) => {
+                self.contramap(mapper, wrapped, tail)
+            }
+            (names::CONTRAVARIANT_PHANTOM, [value]) => self.phantom(value, tail),
+            (names::PROFUNCTOR_DIMAP, [before, after, fun]) => return_value(
                 compose(after.clone(), compose(fun.clone(), before.clone())),
                 tail,
             ),
-            ("Profunctor.lmap", [before, fun]) => {
+            (names::PROFUNCTOR_LMAP, [before, fun]) => {
                 return_value(compose(fun.clone(), before.clone()), tail)
             }
-            ("Profunctor.rmap", [after, fun]) => {
+            (names::PROFUNCTOR_RMAP, [after, fun]) => {
                 return_value(compose(after.clone(), fun.clone()), tail)
             }
-            ("Bifunctor.bimap", [first, second, value]) => {
+            (names::BIFUNCTOR_BIMAP, [first, second, value]) => {
                 self.bimap(Some(first), Some(second), value, tail)
             }
-            ("Bifunctor.first", [first, value]) => self.bimap(Some(first), None, value, tail),
-            ("Bifunctor.second", [second, value]) => self.bimap(None, Some(second), value, tail),
-            ("Comonad.extract", [value]) => self
+            (names::BIFUNCTOR_FIRST, [first, value]) => self.bimap(Some(first), None, value, tail),
+            (names::BIFUNCTOR_SECOND, [second, value]) => {
+                self.bimap(None, Some(second), value, tail)
+            }
+            (names::COMONAD_EXTRACT, [value]) => self
                 .comonad_extract(value)
                 .and_then(|val| return_value(val, tail)),
-            ("Comonad.duplicate", [value]) => self
+            (names::COMONAD_DUPLICATE, [value]) => self
                 .comonad_duplicate(value)
                 .and_then(|val| return_value(val, tail)),
-            ("Comonad.extend", [mapper, value]) => self.comonad_duplicate(value).and_then(|val| {
-                self.eval_builtin_fn_control("Functor.fmap", vec![mapper.clone(), val], tail)
-            }),
-            ("MonadFix.mfix", [fun]) => self.mfix(fun.clone(), tail),
-            ("__typeclass.mfixReader", [fun, environment]) => {
+            (names::COMONAD_EXTEND, [mapper, value]) => {
+                self.comonad_duplicate(value).and_then(|val| {
+                    self.eval_builtin_fn_control("Functor.fmap", vec![mapper.clone(), val], tail)
+                })
+            }
+            (names::MONAD_FIX_MFIX, [fun]) => self.mfix(fun.clone(), tail),
+            (names::__TYPECLASS_MFIX_READER, [fun, environment]) => {
                 self.mfix_reader(fun, environment, tail)
             }
-            ("Semigroupoid.comp", [outer, inner]) => self.compose_arrows(outer, inner, tail),
-            ("Category.cid", []) => return_value(self.category_identity(), tail),
-            ("__typeclass_cid_op", []) => return_value(wrapper("Op", "Op", identity()), tail),
-            (name, []) if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
+            (names::SEMIGROUPOID_COMP, [outer, inner]) => self.compose_arrows(outer, inner, tail),
+            (names::CATEGORY_CID, []) => return_value(self.category_identity(), tail),
+            (names::__TYPECLASS_CID_OP, []) => return_value(wrapper("Op", "Op", identity()), tail),
+            (_, []) if let Some(monad) = crate::stdlib::category_cid_monad(name) => {
                 return_value(Self::arr_kleisli(identity(), monad.to_owned()), tail)
             }
-            ("Arrow.arr", [fun]) => return_value(self.arr(fun.clone()), tail),
-            ("__typeclass_arr_function", [fun]) => return_value(fun.clone(), tail),
-            (name, [fun]) if let Some(monad) = crate::stdlib::arrow_arr_monad(name) => {
+            (names::ARROW_ARR, [fun]) => return_value(self.arr(fun.clone()), tail),
+            (names::__TYPECLASS_ARR_FUNCTION, [fun]) => return_value(fun.clone(), tail),
+            (_, [fun]) if let Some(monad) = crate::stdlib::arrow_arr_monad(name) => {
                 return_value(Self::arr_kleisli(fun.clone(), monad.to_owned()), tail)
             }
-            ("Arrow.firstA", [_]) => return_value(arrow_closure("__typeclass.first", args), tail),
-            ("Arrow.secondA", [_]) => return_value(arrow_closure("__typeclass.second", args), tail),
-            ("Arrow.splitA", [_, _]) => {
+            (names::ARROW_FIRST_A, [_]) => {
+                return_value(arrow_closure("__typeclass.first", args), tail)
+            }
+            (names::ARROW_SECOND_A, [_]) => {
+                return_value(arrow_closure("__typeclass.second", args), tail)
+            }
+            (names::ARROW_SPLIT_A, [_, _]) => {
                 return_value(arrow_closure("__typeclass.split", args), tail)
             }
-            ("Arrow.fanout", [_, _]) => {
+            (names::ARROW_FANOUT, [_, _]) => {
                 return_value(arrow_closure("__typeclass.fanout", args), tail)
             }
-            ("ArrowChoice.leftA", [_]) => {
+            (names::ARROW_CHOICE_LEFT_A, [_]) => {
                 return_value(arrow_closure("__typeclass.left", args), tail)
             }
-            ("ArrowChoice.rightA", [_]) => {
+            (names::ARROW_CHOICE_RIGHT_A, [_]) => {
                 return_value(arrow_closure("__typeclass.right", args), tail)
             }
-            ("ArrowChoice.splitChoice", [_, _]) => {
+            (names::ARROW_CHOICE_SPLIT_CHOICE, [_, _]) => {
                 return_value(arrow_closure("__typeclass.splitChoice", args), tail)
             }
-            ("ArrowChoice.fanin", [_, _]) => {
+            (names::ARROW_CHOICE_FANIN, [_, _]) => {
                 return_value(arrow_closure("__typeclass.fanin", args), tail)
             }
-            ("ArrowApply.appA", []) => return_value(self.arrow_apply(), tail),
-            ("__typeclass_app_function", [RuntimeVal::Tuple(items)]) => {
+            (names::ARROW_APPLY_APP_A, []) => return_value(self.arrow_apply(), tail),
+            (names::__TYPECLASS_APP_FUNCTION, [RuntimeVal::Tuple(items)]) => {
                 self.apply_arrow(items, tail)
             }
-            (name, []) if let Some(monad) = crate::stdlib::arrow_apply_monad(name) => {
+            (_, []) if let Some(monad) = crate::stdlib::arrow_apply_monad(name) => {
                 return_value(Self::kleisli_apply(monad.to_owned()), tail)
             }
-            ("__typeclass_arrow_zero_list", []) => {
+            (names::__TYPECLASS_ARROW_ZERO_LIST, []) => {
                 return_value(Self::arrow_zero("List".into()), tail)
             }
-            ("__typeclass_arrow_zero_maybe", []) => {
+            (names::__TYPECLASS_ARROW_ZERO_MAYBE, []) => {
                 return_value(Self::arrow_zero("Maybe".into()), tail)
             }
-            ("ArrowLoop.loopA", [_]) => return_value(arrow_closure("__typeclass.loop", args), tail),
-            ("ArrowZero.zeroArrow", []) => {
+            (names::ARROW_LOOP_LOOP_A, [_]) => {
+                return_value(arrow_closure("__typeclass.loop", args), tail)
+            }
+            (names::ARROW_ZERO_ZERO_ARROW, []) => {
                 let tag = self
                     .kleisli_monad_hint()
                     .unwrap_or_else(|| "Maybe".to_owned());
                 return_value(Self::arrow_zero(tag), tail)
             }
-            ("ArrowPlus.plusArrow", [_, _]) => {
+            (names::ARROW_PLUS_PLUS_ARROW, [_, _]) => {
                 return_value(arrow_closure("__typeclass.plus", args), tail)
             }
-            ("__typeclass.arr", [RuntimeVal::String(monad), fun, input]) => {
+            (names::__TYPECLASS_ARR, [RuntimeVal::String(monad), fun, input]) => {
                 self.push_typeclass(
                     Continuation::MapPure {
                         monad: monad.clone(),
@@ -430,7 +450,7 @@ impl Machine<'_> {
                 );
                 self.apply_saturated_ctrl(fun.clone(), vec![input.clone()], false)
             }
-            ("__typeclass.bindReader", [reader, callback, environment]) => {
+            (names::__TYPECLASS_BIND_READER, [reader, callback, environment]) => {
                 self.push_typeclass(
                     Continuation::ReaderBind {
                         callback: callback.clone(),
@@ -440,7 +460,7 @@ impl Machine<'_> {
                 );
                 self.apply_saturated_ctrl(reader.clone(), vec![environment.clone()], false)
             }
-            ("__typeclass.compKleisli", [_, inner, outer, input]) => {
+            (names::__TYPECLASS_COMP_KLEISLI, [_, inner, outer, input]) => {
                 self.push_typeclass(
                     Continuation::BindWith {
                         callback: outer.clone(),
@@ -449,22 +469,28 @@ impl Machine<'_> {
                 );
                 self.apply_saturated_ctrl(inner.clone(), vec![input.clone()], false)
             }
-            ("__typeclass.first" | "__typeclass.second", [mode, fun, RuntimeVal::Tuple(items)]) => {
-                self.arrow_pair(name, mode, fun, items, tail)
-            }
-            ("__typeclass.split" | "__typeclass.fanout", [mode, first, second, input]) => {
-                self.arrow_product(name, mode, first, second, input, tail)
-            }
             (
-                "__typeclass.left"
-                | "__typeclass.right"
-                | "__typeclass.splitChoice"
-                | "__typeclass.fanin",
+                names::__TYPECLASS_FIRST | names::__TYPECLASS_SECOND,
+                [mode, fun, RuntimeVal::Tuple(items)],
+            ) => self.arrow_pair(name, mode, fun, items, tail),
+            (
+                names::__TYPECLASS_SPLIT | names::__TYPECLASS_FANOUT,
+                [mode, first, second, input],
+            ) => self.arrow_product(name, mode, first, second, input, tail),
+            (
+                names::__TYPECLASS_LEFT
+                | names::__TYPECLASS_RIGHT
+                | names::__TYPECLASS_SPLIT_CHOICE
+                | names::__TYPECLASS_FANIN,
                 [mode, arrows @ .., input],
             ) => self.arrow_choice(name, mode, arrows, input, tail),
-            ("__typeclass.app", [_, RuntimeVal::Tuple(items)]) => self.apply_arrow(items, tail),
-            ("__typeclass.loop", [mode, fun, input]) => self.arrow_loop(mode, fun, input, tail),
-            ("__typeclass.loopReader", [fun, input, environment]) => {
+            (names::__TYPECLASS_APP, [_, RuntimeVal::Tuple(items)]) => {
+                self.apply_arrow(items, tail)
+            }
+            (names::__TYPECLASS_LOOP, [mode, fun, input]) => {
+                self.arrow_loop(mode, fun, input, tail)
+            }
+            (names::__TYPECLASS_LOOP_READER, [fun, input, environment]) => {
                 let (cell, feedback) = cycled_thunk();
                 self.push_typeclass(Continuation::LoopPair { cell }, tail);
                 self.apply_saturated_ctrl(
@@ -477,7 +503,7 @@ impl Machine<'_> {
                 )
             }
 
-            ("__typeclass.zero", [RuntimeVal::String(tag), _]) => return_value(
+            (names::__TYPECLASS_ZERO, [RuntimeVal::String(tag), _]) => return_value(
                 if tag == "List" {
                     vec_to_list_val(Vec::new())
                 } else {
@@ -485,7 +511,7 @@ impl Machine<'_> {
                 },
                 tail,
             ),
-            ("__typeclass.plus", [_, first, second, input]) => {
+            (names::__TYPECLASS_PLUS, [_, first, second, input]) => {
                 self.push_typeclass(
                     Continuation::AlternativeFirst {
                         right: second.clone(),
@@ -495,7 +521,7 @@ impl Machine<'_> {
                 );
                 self.apply_saturated_ctrl(first.clone(), vec![input.clone()], false)
             }
-            ("__typeclass.pairLeft" | "__typeclass.pairRight", [other, val]) => {
+            (names::__TYPECLASS_PAIR_LEFT | names::__TYPECLASS_PAIR_RIGHT, [other, val]) => {
                 let args = if name == "__typeclass.pairLeft" {
                     vec![val.clone(), other.clone()]
                 } else {
@@ -503,7 +529,7 @@ impl Machine<'_> {
                 };
                 return_value(RuntimeVal::Tuple(args.into()), tail)
             }
-            ("__typeclass.leftTag" | "__typeclass.rightTag", [val]) => return_value(
+            (names::__TYPECLASS_LEFT_TAG | names::__TYPECLASS_RIGHT_TAG, [val]) => return_value(
                 wrapper(
                     "Either",
                     if name == "__typeclass.leftTag" {
@@ -515,7 +541,7 @@ impl Machine<'_> {
                 ),
                 tail,
             ),
-            ("__typeclass.productSecond", [fun, input, first]) => {
+            (names::__TYPECLASS_PRODUCT_SECOND, [fun, input, first]) => {
                 self.push_typeclass(
                     Continuation::MapWith {
                         mapper: closure("__typeclass.pairRight", vec![first.clone()], 1),
@@ -569,7 +595,7 @@ impl Machine<'_> {
 
     fn phantom(&mut self, value: &RuntimeVal, tail: bool) -> EvalRes<Control> {
         let method = |name: &str| RuntimeVal::PartialClassMethod {
-            name: name.to_owned(),
+            name: Name::from(name),
             arity: 2,
             args: Fields::default(),
         };

@@ -538,6 +538,81 @@ pub fn encode_cbor_with_depth(value: &JsonValue, max_depth: usize) -> Result<Vec
     Ok(out)
 }
 
+/// Writes the encoding of a JSON value without the value. The length of an array or an object
+/// comes first, and [`CborWriter::end`] closes it.
+#[derive(Default)]
+pub(crate) struct CborWriter {
+    out: Vec<u8>,
+    depth: usize,
+}
+
+impl CborWriter {
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.out
+    }
+
+    fn open(&mut self, major: u8, len: usize) -> Result<(), CborError> {
+        self.depth += 1;
+        if self.depth > DEFAULT_MAX_CBOR_DEPTH {
+            return Err(CborError {
+                offset: self.out.len(),
+                message: format!("CBOR nesting depth exceeds maximum of {DEFAULT_MAX_CBOR_DEPTH}"),
+            });
+        }
+        encode_uint_header(major, len as u64, &mut self.out);
+        Ok(())
+    }
+
+    pub(crate) fn array(&mut self, len: usize) -> Result<(), CborError> {
+        self.open(4, len)
+    }
+
+    pub(crate) fn object(&mut self, len: usize) -> Result<(), CborError> {
+        self.open(5, len)
+    }
+
+    pub(crate) fn end(&mut self) {
+        self.depth -= 1;
+    }
+
+    pub(crate) fn text(&mut self, text: &str) {
+        encode_text(text, &mut self.out);
+    }
+
+    pub(crate) fn null(&mut self) {
+        self.out.push(0xf6);
+    }
+
+    pub(crate) fn bool(&mut self, val: bool) {
+        self.out.push(if val { 0xf5 } else { 0xf4 });
+    }
+
+    pub(crate) fn uint(&mut self, val: u64) {
+        encode_uint_header(0, val, &mut self.out);
+    }
+
+    /// A number as its decimal digits.
+    pub(crate) fn number(&mut self, digits: &str) {
+        encode_number(digits, &mut self.out);
+    }
+
+    pub(crate) fn json(&mut self, value: &JsonValue) -> Result<(), CborError> {
+        encode_item(value, self.depth, DEFAULT_MAX_CBOR_DEPTH, &mut self.out)
+    }
+}
+
+fn encode_number(raw: &str, out: &mut Vec<u8>) {
+    if let Ok(u) = raw.parse::<u64>() {
+        encode_uint_header(0, u, out);
+    } else if let Ok(i) = raw.parse::<i64>() {
+        // `i` is negative since `u64` failed above.
+        let n = (-1_i128 - i128::from(i)) as u64;
+        encode_uint_header(1, n, out);
+    } else {
+        encode_text(raw, out);
+    }
+}
+
 fn encode_uint_header(major: u8, val: u64, out: &mut Vec<u8>) {
     let prefix = major << 5;
     if val <= 23 {
@@ -572,17 +647,7 @@ fn encode_item(
         JsonValue::Null => out.push(0xf6),
         JsonValue::Bool(false) => out.push(0xf4),
         JsonValue::Bool(true) => out.push(0xf5),
-        JsonValue::Number(raw) => {
-            if let Ok(u) = raw.parse::<u64>() {
-                encode_uint_header(0, u, out);
-            } else if let Ok(i) = raw.parse::<i64>() {
-                // `i` is negative since `u64` failed above.
-                let n = (-1_i128 - i128::from(i)) as u64;
-                encode_uint_header(1, n, out);
-            } else {
-                encode_text(raw, out);
-            }
-        }
+        JsonValue::Number(raw) => encode_number(raw, out),
         JsonValue::String(s) => encode_text(s, out),
         JsonValue::Array(items) => {
             let next_depth = depth + 1;

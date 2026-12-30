@@ -694,6 +694,8 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
   このため、公開の型 `FrozenVal` の `Tuple` の中身、`Data` の `fields`、および部分適用（`PartialFn`、`PartialCtor`、`PartialClassMethod`、`BuiltinFn`）の `args` は、`Arc<Vec<FrozenVal>>` で持つ。公開の型 `Value` は、要素を `Vec` で持ち、共有しない。
   評価器の値の要素の破棄は、値の深さだけ再帰せず、待ちの一覧から一つずつ行う。
   mSSA VM も、タプル、リスト、およびデータ構築子の値（クロージャと辞書を含む）の要素の並びを、値の写しの間で共有する（[ADR 0154](adr/0154-pass-dictionaries-for-growing-types.md)）。
+- **まとめたステップの数えかた**：評価器は、定数、評価の済んだ変数、入れ子の演算子などの小さい被演算子を、入れ子 16 段まで、フレームを積まずに親のステップの中で評価する。省いた遷移も一つずつステップに数えるので、ステップの数と、`EvalConfig::step_limit` で止まる所は、一つずつ評価したときと同じである（[ADR 0183](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)）。
+- **名前の共有**：評価器の値と IR が持つ型、構成子、モジュール、組み込みの名前は、違う名前ごとに一度だけ確保した文字列を指し、プロセスが終わるまで解放しない。組み込みは、名前の 64 ビットの FNV-1a の値で選び、選んだ組み込みの名前と一度だけ比べる（[ADR 0183](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)）。
 - **値をたどるステップ**：値の全体の評価、比較、および公開の値への変換（ホスト関数へ渡す引数を含む）は、要素へ降りるたびに 1 ステップを数え、`EvalConfig::step_limit` を超えると `E04100` で止まる（[ADR 0165](adr/0165-share-fields-of-evaluator-values.md)）。
   要素は、タプル、データ、リスト、`Map`、`Set`、`IntMap`、`Seq`、配列、および可変の参照の要素である。`Map` と `IntMap` は鍵と値を一つずつ、配列は添え字の下限と上限も数える。たどり始める値そのものは数えない。
   値の全体の評価は `Map` などの入れ物の中へ降りないので、その中は変換だけが数える。要素が 3 個のタプルを返すと、評価の 3 と変換の 3 で 6 ステップになる。
@@ -1157,6 +1159,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - **仮想ファイルシステム（`SourceProvider`）**：`src/vfs.rs` のトレイト `SourceProvider` と実装 `MemorySourceProvider` および `OsSourceProvider` により、ルート外脱出や `..` 走査および絶対パスを拒否しつつ、`src/manifest.rs`、`src/module.rs`、`src/typesys.rs`、`src/lint.rs`、`src/compiler/mod.rs`、および `src/lsp.rs` を実ディスク非依存で解決できる。
   同一内容のプロジェクトに対し、`MemorySourceProvider` と実ディスク解決は同じ値、統計、および診断を返す。
 - **組み込みエンジンとサンドボックス（`EmbedEngine` / `LoadedProgram`）**：`EmbedEngine` は `HostModuleSpec`（不透明型、ホスト関数、カスタムホストエフェクト）および `HostEffectHandler` を登録し、複数モジュールプロジェクトを一度検証およびロードして `LoadedProgram::call_function` を繰り返し実行できる。
+  `LoadedProgram` は、評価器の IR へ下ろしたプログラムを一つ保ち、次の呼び出しで使う。呼び出しの中や、別のスレッドから同時に呼ばれたときは、その呼び出しが自分のプログラムを下ろす。どの呼び出しも、呼び出しごとに下ろしたときと同じ結果を返す（[ADR 0183](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)）。
   `HostModuleSpec::validate` および `EmbedEngine::try_register_host_module` は、`PROTECTED_HOST_EFFECTS`（11 種の組込保護エフェクト）および `BUILTIN_TEST_EFFECTS`（`Fail`、`Rand`、`Trace`）と重複するホストエフェクト登録や空モジュール名を静的診断（`E04006` または `E03006`）で拒否し、`unregister_host_module`、`clear_host_modules`、および `clear_host_handler` により登録状態を差し替えられる（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
   `Value::HostOpaque { type_tag, handle }` はパターン分解を通過しつつホストコールバック間を往復し、`EvalConfig::max_return_spread` は共有展開木のノード数と文字列長の和を `O(limit)` で検査して超過時に `E04107` で停止し、`EvalConfig::allowed_effects` と再入 `step_limit` 継承および `catch_unwind` がホスト境界を保護する。
   `EvalConfig::allowed_effects` が指定されている場合、`EmbedEngine::load_project`（および `load_memory_project`、`emet_load_memory_project`）は `HostFunctionSpec::required_effect` を型スキームのエフェクト行へ反映したうえで、未使用分岐および高階エフェクト多相呼び出しを含むすべての到達関数についてローカル `handle ... with` で処理されていない許可外具象エフェクトをロード時に `E04010` で拒否し、C ABI の `parse_files_and_config` はエンジン側の `allowed_effects` 設定を保持したまま `"closure_only"` を読み取る（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
@@ -1170,6 +1173,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
   さらに、`EmbedCompileOptions` は `entry_exports`（`Option<Vec<String>>`）および `CompileConstraints`（`forbid_effects`、`forbid_host_imports`、`forbid_recursion`、`forbid_lazy`、既定値はすべて `false`）を備え、`emet_compile_cbor` は `"emit": "wasm"`（`EmbedEmitKind::Auto` 相当）、`"concurrency": "single_thread" | "multi_thread"`（既定 `"single_thread"`、`MultiThread` 時は共有メモリ `shared` を持つ Wasm を出力）、`"entry_exports"`（文字列配列または `null`）、および `"constraints"` オブジェクトを受理する（[ADR 0095](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)、[ADR 0098](adr/0098-sync-mimoid-multithreaded-runtime-and-parallel-loading.md)）。
   `entry_exports` が空配列またはエントリモジュールに存在しない公開関数を含む場合は `E09010` で失敗し、有効時は到達可能な関数とコンストラクタだけを閉包抽出して到達不能な定義を除き、到達可能閉包内で `forbid_host_imports`（`E09011`）、`forbid_effects`（`E09012`）、`forbid_recursion`（`E09013`）、および `forbid_lazy`（`E09014`）の各制約違反を宣言位置 `Span` 付きで拒否し、`target = "wasm32-unknown-unknown"` かつ `forbid_host_imports = true`、`forbid_effects = true` 成功時はインポート 0 個の決定的な Wasm バイナリを返す（[ADR 0095](adr/0095-entry-closure-and-pure-wasm-plugin-compilation.md)）。
   `$data` の CBOR 表現には定義元の正準モジュール識別子（`Decl::Data` 由来なら `"package"`、`"package::<seg>"`、`"golem::types"` 等の文字列、Rust 評価器またはコンパイラ内部プリミティブ由来の組込値なら `null`）を示す `"module"` キーが常に含まれ、C ABI の往復で復元される（[ADR 0034](adr/0034-c-abi-host-module-data-origin-and-explain.md)）。
+  `emet_call_cbor` は、応答の値を中間の木を作らずに CBOR で書く。CBOR の入れ子の限りは 256 段で、応答では外側の一段も数えるので、値のリストは 255 段まで返せる。限りを超えると、戻り値は `0` のまま、応答は空になる（[ADR 0183](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)）。
   `emet_program_exports_cbor(program, out_resp_cbor)` は、読み込んだプログラムの入口のモジュールの公開関数の一覧を、`emet_ide_query_cbor` の `"exports"` と同じ形の `exports` と `diagnostics` で返す。
   中身は読み込みのときに求めたもので、構文解析も型検査も行わない。`diagnostics` には、読み込みの検査で出た警告と notice が入り、Rust では `LoadedProgram::diagnostics()` が同じ診断を返す。
   戻り値は、成功なら `0`、`program` が `NULL` なら `2`、内部のパニックなら `-1` である。応答は `emet_buffer_free` で解放する（[ADR 0180](adr/0180-share-parsed-modules-between-entry-points.md)）。
@@ -1387,3 +1391,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted`）
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
 - [ADR 0180: 構文解析の結果を入口の間で共有し、読み込んだプログラムから公開関数の一覧を返す](adr/0180-share-parsed-modules-between-entry-points.md)（`accepted-pending`）
+- [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`accepted-pending`）

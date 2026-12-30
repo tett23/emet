@@ -17,6 +17,7 @@ use crate::numeric::BigInt;
 use crate::syntax::BinOp;
 use crate::type_table::TypeId;
 
+use super::name::Name;
 use super::{
     ComparisonMeter, Control, EvalConfig, EvalRes, EvalStats, Fields, FnDef, Frame,
     HostEffectHandler, ListCell, Machine, Program, ResolvedThunk, RuntimeVal, StepMeter, TestRng,
@@ -144,13 +145,12 @@ impl CompareOp {
             }),
             Self::Compare => RuntimeVal::Int(BigInt::from_i64(ord as i64)),
             Self::Ordering => RuntimeVal::Data {
-                type_name: "Ordering".to_owned(),
+                type_name: Name::of(&"Ordering"),
                 ctor_name: match ord {
-                    Ordering::Less => "LT",
-                    Ordering::Equal => "EQ",
-                    Ordering::Greater => "GT",
-                }
-                .to_owned(),
+                    Ordering::Less => Name::of(&"LT"),
+                    Ordering::Equal => Name::of(&"EQ"),
+                    Ordering::Greater => Name::of(&"GT"),
+                },
                 type_module: None,
                 fields: Fields::default(),
                 field_names: None,
@@ -231,11 +231,11 @@ impl Plans {
             CompareNode::Array { index, elem } => Self::Array(*index, *elem),
             CompareNode::Tuple(plans) => Self::Each(Rc::clone(plans)),
             CompareNode::Fields(ctors) => match value {
-                RuntimeVal::Data { ctor_name, .. } => {
-                    ctors.get(ctor_name).map_or(Self::Structural, |plans| {
+                RuntimeVal::Data { ctor_name, .. } => ctors
+                    .get(ctor_name.as_str())
+                    .map_or(Self::Structural, |plans| {
                         Self::Each(plans.as_slice().into())
-                    })
-                }
+                    }),
                 _ => Self::Structural,
             },
         }
@@ -646,8 +646,8 @@ impl<'a> Machine<'a> {
             let field = self.convert(val, from, inner)?;
             let (type_name, module) = split_name(&name);
             return Ok(RuntimeVal::Data {
-                type_name: type_name.to_owned(),
-                ctor_name,
+                type_name: Name::from(type_name),
+                ctor_name: Name::from(ctor_name),
                 type_module: module.map(Into::into),
                 fields: [field].into_iter().collect(),
                 field_names: None,
@@ -812,6 +812,8 @@ pub(super) struct Methods<'a> {
     cafs: super::Cafs,
     depth: usize,
     trace: std::cell::RefCell<Vec<String>>,
+    #[cfg(test)]
+    merges_steps: bool,
 }
 
 impl<'a> Methods<'a> {
@@ -824,6 +826,8 @@ impl<'a> Methods<'a> {
             cafs: Rc::clone(&machine.cafs),
             depth: machine.non_tail_depth + 1,
             trace: std::cell::RefCell::default(),
+            #[cfg(test)]
+            merges_steps: machine.merges_steps,
         }
     }
 
@@ -842,6 +846,8 @@ impl<'a> Methods<'a> {
             rng: TestRng::new(self.config.seed),
             stats: EvalStats::default(),
             profiler: None,
+            #[cfg(test)]
+            merges_steps: self.merges_steps,
             order: ValueOrder::new(self.program, Rc::clone(meter)),
             _reentrant_guard: None,
             non_tail_depth: self.depth,

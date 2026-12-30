@@ -12,11 +12,11 @@ use crate::numeric::BigInt;
 /// Whether the evaluator runs the function `name` here.
 pub(crate) fn is_evaluator_builtin(name: &str) -> bool {
     name.starts_with("Sequence.")
-        || (vm_builtin(name).is_some()
+        || (["String.", "Char.", "Symbol."]
+            .iter()
+            .any(|module| name.starts_with(module))
             && name != "String.map"
-            && ["String.", "Char.", "Symbol."]
-                .iter()
-                .any(|module| name.starts_with(module)))
+            && vm_builtin(name).is_some())
 }
 
 /// The modules whose functions the VM runs here before it looks for a compiled body, which

@@ -19,7 +19,7 @@ use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Sp
 use crate::effects::{BUILTIN_HOST_OPS, BUILTIN_TEST_OPS, is_protected_host_effect};
 use crate::eval::{
     DEFAULT_STEP_LIMIT, EvalConfig, EvalOutcome, EvalResult, HostEffectHandler, ImportedEvalModule,
-    ResolvedEvalImport, Value, eval_modules_with_host_and_entry,
+    KeptProgram, ResolvedEvalImport, Value, eval_modules_with_host_and_entry,
 };
 use crate::ffi::parse_rat_str;
 use crate::fmt::format_source;
@@ -616,6 +616,7 @@ impl EmbedEngine {
             eval_config: self.eval_config.clone(),
             exports,
             diagnostics: checked.bag,
+            lowered: KeptProgram::default(),
         })
     }
 
@@ -863,6 +864,7 @@ pub struct LoadedProgram {
     exports: Vec<ExportInfo>,
     /// What the check reported, without an error.
     diagnostics: DiagnosticBag,
+    lowered: KeptProgram,
 }
 
 impl std::fmt::Debug for LoadedProgram {
@@ -936,6 +938,7 @@ impl LoadedProgram {
             config,
             host_ref,
             Some(&self.resolved_class_sites),
+            Some(&self.lowered),
         )
         .map_err(|d| DiagnosticBag::new().with(d))
     }
