@@ -11,6 +11,9 @@ use emet::eval::{EvalConfig, Value, compile_and_eval};
 use emet::numeric::BigInt;
 use emet::syntax::parse_module;
 
+#[path = "support/native_spawn.rs"]
+mod native_spawn;
+
 fn int(n: i64) -> Value {
     Value::Int(BigInt::from_i64(n))
 }
@@ -63,7 +66,12 @@ fn assert_native(name: &str, src: &str, expected: &Value) {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).expect("chmod +x");
     }
-    let output = std::process::Command::new(&path).output();
+    let output = native_spawn::spawn(
+        std::process::Command::new(&path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped()),
+    )
+    .and_then(std::process::Child::wait_with_output);
     let _ = std::fs::remove_file(&path);
     let output = output.expect("run the program");
     let Value::Int(expected) = expected else {

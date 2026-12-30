@@ -21,6 +21,9 @@ use std::os::unix::fs::PermissionsExt;
 #[path = "support/wasmtime.rs"]
 mod wasmtime;
 
+#[path = "support/native_spawn.rs"]
+mod native_spawn;
+
 const OVERRIDDEN_HANDLER: &str = r#"
 effect Count { tick :: Int -> Int }
 
@@ -225,12 +228,9 @@ fn frontend_any(expr: &FrontendExpr, pred: &impl Fn(&FrontendExpr) -> bool) -> b
 }
 
 fn output_within(command: &mut Command, limit: Duration) -> Result<Output, String> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|err| err.to_string())?;
     let start = Instant::now();
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = native_spawn::spawn(command).map_err(|err| err.to_string())?;
     while child.try_wait().map_err(|err| err.to_string())?.is_none() {
         if start.elapsed() > limit {
             let _ = child.kill();
