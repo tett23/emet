@@ -1386,3 +1386,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0177](adr/0177-judge-comparison-cost-by-instructions.md)（`accepted`）
 - [ADR 0178: peg-hs のメモリーと CI の成否を Issue で追う](adr/0178-report-peg-hs-memory-and-ci-failures-in-issues.md)（`accepted`）
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
+- [ADR 0181: 呼び出し元へのエフェクト伝播を推論して閉鎖境界で検査する](adr/0181-infer-and-check-propagated-effects.md)（`accepted`）
