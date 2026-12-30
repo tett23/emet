@@ -277,8 +277,10 @@ fn adr0077_i9_shares_row_variables() {
     assert_passes(&with_task(&format!(
         "{RUN}\ngo :: Unit -> <Ask> Int\ngo u = run mk\n"
     )));
+    let inferred = with_task(&format!("{RUN}\ngo :: Unit -> Int\ngo u = run mk\n"));
+    assert_eq!(top_level_types_of(&inferred)["go"], "Unit -> <Ask> Int");
     assert_rejects(
-        &with_task(&format!("{RUN}\ngo :: Unit -> Int\ngo u = run mk\n")),
+        &with_task(&format!("{RUN}\ngo :: Unit -> <> Int\ngo u = run mk\n")),
         "E04001",
     );
 }
@@ -302,9 +304,13 @@ fn adr0077_i9_shares_row_variables_under_variable_heads() {
     assert_passes(&with_task(&format!(
         "{VAR_HEAD}\ngo :: Unit -> <Ask> Int\ngo u = k mkBox u\n"
     )));
+    let inferred = with_task(&format!(
+        "{VAR_HEAD}\ngo :: Unit -> Int\ngo u = k mkBox u\n"
+    ));
+    assert_eq!(top_level_types_of(&inferred)["go"], "Unit -> <Ask> Int");
     assert_rejects(
         &with_task(&format!(
-            "{VAR_HEAD}\ngo :: Unit -> Int\ngo u = k mkBox u\n"
+            "{VAR_HEAD}\ngo :: Unit -> <> Int\ngo u = k mkBox u\n"
         )),
         "E04001",
     );

@@ -167,6 +167,10 @@ elif [ "$shard" = wasi-core ]; then
     "$work/adr0037"
 else
     set -- test --locked
+    # Report the acceptance tests even when an earlier integration target fails.
+    case "$shard" in
+        0 | 1) set -- "$@" --no-fail-fast ;;
+    esac
     if [ -n "${EMET_TEST_PROFILE:-}" ]; then
         set -- "$@" --profile "$EMET_TEST_PROFILE"
     fi
