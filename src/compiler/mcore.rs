@@ -1731,10 +1731,12 @@ fn lower_modules_with(
         if pfn.constraints.is_empty() {
             // A top-level 0-arity binding of a plain value type is a CAF
             // (Emet ADR 0134); its cycle reports its name (Emet ADR 0135).
+            let sites = ctx.class_sites.get(&pfn.module_id);
             let caf_origin = (arity == 0
-                && return_type
+                && pfn
+                    .full_sig
                     .as_ref()
-                    .is_some_and(TypeExpr::is_caf_value_type))
+                    .is_some_and(|sig| ResolvedClassSites::is_caf(sites, &pfn.source_name, sig)))
             .then(|| pfn.eqs.first().and_then(|eq| eq_body_range(&eq.body)))
             .flatten()
             .map(|range| ctx.push_origin(&pfn.module_id, Some((pfn.source_name.clone(), range))));

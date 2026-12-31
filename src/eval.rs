@@ -1377,6 +1377,8 @@ struct FnDef {
     lazy_params: Rc<[bool]>,
     return_type: Option<TypeExpr>,
     return_type_hint: Option<TypeHint>,
+    /// Evaluated once per run (Emet ADR 0134).
+    is_caf: bool,
     equations: Rc<[EvalFunEq]>,
     raw_equations: Rc<[FunEq]>,
     captured_env: Option<Env>,
@@ -2597,6 +2599,8 @@ fn top_fn_def(
         lazy_params: Rc::from(lazy_params),
         return_type_hint: return_type.as_ref().and_then(type_expr_hint_from),
         return_type,
+        is_caf: arity == 0
+            && sig.is_some_and(|sig| ResolvedClassSites::is_caf(ctx.class_sites, name, sig)),
         equations: lower_fun_eqs(&eqs, &BTreeSet::new(), ctx),
         raw_equations: Rc::from(eqs),
         captured_env,
@@ -2617,6 +2621,7 @@ fn method_fn_def(
         lazy_params: Rc::from(vec![false; arity]),
         return_type: None,
         return_type_hint: None,
+        is_caf: false,
         equations: lower_fun_eqs(&eqs, &BTreeSet::new(), ctx),
         raw_equations: Rc::from(eqs),
         captured_env,
@@ -2941,6 +2946,7 @@ fn lower_where_template(
                     lazy_params: Rc::from(lazy_params),
                     return_type,
                     return_type_hint,
+                    is_caf: false,
                     equations: lowered_weqs,
                     raw_equations: Rc::from(weqs),
                     captured_env: None,
@@ -3299,6 +3305,7 @@ fn lower_lambda(
         lazy_params: Rc::from(lazy_params),
         return_type: None,
         return_type_hint: None,
+        is_caf: false,
         equations: Rc::from([EvalFunEq {
             params: Rc::from(patterns),
             binding_hint,
@@ -7237,11 +7244,7 @@ impl<'a> Machine<'a> {
     /// 0134). Other 0-arity bindings (effectful, constrained, or polymorphic
     /// ones, or ones without a signature) are evaluated at each reference.
     fn invoke_top_level_zero_arity(&mut self, fn_def: Rc<FnDef>, tail: bool) -> EvalRes<Control> {
-        if !fn_def
-            .return_type
-            .as_ref()
-            .is_some_and(TypeExpr::is_caf_value_type)
-        {
+        if !fn_def.is_caf {
             return self.invoke_fn_control(fn_def, None, Vec::new(), tail);
         }
         let key = Rc::as_ptr(&fn_def) as usize;
@@ -21022,6 +21025,7 @@ fn thaw_local_binding(
             lazy_params: Rc::from(lazy_params.as_slice()),
             return_type_hint: return_type.as_ref().and_then(type_expr_hint_from),
             return_type: return_type.clone(),
+            is_caf: false,
             equations: lower_fun_eqs(equations, locals, ctx),
             raw_equations: Rc::from(equations.as_slice()),
             captured_env: None,
@@ -21243,6 +21247,7 @@ fn thaw_val<'a>(val: &'a FrozenVal, thawer: &mut Thawer<'a, '_>) -> RuntimeVal {
                     lazy_params: Rc::from(lazy_params.as_slice()),
                     return_type: None,
                     return_type_hint: None,
+                    is_caf: false,
                     equations: lower_fun_eqs(equations, locals, &ctx),
                     raw_equations: Rc::from(equations.as_slice()),
                     captured_env: env,
