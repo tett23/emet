@@ -1,6 +1,6 @@
 # ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
