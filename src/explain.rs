@@ -347,8 +347,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E02104"),
         title: "Duplicate definition or symbol conflict",
-        cause: "Type, constructor, signature, or local binding name is defined more than once in the same scope",
-        explanation: "Each type, constructor, top-level signature, and `where` binding must have a distinct name within its scope.",
+        cause: "Type, constructor, signature, or local binding name is defined more than once in the same scope, or a variable is bound more than once in the patterns of an equation, a `case` branch, a lambda, or a `handle` clause",
+        explanation: "Each type, constructor, top-level signature, and `where` binding must have a distinct name within its scope. Each variable in the patterns must have a distinct name too, while `_` can be repeated. The alternatives of an or-pattern bind the same variables. To require two equal values, compare two variables in a guard.",
         example: "one :: Int\none = 1",
     },
     DiagnosticEntry {
@@ -753,8 +753,8 @@ const BUILTIN_ENTRIES: &[DiagnosticEntry] = &[
     DiagnosticEntry {
         code: DiagnosticCode::from_static("E07100"),
         title: "Unreachable pattern branch",
-        cause: "A case branch or equation can never match because earlier branches subsume it or GADT constraints conflict",
-        explanation: "Remove the redundant branch or reorder patterns from most specific to most general.",
+        cause: "An equation, a `case` branch, or a guard is never chosen, because the earlier branches receive every value or the type has no value for its pattern",
+        explanation: "This is an error, and the program does not load. Remove the branch, or order the patterns from the most specific to the most general. A pattern with a constructor of another type is also such a branch. An equation or a branch of only variables and `_` is allowed on a type without values.",
         example: "Order specific constructor patterns before wildcard `_` patterns.",
     },
     DiagnosticEntry {

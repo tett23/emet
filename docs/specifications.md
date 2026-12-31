@@ -361,6 +361,17 @@ or パターンは、入れ子の深さによらず、枝ごとに等式を分�
 `where` 節の局所関数定義もトップレベル関数と同様に名前別に等式および型シグネチャをグループ化して網羅性と到達不能分岐を検査する（[ADR 0099](adr/0099-where-equation-exhaustiveness-and-read-int.md)）。
 取り込んだ外部モジュールの `data` 型およびホストモジュール由来のデータ構成子定義も `PatternCheckContext` 経由で網羅性検査へ登録し、全網羅 `case` に対する誤診を防ぐ（[ADR 0035](adr/0035-module-imports-exhaustiveness-and-load-time-effects.md)）。
 
+**選ばれない枝**：関数の等式、`case` の選択肢、ガードのうち、前の枝がすべての場合を受けるか、型から値がありえないために決して選ばれないものは、`E07100` の誤りである（[ADR 0187](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)）。
+別の型の構築子を書いた等式や選択肢も、これに当たる。
+`emet check`、`build`、`test`、`lint`、REPL、LSP、ホストの読み込みのどれでも同じ誤りになる。
+診断は一つの枝に一つだけ出し、型からありえない枝では、その型を示す。
+ガードの条件の値は調べないので、`| True` の後のガードは選ばれない枝としない。
+値の無い型の引数では、変数と `_` だけの等式と選択肢を誤りにしない。`absurd x = case x of {}` のように、関数を定義するのに要るからである。
+
+**変数の二度書き**：一つの組のパターンに同じ変数を二度書くと、二つめより後の変数ごとに `E02104` の誤りになる（[ADR 0187](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)）。
+一つの組は、一つの等式のすべての引数、`case` の一つの選択肢、一つのラムダのすべての引数、`handle` の一つの節のすべての引数である。
+`_` は何度書いてもよく、`_x` は変数として扱う。or パターンの枝どうしは別の組なので、`A x | B x` は正しい。
+
 ### ラムダ
 
 ラムダ `\p1 … pn -> e`（`n ≥ 1`）は、名前の無い 1 本の等式の関数を作る式である（[ADR 0079](adr/0079-lambda-expressions.md)）。
@@ -813,7 +824,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 | `04` | 割当済み | Algebraic Effect、評価器、実行時制限、ホストエフェクト方針 | `E04001` から `E04110` |
 | `05` | 予約（未使用） | 歴史的 Golem 能力要求帯域として欠番予約 | なし |
 | `06` | 予約（未使用） | 歴史的 Golem `.gm` 宣言帯域として欠番予約 | なし |
-| `07` | 割当済み | 静的解析およびリンタ診断 | `E07100` から `E07103` |
+| `07` | 割当済み | 静的解析およびリンタ診断（`E07100` は誤り、ほかは警告） | `E07100` から `E07103` |
 | `08` | 割当済み | 統合テストライブラリおよび `emet test` ランナー | `E08001` から `E08007` |
 | `09` | 割当済み | `mcore-ir`、ターゲットと `--emit` 整合、リンカ、将来 FFI | `E09001` から `E09014` |
 | `10` から `99` | 予約（将来拡張） | 将来独立カテゴリ追加用の予約帯域 | なし |
@@ -836,6 +847,7 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 ### 静的リンタ規則とパッケージ横断検査
 
 `emet lint` は、`src/scope.rs` のレキシカルスコープ解決器（`resolve_module_scope`）を用いて、シャドーイングを含む局所束縛とモジュール間の公開シンボル参照を厳密に追跡する（[ADR 0020](adr/0020-scope-resolved-linter-and-package-analysis.md)）。
+選ばれない枝（`E07100`）は警告でなく誤りなので、`--deny warnings` が無くても終了コードは `1` になる（[ADR 0187](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)）。
 未使用 `import` 警告（`E07101`）は `Prelude` および空の取り込み（`import M ()` と `import "<path>" ()`）を除外し、対象モジュールからの非修飾参照または修飾参照が 1 件も解決されない場合にだけ報告する（[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
 `E07101` は、そのファイルのドキュメントテストの入力のうち、解析できるものでの参照も数える（[ADR 0139](adr/0139-count-doctest-uses-in-unused-lints.md)）。
 未使用パターンおよび仮引数警告（`E07102`）は `_` 始まりを除外し、レキシカルな束縛 `BinderId` 単位で参照が 0 件の束縛だけを報告する。
@@ -1408,3 +1420,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`accepted-pending`）
 - [ADR 0185: `length` の戻り値を `Nat` にし、`String.toInt`、`String.all`、`String.any` を足す](adr/0185-return-nat-from-length-and-add-string-to-int.md)（`accepted-pending`）
 - [ADR 0186: `Rat` 型の底の負の冪を、値の作られ方によらず計算する](adr/0186-use-the-static-type-of-the-base-of-a-power.md)（`accepted-pending`）
+- [ADR 0187: 選ばれない枝と、一つのパターンの変数の二度書きを、型検査の誤りにする](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)（`accepted-pending`）

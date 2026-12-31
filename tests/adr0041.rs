@@ -111,7 +111,6 @@ guardChain x y
   | x > 10 && y > 0 = x + y
   | x == 0 || y == 0 = 0
   | otherwise = -1
-guardChain _ _ = 999
 
 caseGuards :: Maybe Int -> Int
 caseGuards m = case m of {

@@ -646,8 +646,6 @@ tests/fixtures/adr0063/sources/7a1ddb9d9defc747.emet	priceTable	String -> Int ->
 tests/fixtures/adr0063/sources/7a4667af195eda9a.emet	_std	String -> <Path> Bool
 tests/fixtures/adr0063/sources/7a73641fba11182b.emet	_std	Ord k => k -> ((Map k) v) -> ((Map k) v)
 tests/fixtures/adr0063/sources/7a84164d4da06f60.emet	unusedB	Int
-tests/fixtures/adr0063/sources/7b516af3125b6e51.emet	dupWhere	Int -> Int
-tests/fixtures/adr0063/sources/7b516af3125b6e51.emet	main	Int
 tests/fixtures/adr0063/sources/7b537141da73760a.emet	_std	Profunctor p => (b -> c) -> ((p a) b) -> ((p a) c)
 tests/fixtures/adr0063/sources/7b54b3bdd3e05b26.emet	f	(p :: String) -> <(File p)> String
 tests/fixtures/adr0063/sources/7b931ed787f24f5e.emet	_std	String -> <Dir> Unit
@@ -1017,8 +1015,6 @@ tests/fixtures/adr0063/sources/b1e02434f4b0b15e.emet	withOpen	(Unit -> <(State I
 tests/fixtures/adr0063/sources/b24f11f4c17e702e.emet	_std	ByteString -> Maybe (Nat, ByteString)
 tests/fixtures/adr0063/sources/b24f6c36f9fd0e46.emet	_std	(Eq a, Show a) => String -> a -> a -> <Fail> Unit
 tests/fixtures/adr0063/sources/b2a43873ec50fc4f.emet	_std	(Range Nat) -> (Gen Nat)
-tests/fixtures/adr0063/sources/b2c3bc81fe3c6342.emet	redundant	Bool -> Int
-tests/fixtures/adr0063/sources/b2c3bc81fe3c6342.emet	redundantGuard	Int -> Int
 tests/fixtures/adr0063/sources/b2ded443627e57bb.emet	_std	(Char -> Bool) -> Text -> Text
 tests/fixtures/adr0063/sources/b2eac0dd85606141.emet	_std	Int16 -> Int16 -> Int16
 tests/fixtures/adr0063/sources/b33ee82143038bf6.emet	_std	ByteString -> List ByteString
@@ -1354,15 +1350,6 @@ tests/fixtures/adr0063/sources/e4f1c471ed67a19c.emet	number	Int
 tests/fixtures/adr0063/sources/e532d7ec1d12e6a2.emet	_std	ByteString -> String
 tests/fixtures/adr0063/sources/e5ad868e54e384b4.emet	fb	Int
 tests/fixtures/adr0063/sources/e5e3415ddf79fea8.emet	_std	List (a, b, c) -> (List a, List b, List c)
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	caseGuards	Maybe Int -> Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	chooseNum	Bool -> Int -> Int -> Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	guardChain	Int -> Int -> Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	main	Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	sumChoices	Int -> <Choice> Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	testAbortive	Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	testAssumeOk	Int -> Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	testMultiShot	List Int
-tests/fixtures/adr0063/sources/e621e55d9c578fa2.emet	testTailResumptive	Int
 tests/fixtures/adr0063/sources/e62bbd1efce625df.emet	_std	Ord a => (Set a) -> (Set a) -> (Set a)
 tests/fixtures/adr0063/sources/e6f43ee3fe0218f7.emet	_std	Text -> Int -> Maybe Char
 tests/fixtures/adr0063/sources/e71ad9664c47674a.emet	_std	Nat -> ByteString

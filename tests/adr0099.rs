@@ -153,9 +153,9 @@ dupWhere x = f x
   }
 ";
     let dup_bag = check_diagnostics("adr0099_i1_dup.emet", dup_src);
-    let dup_warns = diag_codes(&dup_bag, Severity::Warning);
+    let dup_errors = diag_codes(&dup_bag, Severity::Error);
     assert!(
-        dup_warns.contains(&"E07100".to_owned()),
+        dup_errors.contains(&"E07100".to_owned()),
         "expected E07100 for redundant `where` equation branch, got: {:?}",
         dup_bag.resolve()
     );

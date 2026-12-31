@@ -533,6 +533,17 @@ impl DiagnosticBag {
         resolved
     }
 
+    /// Whether a diagnostic with `code` lies in the range `range` of `file`.
+    pub(crate) fn has_code_in(&self, code: &str, file: &str, range: ByteRange) -> bool {
+        self.items.iter().any(|d| {
+            let at = d.span.range;
+            d.code.as_str() == code
+                && d.span.file == file
+                && range.start <= at.start
+                && at.end <= range.end
+        })
+    }
+
     /// The number of errors, including those that another diagnostic causes.
     pub(crate) fn error_count(&self) -> usize {
         self.items
