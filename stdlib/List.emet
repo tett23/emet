@@ -28,7 +28,7 @@ sortBy cmp xs = case halve [] xs xs of {
   (left, right) -> mergeBy cmp [] (sortBy cmp left) (sortBy cmp right)
 }
 
-pub length :: List a -> Int
+pub length :: List a -> Nat
 length xs = go 0 xs
   where {
     go n [] = n

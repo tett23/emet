@@ -2070,7 +2070,7 @@ impl<'a> Vm<'a> {
                 }
             }
             (VmIntrinsic::StringLength, [VmVal::String(value)]) => {
-                Ok(VmVal::Int(BigInt::from_i64(value.chars().count() as i64)))
+                Ok(VmVal::Nat(BigNat::from_u64(value.chars().count() as u64)))
             }
             (VmIntrinsic::Mfix, [function]) => self.monad_fix(function, depth),
             (VmIntrinsic::MfixReader, [function, environment]) => {

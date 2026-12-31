@@ -928,7 +928,7 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
 
   `Int`、`Nat`、`Rat` の計算は、結果（`Rat` では約分した後の分子と分母）が `2^32` ビット以下なら、数学の値を返す（[ADR 0158](adr/0158-remove-the-4096-bit-limit-of-exact-numbers.md)）。
   超える計算は、評価器と mSSA VM では `E04104` で止まる。引数から超過が分かるときは、結果の領域を確保しない。評価器と mSSA VM で結果の領域を確保できないときは、`E04110` で止まる。
-  `readInt`、`Read.read`、`String.toNat`、`ByteString.Char8.readInt` も、書式の正しい数が限りを超えるときは止まる。`Nothing` は、書式が誤っているときと、固定幅の型の範囲に入らないときだけに返す。
+  `readInt`、`Read.read`、`String.toNat`、`String.toInt`、`ByteString.Char8.readInt` も、書式の正しい数が限りを超えるときは止まる。`Nothing` は、書式が誤っているときと、固定幅の型の範囲に入らないときだけに返す。
   ネイティブと wasm では、結果が `2^32` ビットを超える計算と負の指数の冪は `runtime error 6` で、`0` での除算は `runtime error 10` で止まる。実行形式の終了コードは `70` である。
   既定の設定で作る単一スレッドの wasm は、メモリーの上限を持たず、上限はホストが決める（[ADR 0169](adr/0169-let-hosts-limit-single-threaded-wasm-memory.md)）。ホストが決めなければ、32 ビットの番地で表せる 4 GiB か、ホストの処理系の限りまで使う。
   `wasmtime` では、`wasmtime run -W max-memory-size=67108864 <wasm>` のように、バイト数で限る。
@@ -1020,6 +1020,9 @@ CLI（`emet check`、`emet build` など）の解析は使い回さない。
   JSON の境界では、`show` の文字列を使い、`{"$double": "0.1"}` と `{"$float": "0.1"}` で表す。
 
   さらに、Golem 連携向けの `List` および `String` 標準関数として `List.at`、`List.foldl`、`List.isEmpty`、`List.range`、`String.fromChar`、`String.fromInt`、`String.fromNat`、`String.fromRat`、`String.join`、`String.map`、および `String.toNat` を提供し、`List.range` は確保前にステップ上限超過を `E04100` で拒否し、`String.fromRat` は浮動小数点を使わない純粋整数演算（`round17` 規則、小数部 `1000` 桁超過時は `E04108`）で変換し、`String.map` は開放エフェクト行 `<|e>` を伝播する（[ADR 0036](adr/0036-golem-stdlib-list-and-string-functions.md)）。
+  `List.length` と `String.length` は `Nat` を返す。`Prelude` の無修飾の `length` は `List.length` と同じである。`Vec`、`Text`、`Bytes`、`ByteString`、`NonEmpty`、`Sequence` の `length` は `Int` を返す（[ADR 0185](adr/0185-return-nat-from-length-and-add-string-to-int.md)）。
+  `String.toInt :: String -> Maybe Int` は、文字列の全体が、一つ以上の ASCII の数字か、その前に `-` を一つ置いたものなら `Just` を返し、ほかは `Nothing` を返す。空白を除かず、`+` を受けない。数字の部分は `String.toNat` と同じに読み、先頭の `0` を許す。
+  `String.all` と `String.any` は、左の字から順に述語を当て、結果が決まれば残りの字に当てない。空の文字列では、`String.all` は `True`、`String.any` は `False` を返す。述語のエフェクトは `List.all` と `List.any` と同じ順に起きる。この三つの関数は、評価器、mSSA VM、ネイティブ、wasm で動く（[ADR 0185](adr/0185-return-nat-from-length-and-add-string-to-int.md)）。
   また、`Prelude` は `std::List`（`last`、`init`、`takeWhile`、`dropWhile`、`unzip`、`replicate`）、`std::String`（`lines`、`unlines`、`words`、`unwords`）、および `std::Function`（`apply`）の `11` 関数を無修飾で再公開するとともに、Haskell `Prelude` 準拠の `26` 関数（`until`、`asTypeOf`、`subtract`、`quotRem`、`divMod`、`realToFrac`、`enumFromTo`、`enumFromThenTo`、`scanl`、`scanl1`、`scanr`、`scanr1`、`splitAt`、`span`、`break`、`notElem`、`lookup`、`zip3`、`zipWith3`、`unzip3`、`minimum`、`maximum`、`mapM`、`sequence`、`mapM_`、`sequence_`）を加えて計 `124` 個の無修飾 `Prelude` 関数を提供する（[ADR 0043](adr/0043-expand-prelude-from-haskell-and-std.md)）。
   このうち `minimum` と `maximum` は空リストで `Nothing`、`scanl1` と `scanr1` は空リストで `[]` を返す全域関数とし、`enumFromTo` と `enumFromThenTo` はステップ上限超過およびゼロ刻み進行を `E04100` で停止し、高階関数は開放エフェクト行 `<|e>` を伝播する。
 - **Typeclassopedia の追加モジュール**：短い名前と Haskell に対応する階層名から参照できる（[ADR 0044](adr/0044-typeclassopedia-hierarchy.md)）。
@@ -1400,3 +1403,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
 - [ADR 0180: 構文解析の結果を入口の間で共有し、読み込んだプログラムから公開関数の一覧を返す](adr/0180-share-parsed-modules-between-entry-points.md)（`accepted-pending`）
 - [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`accepted-pending`）
+- [ADR 0185: `length` の戻り値を `Nat` にし、`String.toInt`、`String.all`、`String.any` を足す](adr/0185-return-nat-from-length-and-add-string-to-int.md)（`accepted-pending`）

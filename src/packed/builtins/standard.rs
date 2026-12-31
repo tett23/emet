@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use super::{PackedAtom, PackedRef, PackedResult, PackedValue, offset, packed_error};
 use crate::containers::AvlSeqNode;
-use crate::numeric::BigInt;
+use crate::numeric::{BigInt, BigNat};
 
 /// Whether the evaluator runs the function `name` here.
 pub(crate) fn is_evaluator_builtin(name: &str) -> bool {
@@ -15,7 +15,7 @@ pub(crate) fn is_evaluator_builtin(name: &str) -> bool {
         || (["String.", "Char.", "Symbol."]
             .iter()
             .any(|module| name.starts_with(module))
-            && name != "String.map"
+            && !matches!(name, "String.all" | "String.any" | "String.map")
             && vm_builtin(name).is_some())
 }
 
@@ -27,7 +27,7 @@ pub(crate) fn vm_builtin(name: &str) -> Option<(&'static str, usize)> {
     let here = match module {
         "String" => !matches!(
             op,
-            "toUpper" | "toLower" | "fromInt" | "fromNat" | "fromRat" | "toNat"
+            "toUpper" | "toLower" | "fromInt" | "fromNat" | "fromRat" | "toInt" | "toNat"
         ),
         "Char" => matches!(
             op,
@@ -113,6 +113,10 @@ fn integer<V: PackedValue>(value: usize) -> V {
     V::from_packed(PackedAtom::Int(BigInt::from_i64(
         i64::try_from(value).unwrap_or(i64::MAX),
     )))
+}
+
+fn natural<V: PackedValue>(value: usize) -> V {
+    V::from_packed(PackedAtom::Nat(BigNat::from_u64(value as u64)))
 }
 
 fn wrong<T>(name: &str) -> PackedResult<T> {
@@ -208,7 +212,7 @@ pub(super) fn string_fn<V: PackedValue>(
     let a = Args { name, args };
     let strings = |parts: Vec<&str>| list(parts.into_iter().map(string).collect());
     Ok(match op {
-        "length" => integer(a.string(0)?.chars().count()),
+        "length" => natural(a.string(0)?.chars().count()),
         "null" => boolean(a.string(0)?.is_empty()),
         "concat" => string(a.strings(0)?.concat()),
         "intercalate" | "join" => string(a.strings(1)?.join(a.string(0)?)),
@@ -261,6 +265,15 @@ pub(super) fn string_fn<V: PackedValue>(
                 }
             }
             string(out)
+        }
+        "all" | "any" => {
+            let decides = op == "any";
+            for c in a.string(1)?.chars() {
+                if bool_of(name, &invoke(&args[0], vec![character(c)])?)? == decides {
+                    return Ok(boolean(decides));
+                }
+            }
+            boolean(!decides)
         }
         _ => return unknown(name),
     })

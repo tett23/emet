@@ -10936,10 +10936,10 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            (names::LIST_ANY, [_, RuntimeVal::List(_)]) => {
-                let xs = pop_list_vec(&mut args);
+            (names::LIST_ANY, [_, RuntimeVal::List(_)])
+            | (names::STRING_ANY, [_, RuntimeVal::String(_)]) => {
+                let mut rem = pop_items(&mut args);
                 let p = args.pop().unwrap();
-                let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::Any {
                         p: p.clone(),
@@ -10954,10 +10954,10 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            (names::LIST_ALL, [_, RuntimeVal::List(_)]) => {
-                let xs = pop_list_vec(&mut args);
+            (names::LIST_ALL, [_, RuntimeVal::List(_)])
+            | (names::STRING_ALL, [_, RuntimeVal::String(_)]) => {
+                let mut rem = pop_items(&mut args);
                 let p = args.pop().unwrap();
-                let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::All {
                         p: p.clone(),
@@ -14390,8 +14390,8 @@ impl<'a> Machine<'a> {
             }
             (names::LIST_EMPTY, []) => Ok(vec_to_list_val(Vec::new())),
             (names::LIST_LENGTH, [RuntimeVal::List(c)]) => {
-                let len = list_cell_to_vec(c).len() as i64;
-                Ok(RuntimeVal::Int(BigInt::from_i64(len)))
+                let len = list_cell_to_vec(c).len() as u64;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(len)))
             }
             (names::LIST_NULL | names::LIST_IS_EMPTY, [RuntimeVal::List(c)]) => {
                 Ok(RuntimeVal::Bool(list_uncons(c).is_none()))
@@ -14946,6 +14946,9 @@ impl<'a> Machine<'a> {
                         Err(e) => Err(map_num_err(e)),
                     }
                 }
+            }
+            (names::STRING_TO_INT, [RuntimeVal::String(s)]) => {
+                read_number(BigInt::from_decimal(s, &mut self.work()), RuntimeVal::Int)
             }
             (names::BYTES_EMPTY, []) => Ok(pack_bytes(&[][..])),
             (names::BYTES_SINGLETON, [b]) => {
@@ -18026,6 +18029,16 @@ fn pop_list_vec(args: &mut Vec<RuntimeVal>) -> Vec<RuntimeVal> {
         RuntimeVal::List(c) => list_cell_to_vec(&c),
         _ => unreachable!(),
     }
+}
+
+/// The elements of the last argument, which is a list or a string.
+fn pop_items(args: &mut Vec<RuntimeVal>) -> VecDeque<RuntimeVal> {
+    if let Some(RuntimeVal::String(s)) = args.last() {
+        let items = s.chars().map(RuntimeVal::Char).collect();
+        args.pop();
+        return items;
+    }
+    pop_list_vec(args).into()
 }
 
 /// Splits a list into its head and rest for a list operation outside the

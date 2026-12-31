@@ -1148,8 +1148,6 @@ tests/fixtures/adr0063/sources/c2b0c2210f19912e.emet	fb	Int
 tests/fixtures/adr0063/sources/c2e71690a4f7679b.emet	main	List Int
 tests/fixtures/adr0063/sources/c30bb99776d40903.emet	_std	Functor f => a -> (f b) -> (f a)
 tests/fixtures/adr0063/sources/c39bfe024c8a8e6a.emet	f	(p :: String) -> String -> <(File p)> Unit
-tests/fixtures/adr0063/sources/c3aad0c96f7ed2a8.emet	inc	Int -> Int
-tests/fixtures/adr0063/sources/c3aad0c96f7ed2a8.emet	main	String
 tests/fixtures/adr0063/sources/c3c012b85fc4e688.emet	_std	((Map k) v) -> Int
 tests/fixtures/adr0063/sources/c3ff608ee7b204f2.emet	_std	Monoid a => List a -> a
 tests/fixtures/adr0063/sources/c45d4fcd1ae05922.emet	main	Int
@@ -1266,18 +1264,12 @@ tests/fixtures/adr0063/sources/d1354b8f986a7f0e.emet	_std	(Set a) -> Int
 tests/fixtures/adr0063/sources/d181d2ffc1d43496.emet	greet	Int
 tests/fixtures/adr0063/sources/d195ece030558964.emet	_std	Unit -> <Env> List String
 tests/fixtures/adr0063/sources/d22b298d9ab8e6ee.emet	f	String -> <File> String
-tests/fixtures/adr0063/sources/d277667bb6e0139f.emet	dec	Int -> Int
-tests/fixtures/adr0063/sources/d277667bb6e0139f.emet	inc	Int -> Int
-tests/fixtures/adr0063/sources/d277667bb6e0139f.emet	main	((Int, String), Int, String, Int, Int, (Int, Int))
-tests/fixtures/adr0063/sources/d277667bb6e0139f.emet	negateInt	Int -> Int
 tests/fixtures/adr0063/sources/d3ac4c0e34db4e1b.emet	_std	Applicative f => a -> (f a)
 tests/fixtures/adr0063/sources/d3c734b156abc9cd.emet	_std	ArrowLoop k => ((k (a, d)) (b, d)) -> ((k a) b)
 tests/fixtures/adr0063/sources/d4d8958a07dbf675.emet	api_fn	Int
 tests/fixtures/adr0063/sources/d4d8958a07dbf675.emet	internal_pkg_fn	Int
 tests/fixtures/adr0063/sources/d5a2d90295d55e78.emet	identity	ByteString -> ByteString
 tests/fixtures/adr0063/sources/d5d13929755e5eb3.emet	_std	String -> <Net> String
-tests/fixtures/adr0063/sources/d630d342a7524bf7.emet	bigger	Int -> Bool
-tests/fixtures/adr0063/sources/d630d342a7524bf7.emet	main	(Maybe Int, List Int, Maybe Unit, Maybe Maybe Int, Maybe Int, List Int, Bool)
 tests/fixtures/adr0063/sources/d67a07a5a0235120.emet	_std	String
 tests/fixtures/adr0063/sources/d760016561c473b2.emet	leafLabel	Int -> String
 tests/fixtures/adr0063/sources/d7602f756a371863.emet	_std	(Char -> Bool) -> Text -> (Text, Text)
@@ -1947,7 +1939,7 @@ stdlib/List.emet	isSuffixOf	Eq a => List a -> List a -> Bool
 stdlib/List.emet	iterateN	Int -> (a -> <|e> a) -> a -> <|e> List a
 stdlib/List.emet	iterateOnto	(a -> <|e> a) -> List a -> Int -> a -> <|e> List a
 stdlib/List.emet	last	List a -> Maybe a
-stdlib/List.emet	length	List a -> Int
+stdlib/List.emet	length	List a -> Nat
 stdlib/List.emet	lookup	Eq a => a -> List (a, b) -> Maybe b
 stdlib/List.emet	map	(a -> <|e> b) -> List a -> <|e> List b
 stdlib/List.emet	mapMaybe	(a -> <|e> Maybe b) -> List a -> <|e> List b
@@ -2122,6 +2114,8 @@ stdlib/Set.emet	size	(Set a) -> Int
 stdlib/Set.emet	toList	(Set a) -> List a
 stdlib/Set.emet	union	Ord a => (Set a) -> (Set a) -> (Set a)
 stdlib/Set.emet	unions	Ord a => List (Set a) -> (Set a)
+stdlib/String.emet	all	(Char -> <|e> Bool) -> String -> <|e> Bool
+stdlib/String.emet	any	(Char -> <|e> Bool) -> String -> <|e> Bool
 stdlib/String.emet	append	String -> String -> String
 stdlib/String.emet	chars	String -> List Char
 stdlib/String.emet	concat	List String -> String
@@ -2135,7 +2129,7 @@ stdlib/String.emet	fromNat	Nat -> String
 stdlib/String.emet	fromRat	Rat -> String
 stdlib/String.emet	intercalate	String -> List String -> String
 stdlib/String.emet	join	String -> List String -> String
-stdlib/String.emet	length	String -> Int
+stdlib/String.emet	length	String -> Nat
 stdlib/String.emet	lines	String -> List String
 stdlib/String.emet	map	(Char -> <|e> Char) -> String -> <|e> String
 stdlib/String.emet	null	String -> Bool
@@ -2144,6 +2138,7 @@ stdlib/String.emet	reverse	String -> String
 stdlib/String.emet	split	String -> String -> List String
 stdlib/String.emet	startsWith	String -> String -> Bool
 stdlib/String.emet	take	Int -> String -> String
+stdlib/String.emet	toInt	String -> Maybe Int
 stdlib/String.emet	toLower	String -> String
 stdlib/String.emet	toNat	String -> Maybe Nat
 stdlib/String.emet	toUpper	String -> String
