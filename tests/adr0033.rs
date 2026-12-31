@@ -354,11 +354,13 @@ helper x = x
             TypeStruct::Con {
                 name: "Int".to_owned(),
                 args: vec![],
+                origin: None,
             },
             TypeStruct::List {
                 elem: Box::new(TypeStruct::Con {
                     name: "String".to_owned(),
                     args: vec![],
+                    origin: None,
                 }),
             },
         ]
@@ -368,6 +370,7 @@ helper x = x
         TypeStruct::Con {
             name: "Block".to_owned(),
             args: vec![],
+            origin: None,
         }
     );
     assert_eq!(exp.effects, vec!["HostEff".to_owned()]);

@@ -839,6 +839,52 @@ pub fn resolve_module_scope_with_deps_rel_and_host(
     resolver.finish()
 }
 
+/// The names of types that a module sees, without the occurrences in its declarations.
+pub(crate) struct TypeNames(ScopeResolver);
+
+impl TypeNames {
+    /// The arguments are those of [`resolve_module_scope_with_deps_rel_and_host`].
+    pub(crate) fn new(
+        module_id: &ModuleId,
+        source: &str,
+        module: &Module,
+        external_exports: &BTreeMap<ModuleId, ExportedModuleSymbols>,
+        declared_deps: &BTreeSet<String>,
+        relative_targets: &BTreeMap<String, ModuleId>,
+        host_modules: &BTreeSet<String>,
+    ) -> Self {
+        let mut resolver = ScopeResolver::new(module_id.clone());
+        resolver.collect_imports(
+            Some(source),
+            module,
+            external_exports,
+            declared_deps,
+            relative_targets,
+            host_modules,
+        );
+        resolver.collect_top_levels(module);
+        Self(resolver)
+    }
+
+    /// The module that declares the type `name`, written with the qualifier `quals`.
+    pub(crate) fn module_of(&self, quals: &[String], name: &str) -> Option<ModuleId> {
+        let imported = if quals.is_empty() {
+            let own = (Namespace::Type, name.to_owned());
+            if self.0.top_by_ns.contains_key(&own) {
+                return Some(self.0.module_id.clone());
+            }
+            self.0.find_unqualified_import(Namespace::Type, name)
+        } else {
+            self.0
+                .find_qualified_import(quals, Some(Namespace::Type), name)
+        };
+        match imported {
+            Some((_, ScopeTarget::TopLevel(module, Namespace::Type, _))) => Some(module),
+            _ => None,
+        }
+    }
+}
+
 struct PreparedImport {
     import_index: usize,
     span: ByteRange,

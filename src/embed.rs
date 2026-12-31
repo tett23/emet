@@ -31,15 +31,18 @@ use crate::module::{ImportItems, ModuleId, PackageOrigin, ProjectResolution};
 use crate::numeric::{BigInt, StepLimit};
 use crate::profiler::{CompilePipelineProfile, ProfileTimer};
 use crate::syntax::{
-    Annotation, Decl, EqBody, Expr, FunEq, GuardCond, ImportItems as SyntaxImportItems,
-    ImportTarget, Module, Pattern, TypeExpr, VisibilitySpec, WhereItem, parse_module_recover,
+    Annotation, CtorKind, DataCtor, Decl, EqBody, Expr, FunEq, GuardCond,
+    ImportItems as SyntaxImportItems, ImportTarget, Module, Pattern, Spanned, TypeExpr, TypeParam,
+    VisibilitySpec, WhereItem, parse_module_recover,
 };
 use crate::typesys::{
-    EffRow, ResolvedClassSites, RowTail, Ty, TypeCheckArtifacts,
+    DeclaredTy, DeclaredTypes, EffRow, ResolvedClassSites, RowTail, Ty, TypeCheckArtifacts,
     check_project_modules_with_provider_overlay_and_host,
     check_project_modules_with_provider_overlay_host_options_profile_and_parallel,
     format_scheme_for_hover,
 };
+
+use crate::vfs::normalize_mem_relative;
 
 pub use crate::syntax::{AnnotationArg, AnnotationValue};
 pub use crate::vfs::{MemorySourceProvider, OsSourceProvider, SourceProvider};
@@ -290,11 +293,18 @@ pub enum TypeStruct {
     Con {
         name: String,
         args: Vec<TypeStruct>,
+        /// The module that declares the type (Emet ADR 0184), as in [`DataTypeInfo::module`].
+        /// `None` for the types of the language, the host and Haskell, and for a type that
+        /// was not resolved.
+        origin: Option<String>,
     },
     QualCon {
+        /// The qualifier that the source writes.
         module: Vec<String>,
         name: String,
         args: Vec<TypeStruct>,
+        /// The module that declares the type, as in [`TypeStruct::Con`].
+        origin: Option<String>,
     },
     Var {
         name: String,
@@ -330,6 +340,38 @@ pub struct ExportInfo {
     pub effects: Vec<String>,
     pub open_row: Option<String>,
     pub declaration_line: usize,
+}
+
+/// A `data` or `newtype` declaration that is not `private`, in the package of the entry
+/// (Emet ADR 0184).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DataTypeInfo {
+    pub name: String,
+    /// The identifier of the module, which the values of the type also have.
+    pub module: String,
+    /// The file with the declaration, as the host named it.
+    pub file: String,
+    pub visibility: String,
+    pub declaration_line: usize,
+    pub params: Vec<String>,
+    pub constructors: Vec<ConstructorInfo>,
+}
+
+/// A constructor of a [`DataTypeInfo`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructorInfo {
+    pub name: String,
+    pub fields: Vec<ConstructorFieldInfo>,
+    /// The type of the values that the constructor makes.
+    pub result: TypeStruct,
+}
+
+/// A field of a [`ConstructorInfo`]. Only the field of a record has a name and a visibility.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstructorFieldInfo {
+    pub name: Option<String>,
+    pub visibility: Option<String>,
+    pub ty: TypeStruct,
 }
 
 /// Configured in-process embedding engine for loading, checking, evaluating,
@@ -471,6 +513,18 @@ impl EmbedEngine {
             return Err(checked.bag);
         }
 
+        let types = DeclaredTypes::new(&checked, &self.host_modules);
+        let data_types = data_types_of(&types);
+        let entry = &checked.resolution.entry_module;
+        let exports = checked
+            .parsed
+            .get(entry)
+            .map(|(file, source, module)| {
+                let artifacts = checked.artifacts.get(entry);
+                extract_exports_from_module(file, source, module, artifacts, Some((&types, entry)))
+            })
+            .unwrap_or_default();
+
         let res = checked.resolution;
         let order = res.topological_order.as_deref().unwrap_or(&[]);
         let entry_id = res.entry_module.clone();
@@ -592,17 +646,6 @@ impl EmbedEngine {
             .cloned()
             .collect();
 
-        let entry_file = checked
-            .parsed
-            .get(&entry_id)
-            .map_or("src/main.emet", |(f, _, _)| f.as_str());
-        let entry_src = checked
-            .parsed
-            .get(&entry_id)
-            .map_or("", |(_, s, _)| s.as_str());
-        let entry_art = checked.artifacts.get(&entry_id);
-        let exports = extract_exports_from_module(entry_file, entry_src, &entry_module, entry_art);
-
         Ok(LoadedProgram {
             manifest: res.manifest.clone(),
             resolution: res,
@@ -615,6 +658,7 @@ impl EmbedEngine {
             host_handler: self.host_handler.clone(),
             eval_config: self.eval_config.clone(),
             exports,
+            data_types,
             diagnostics: checked.bag,
             lowered: KeptProgram::default(),
         })
@@ -642,7 +686,10 @@ impl EmbedEngine {
                 msg,
             ))
         })?;
-        self.load_project_with_parallel_parse(Path::new(""), &mem, parallel_parse)
+        let mut program =
+            self.load_project_with_parallel_parse(Path::new(""), &mem, parallel_parse)?;
+        name_files_as_given(&mut program.data_types, files);
+        Ok(program)
     }
 
     /// Compiles an `emet.toml` package via `provider` directly to `mcore-ir v1`/`v2` (`MCOR`) bytes.
@@ -674,8 +721,32 @@ impl EmbedEngine {
         files: &BTreeMap<String, String>,
         file: &str,
     ) -> (Vec<ExportInfo>, DiagnosticBag) {
+        let (exports, _, bag) = self.query_declarations(files, file);
+        (exports, bag)
+    }
+
+    /// Queries the public data types of the package of an in-memory project, with the same
+    /// arguments as [`Self::query_exports`] (Emet ADR 0184). The entry is the one of
+    /// `emet.toml`, whatever `file` is.
+    #[must_use]
+    pub fn query_data_types(
+        &self,
+        files: &BTreeMap<String, String>,
+        file: &str,
+    ) -> (Vec<DataTypeInfo>, DiagnosticBag) {
+        let (_, data_types, bag) = self.query_declarations(files, file);
+        (data_types, bag)
+    }
+
+    /// The public functions of `file` and the public data types of the package.
+    pub(crate) fn query_declarations(
+        &self,
+        files: &BTreeMap<String, String>,
+        file: &str,
+    ) -> (Vec<ExportInfo>, Vec<DataTypeInfo>, DiagnosticBag) {
         let Ok(mem) = MemorySourceProvider::from_files(files.clone()) else {
             return (
+                Vec::new(),
                 Vec::new(),
                 DiagnosticBag::new().with(Diagnostic::error(
                     DiagnosticCode::from_static("E03005"),
@@ -690,23 +761,35 @@ impl EmbedEngine {
             &mem,
             &self.host_modules,
         );
+        let types = DeclaredTypes::new(&checked, &self.host_modules);
+        let mut data_types = data_types_of(&types);
+        name_files_as_given(&mut data_types, files);
         let clean = file.trim_start_matches("./").trim_start_matches('/');
+        let is_file = |label: &str| {
+            label.trim_start_matches("./").trim_start_matches('/') == clean || label == file
+        };
         for (mod_id, (label, src, module)) in &checked.parsed {
-            let clean_label = label.trim_start_matches("./").trim_start_matches('/');
-            if clean_label == clean || label == file {
+            if is_file(label) {
                 let art = checked.artifacts.get(mod_id);
-                let exports = extract_exports_from_module(label, src, module, art);
-                return (exports, checked.bag);
+                let exports =
+                    extract_exports_from_module(label, src, module, art, Some((&types, mod_id)));
+                return (exports, data_types, checked.bag);
             }
         }
         if let Some(src) = files.get(file).or_else(|| files.get(clean)) {
-            let mut bag = checked.bag;
-            let exports = parse_module_recover(file, src, &mut bag)
-                .map(|m| extract_exports_from_module(file, src, &m, None))
+            let mut recovered = DiagnosticBag::new();
+            let scope = types
+                .package_modules()
+                .find(|(_, m)| is_file(&m.file))
+                .map(|(id, _)| (&types, id));
+            let exports = parse_module_recover(file, src, &mut recovered)
+                .map(|m| extract_exports_from_module(file, src, &m, None, scope))
                 .unwrap_or_default();
-            return (exports, bag);
+            let mut bag = checked.bag;
+            bag.extend_bag(recovered);
+            return (exports, data_types, bag);
         }
-        (Vec::new(), checked.bag)
+        (Vec::new(), data_types, checked.bag)
     }
 
     /// Queries public exports from a standalone source buffer using [`Decl::TypeSig`] syntax.
@@ -716,11 +799,24 @@ impl EmbedEngine {
         file: &str,
         source: &str,
     ) -> (Vec<ExportInfo>, DiagnosticBag) {
-        let mut bag = DiagnosticBag::new();
-        let exports = parse_module_recover(file, source, &mut bag)
-            .map(|m| extract_exports_from_module(file, source, &m, None))
-            .unwrap_or_default();
+        let (exports, _, bag) = Self::source_declarations(file, source);
         (exports, bag)
+    }
+
+    /// The public functions and data types of a source that stands alone, by its syntax.
+    pub(crate) fn source_declarations(
+        file: &str,
+        source: &str,
+    ) -> (Vec<ExportInfo>, Vec<DataTypeInfo>, DiagnosticBag) {
+        let mut bag = DiagnosticBag::new();
+        let Some(module) = parse_module_recover(file, source, &mut bag) else {
+            return (Vec::new(), Vec::new(), bag);
+        };
+        let types = DeclaredTypes::of_source(file, source, &module);
+        let entry = ModuleId::root(PackageOrigin::Current);
+        let exports =
+            extract_exports_from_module(file, source, &module, None, Some((&types, &entry)));
+        (exports, data_types_of(&types), bag)
     }
 
     /// Loads and AOT-compiles an in-memory project map using `mimoid`.
@@ -862,6 +958,7 @@ pub struct LoadedProgram {
     host_handler: Option<Arc<dyn HostEffectHandler + Send + Sync>>,
     eval_config: EvalConfig,
     exports: Vec<ExportInfo>,
+    data_types: Vec<DataTypeInfo>,
     /// What the check reported, without an error.
     diagnostics: DiagnosticBag,
     lowered: KeptProgram,
@@ -881,6 +978,13 @@ impl LoadedProgram {
     #[must_use]
     pub fn exports(&self) -> &[ExportInfo] {
         &self.exports
+    }
+
+    /// Returns the public data types of the package of the entry module, which were found when
+    /// the program was loaded (Emet ADR 0184).
+    #[must_use]
+    pub fn data_types(&self) -> &[DataTypeInfo] {
+        &self.data_types
     }
 
     /// Returns the warnings and notices of the check of the program.
@@ -1103,11 +1207,198 @@ impl LoadedProgram {
     }
 }
 
+/// The modules of the program and the one among them that a type is written in.
+type TypeScope<'a> = Option<(&'a DeclaredTypes<'a>, &'a ModuleId)>;
+
+/// The identifier of the module that declares the type `name` with the qualifier `quals`.
+fn origin_of(scope: TypeScope<'_>, quals: &[String], name: &str) -> Option<String> {
+    let (types, module) = scope?;
+    types
+        .data_module(module, quals, name)
+        .map(|id| id.to_string())
+}
+
+/// The line of the declaration at `span`.
+fn declaration_line(file: &str, src: &str, span: ByteRange) -> usize {
+    if src.is_empty() {
+        1
+    } else {
+        Span::from_source(file, src, span.start, span.end).line
+    }
+}
+
+/// Names the files of `data_types` by the keys of `files`, which may write a path in another
+/// way than the project does.
+fn name_files_as_given(data_types: &mut [DataTypeInfo], files: &BTreeMap<String, String>) {
+    for data_type in data_types {
+        if files.contains_key(&data_type.file) {
+            continue;
+        }
+        let given = files.keys().find(|key| {
+            normalize_mem_relative(Path::new(key), false).is_ok_and(|path| path == data_type.file)
+        });
+        if let Some(given) = given {
+            data_type.file.clone_from(given);
+        }
+    }
+}
+
+/// The public data types of the package of the entry, by the identifier of the module and
+/// then in the order of the declarations.
+fn data_types_of(types: &DeclaredTypes<'_>) -> Vec<DataTypeInfo> {
+    let modules: BTreeMap<String, _> = types
+        .package_modules()
+        .map(|(id, module)| (id.to_string(), (id, module)))
+        .collect();
+    let mut out = Vec::new();
+    for (name, (id, module)) in modules {
+        for decl in &module.ast.decls {
+            if let Decl::Data {
+                vis,
+                name: type_name,
+                params,
+                ctors,
+                ..
+            } = &decl.node
+                && *vis != VisibilitySpec::Private
+            {
+                out.push(DataTypeInfo {
+                    name: type_name.clone(),
+                    module: name.clone(),
+                    file: module.file.to_string(),
+                    visibility: vis.to_string(),
+                    declaration_line: declaration_line(&module.file, module.source, decl.span),
+                    params: params.iter().map(|p| p.name.clone()).collect(),
+                    constructors: ctors
+                        .iter()
+                        .map(|ctor| constructor_info(types, id, type_name, params, &ctor.node))
+                        .collect(),
+                });
+            }
+        }
+    }
+    out
+}
+
+fn constructor_info(
+    types: &DeclaredTypes<'_>,
+    module: &ModuleId,
+    type_name: &str,
+    params: &[TypeParam],
+    ctor: &DataCtor,
+) -> ConstructorInfo {
+    let (field_types, result) =
+        if let Some((fields, result)) = types.constructor(module, type_name, params, &ctor.kind) {
+            let fields = fields.iter().map(declared_to_type_struct).collect();
+            (fields, declared_to_type_struct(&result))
+        } else {
+            let scope = Some((types, module));
+            let field = |ty: &Spanned<TypeExpr>| type_expr_to_type_struct(&ty.node, scope);
+            let result = TypeStruct::Con {
+                name: type_name.to_owned(),
+                args: params
+                    .iter()
+                    .map(|p| TypeStruct::Var {
+                        name: p.name.clone(),
+                    })
+                    .collect(),
+                origin: Some(module.to_string()),
+            };
+            match &ctor.kind {
+                CtorKind::Positional(tys) => (tys.iter().map(field).collect(), result),
+                CtorKind::Record(fields) => {
+                    (fields.iter().map(|f| field(&f.node.ty)).collect(), result)
+                }
+                CtorKind::Gadt(ty) => {
+                    let (fields, result, ..) = extract_export_parts_from_type_expr(&ty.node, scope);
+                    (fields, result)
+                }
+            }
+        };
+    let names: Vec<_> = match &ctor.kind {
+        CtorKind::Record(fields) => fields.iter().map(|f| Some(&f.node)).collect(),
+        _ => vec![None; field_types.len()],
+    };
+    ConstructorInfo {
+        name: ctor.name.clone(),
+        fields: names
+            .into_iter()
+            .zip(field_types)
+            .map(|(field, ty)| ConstructorFieldInfo {
+                name: field.map(|f| f.name.clone()),
+                visibility: field.map(|f| f.vis.to_string()),
+                ty,
+            })
+            .collect(),
+        result,
+    }
+}
+
+fn declared_to_type_struct(ty: &DeclaredTy) -> TypeStruct {
+    let mut out = ty_to_type_struct(&ty.plain);
+    adopt_origins(&mut out, &ty_to_type_struct(&ty.declared));
+    out
+}
+
+/// Gives the type constructors of `ty` the origins of those of `declared`, which is the same
+/// type with the names of the modules.
+fn adopt_origins(ty: &mut TypeStruct, declared: &TypeStruct) {
+    use TypeStruct::{App, Arrow, Con, List, QualCon, Tuple};
+    let adopt_all = |types: &mut [TypeStruct], declared: &[TypeStruct]| {
+        for (ty, declared) in types.iter_mut().zip(declared) {
+            adopt_origins(ty, declared);
+        }
+    };
+    match (ty, declared) {
+        (
+            Con { args, origin, .. } | QualCon { args, origin, .. },
+            Con {
+                args: declared_args,
+                origin: declared_origin,
+                ..
+            }
+            | QualCon {
+                args: declared_args,
+                origin: declared_origin,
+                ..
+            },
+        ) => {
+            origin.clone_from(declared_origin);
+            adopt_all(args, declared_args);
+        }
+        (List { elem }, List { elem: declared }) => adopt_origins(elem, declared),
+        (Tuple { elems }, Tuple { elems: declared }) => adopt_all(elems, declared),
+        (
+            Arrow { param, ret, .. },
+            Arrow {
+                param: declared_param,
+                ret: declared_ret,
+                ..
+            },
+        ) => {
+            adopt_origins(param, declared_param);
+            adopt_origins(ret, declared_ret);
+        }
+        (
+            App { head, args },
+            App {
+                head: declared_head,
+                args: declared_args,
+            },
+        ) => {
+            adopt_origins(head, declared_head);
+            adopt_all(args, declared_args);
+        }
+        _ => {}
+    }
+}
+
 fn extract_exports_from_module(
     file: &str,
     src: &str,
     module: &Module,
     artifacts: Option<&TypeCheckArtifacts>,
+    scope: TypeScope<'_>,
 ) -> Vec<ExportInfo> {
     let mut arity_map: BTreeMap<String, usize> = BTreeMap::new();
     let mut eq_anns: BTreeMap<String, Vec<AnnotationInfo>> = BTreeMap::new();
@@ -1139,23 +1430,29 @@ fn extract_exports_from_module(
             if let Some(extra) = eq_anns.get(name) {
                 combined_anns.extend(extra.iter().cloned());
             }
-            let (signature, params, return_type, effects, open_row) =
-                if let Some(scheme) = artifacts.and_then(|a| a.top_level_schemes.get(name)) {
-                    let (params, ret, effs, open) = extract_export_parts_from_ty(&scheme.ty);
-                    (format_scheme_for_hover(scheme), params, ret, effs, open)
-                } else {
-                    let (params, ret, effs, open) = extract_export_parts_from_type_expr(&ty.node);
-                    (format_type_expr_fallback(&ty.node), params, ret, effs, open)
-                };
+            let (signature, params, return_type, effects, open_row) = if let Some(scheme) =
+                artifacts.and_then(|a| a.top_level_schemes.get(name))
+            {
+                let (mut params, mut ret, effs, open) = extract_export_parts_from_ty(&scheme.ty);
+                if let Some(declared) = scope.and_then(|(types, id)| types.signature(id, &ty.node))
+                {
+                    let (declared_params, declared_ret, ..) =
+                        extract_export_parts_from_ty(&declared);
+                    for (param, declared) in params.iter_mut().zip(&declared_params) {
+                        adopt_origins(param, declared);
+                    }
+                    adopt_origins(&mut ret, &declared_ret);
+                }
+                (format_scheme_for_hover(scheme), params, ret, effs, open)
+            } else {
+                let (params, ret, effs, open) =
+                    extract_export_parts_from_type_expr(&ty.node, scope);
+                (format_type_expr_fallback(&ty.node), params, ret, effs, open)
+            };
             let arity = arity_map
                 .get(name)
                 .copied()
                 .unwrap_or_else(|| count_type_arrows(&ty.node));
-            let declaration_line = if src.is_empty() {
-                1
-            } else {
-                Span::from_source(file, src, decl.span.start, decl.span.end).line
-            };
             exports.push(ExportInfo {
                 name: name.clone(),
                 signature,
@@ -1166,7 +1463,7 @@ fn extract_exports_from_module(
                 return_type,
                 effects,
                 open_row,
-                declaration_line,
+                declaration_line: declaration_line(file, src, decl.span),
             });
         }
     }
@@ -1242,6 +1539,7 @@ fn extract_export_parts_from_ty(
 
 fn extract_export_parts_from_type_expr(
     mut ty: &TypeExpr,
+    scope: TypeScope<'_>,
 ) -> (Vec<TypeStruct>, TypeStruct, Vec<String>, Option<String>) {
     let mut params = Vec::new();
     let mut effects = Vec::new();
@@ -1261,28 +1559,41 @@ fn extract_export_parts_from_type_expr(
             | TypeExpr::DepFun {
                 param, effect, ret, ..
             } => {
-                params.push(type_expr_to_type_struct(&param.node));
+                params.push(type_expr_to_type_struct(&param.node, scope));
                 if let Some(row) = effect {
                     collect_eff_row_expr_parts(row, &mut effects, &mut open_row);
                 }
                 ty = &ret.node;
             }
-            other => return (params, type_expr_to_type_struct(other), effects, open_row),
+            other => {
+                return (
+                    params,
+                    type_expr_to_type_struct(other, scope),
+                    effects,
+                    open_row,
+                );
+            }
         }
     }
 }
 
+/// The type constructor `raw`, which may be a [`declared_name`](crate::typesys::declared_name).
 fn split_dotted_con(raw: &str, args: Vec<TypeStruct>) -> TypeStruct {
+    let (raw, origin) = raw.split_once('@').map_or((raw, None), |(name, module)| {
+        (name, Some(module.to_owned()))
+    });
     if let Some((prefix, last)) = raw.rsplit_once('.') {
         TypeStruct::QualCon {
             module: prefix.split('.').map(str::to_owned).collect(),
             name: last.to_owned(),
             args,
+            origin,
         }
     } else {
         TypeStruct::Con {
             name: raw.to_owned(),
             args,
+            origin,
         }
     }
 }
@@ -1293,34 +1604,42 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
         Ty::Nat => TypeStruct::Con {
             name: "Nat".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Int => TypeStruct::Con {
             name: "Int".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Rat => TypeStruct::Con {
             name: "Rat".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Floating(width) => TypeStruct::Con {
             name: width.name().to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Bool => TypeStruct::Con {
             name: "Bool".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Char => TypeStruct::Con {
             name: "Char".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::String => TypeStruct::Con {
             name: "String".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Symbol => TypeStruct::Con {
             name: "Symbol".to_owned(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::List(elem) => TypeStruct::List {
             elem: Box::new(ty_to_type_struct(elem)),
@@ -1328,6 +1647,7 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
         Ty::Maybe(elem) => TypeStruct::Con {
             name: "Maybe".to_owned(),
             args: vec![ty_to_type_struct(elem)],
+            origin: None,
         },
         Ty::Tuple(elems) => TypeStruct::Tuple {
             elems: elems.iter().map(ty_to_type_struct).collect(),
@@ -1380,11 +1700,13 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
         Ty::IntLit(n) => TypeStruct::Con {
             name: n.to_string(),
             args: Vec::new(),
+            origin: None,
         },
         Ty::Lit(_) | Ty::Arith(..) | Ty::Lam { .. } | Ty::Row(_) | Ty::RecordRow(_) => {
             TypeStruct::Con {
                 name: ty.to_string(),
                 args: Vec::new(),
+                origin: None,
             }
         }
         // The quantifier of a `forall` type is erased, as the type checker erases it
@@ -1393,16 +1715,18 @@ fn ty_to_type_struct(ty: &Ty) -> TypeStruct {
         Ty::SynApp { name, args } => TypeStruct::Con {
             name: name.clone(),
             args: args.iter().map(ty_to_type_struct).collect(),
+            origin: None,
         },
     }
 }
 
-fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
+fn type_expr_to_type_struct(ty: &TypeExpr, scope: TypeScope<'_>) -> TypeStruct {
     match ty {
         TypeExpr::Unit => TypeStruct::Unit,
         TypeExpr::Con(name) => TypeStruct::Con {
             name: name.clone(),
             args: Vec::new(),
+            origin: origin_of(scope, &[], name),
         },
         TypeExpr::QualifiedCon(segs) => {
             if let Some((last, prefix)) = segs.split_last() {
@@ -1410,12 +1734,14 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
                     TypeStruct::Con {
                         name: last.clone(),
                         args: Vec::new(),
+                        origin: origin_of(scope, prefix, last),
                     }
                 } else {
                     TypeStruct::QualCon {
                         module: prefix.to_vec(),
                         name: last.clone(),
                         args: Vec::new(),
+                        origin: origin_of(scope, prefix, last),
                     }
                 }
             } else {
@@ -1426,7 +1752,7 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
         TypeExpr::Tuple(elems) => TypeStruct::Tuple {
             elems: elems
                 .iter()
-                .map(|e| type_expr_to_type_struct(&e.node))
+                .map(|e| type_expr_to_type_struct(&e.node, scope))
                 .collect(),
         },
         TypeExpr::Fun {
@@ -1441,17 +1767,17 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
                 collect_eff_row_expr_parts(row, &mut effects, &mut open_row);
             }
             TypeStruct::Arrow {
-                param: Box::new(type_expr_to_type_struct(&param.node)),
-                ret: Box::new(type_expr_to_type_struct(&ret.node)),
+                param: Box::new(type_expr_to_type_struct(&param.node, scope)),
+                ret: Box::new(type_expr_to_type_struct(&ret.node, scope)),
                 effects,
                 open_row,
             }
         }
         TypeExpr::App(f, a) => {
-            let mut args = vec![type_expr_to_type_struct(&a.node)];
+            let mut args = vec![type_expr_to_type_struct(&a.node, scope)];
             let mut head = &f.node;
             while let TypeExpr::App(inf, ina) = head {
-                args.push(type_expr_to_type_struct(&ina.node));
+                args.push(type_expr_to_type_struct(&ina.node, scope));
                 head = &inf.node;
             }
             args.reverse();
@@ -1462,6 +1788,7 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
                 TypeExpr::Con(name) => TypeStruct::Con {
                     name: name.clone(),
                     args,
+                    origin: origin_of(scope, &[], name),
                 },
                 TypeExpr::QualifiedCon(segs) => {
                     if let Some((last, prefix)) = segs.split_last() {
@@ -1469,16 +1796,17 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
                             module: prefix.to_vec(),
                             name: last.clone(),
                             args,
+                            origin: origin_of(scope, prefix, last),
                         }
                     } else {
                         TypeStruct::App {
-                            head: Box::new(type_expr_to_type_struct(head)),
+                            head: Box::new(type_expr_to_type_struct(head, scope)),
                             args,
                         }
                     }
                 }
                 other => TypeStruct::App {
-                    head: Box::new(type_expr_to_type_struct(other)),
+                    head: Box::new(type_expr_to_type_struct(other, scope)),
                     args,
                 },
             }
@@ -1487,18 +1815,21 @@ fn type_expr_to_type_struct(ty: &TypeExpr) -> TypeStruct {
         | TypeExpr::EffectAnnotated { ty: inner, .. }
         | TypeExpr::Lazy(inner)
         | TypeExpr::Forall { ty: inner, .. }
-        | TypeExpr::Refined { base: inner, .. } => type_expr_to_type_struct(&inner.node),
+        | TypeExpr::Refined { base: inner, .. } => type_expr_to_type_struct(&inner.node, scope),
         TypeExpr::IntLit(n) => TypeStruct::Con {
             name: n.to_string(),
             args: Vec::new(),
+            origin: None,
         },
         TypeExpr::Lit(l) => TypeStruct::Con {
             name: l.to_string(),
             args: Vec::new(),
+            origin: None,
         },
         TypeExpr::Arith { .. } | TypeExpr::RowArg(_) | TypeExpr::Record { .. } => TypeStruct::Con {
             name: format_type_expr_fallback(ty),
             args: Vec::new(),
+            origin: None,
         },
     }
 }

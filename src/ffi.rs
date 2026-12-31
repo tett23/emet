@@ -12,15 +12,16 @@ use crate::cbor::{CborError, CborWriter, encode_cbor, parse_cbor};
 use crate::compiler::TargetTriple;
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
 use crate::embed::{
-    AbiManifest, AnnotationInfo, CompileConstraints, EmbedCompileOptions, EmbedEmitKind,
-    EmbedEngine, ExportInfo, HostDispatchMode, HostEffectOpSpec, HostEffectSpec, HostFnCallback,
-    HostFunctionSpec, HostModuleSpec, HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem,
-    IdeDocumentSymbol, IdeHover, IdeInlayHint, IdeLocation, IdePosition, IdeQueryOptions, IdeRange,
-    IdeTextEdit, LoadedProgram, MeteringMode, MimoidValType, TrapMode, TypeStruct,
-    code_actions_at_with_options, completions_at_with_options, definition_at_with_options,
-    document_symbols_with_options, format_text, hover_at_with_options, inlay_hints_at_with_options,
-    lint_project_with_options, references_at_with_options, rename_at_with_options,
-    semantic_tokens_with_options, type_definition_at_with_options,
+    AbiManifest, AnnotationInfo, CompileConstraints, ConstructorInfo, DataTypeInfo,
+    EmbedCompileOptions, EmbedEmitKind, EmbedEngine, ExportInfo, HostDispatchMode,
+    HostEffectOpSpec, HostEffectSpec, HostFnCallback, HostFunctionSpec, HostModuleSpec,
+    HostOpaqueTypeSpec, IdeCodeAction, IdeCompletionItem, IdeDocumentSymbol, IdeHover,
+    IdeInlayHint, IdeLocation, IdePosition, IdeQueryOptions, IdeRange, IdeTextEdit, LoadedProgram,
+    MeteringMode, MimoidValType, TrapMode, TypeStruct, code_actions_at_with_options,
+    completions_at_with_options, definition_at_with_options, document_symbols_with_options,
+    format_text, hover_at_with_options, inlay_hints_at_with_options, lint_project_with_options,
+    references_at_with_options, rename_at_with_options, semantic_tokens_with_options,
+    type_definition_at_with_options,
 };
 use crate::eval::{DEFAULT_STEP_LIMIT, EvalConfig, EvalOutcome, HostEffectHandler, Value};
 use crate::explain::DiagnosticRegistry;
@@ -524,7 +525,11 @@ pub unsafe extern "C" fn emet_program_exports_cbor(
             ("ok".into(), JsonValue::Bool(true)),
             (
                 "result".into(),
-                exports_to_json(program.exports(), program.diagnostics()),
+                exports_to_json(
+                    program.exports(),
+                    program.data_types(),
+                    program.diagnostics(),
+                ),
             ),
         ]);
         write_json_as_cbor(out_resp_cbor, &resp);
@@ -1022,22 +1027,28 @@ fn dispatch_ide_query(
         }
         "exports" => {
             let clean = file.trim_start_matches("./").trim_start_matches('/');
-            let (exports, bag) = if !files.is_empty() {
+            let (exports, data_types, bag) = if !files.is_empty() {
                 if let Some(src_override) = req.get("source").and_then(JsonValue::as_str) {
                     let mut merged = files;
-                    merged.insert(clean.to_owned(), src_override.to_owned());
-                    engine.query_exports(&merged, clean)
+                    // The host reads its own key in `data_types`.
+                    let key = if merged.contains_key(file) {
+                        file
+                    } else {
+                        clean
+                    };
+                    merged.insert(key.to_owned(), src_override.to_owned());
+                    engine.query_declarations(&merged, clean)
                 } else if files.contains_key(file) || files.contains_key(clean) {
-                    engine.query_exports(&files, file)
+                    engine.query_declarations(&files, file)
                 } else {
                     return Err((2, "missing `source` or matching file".to_owned(), None));
                 }
             } else if let Some(src) = req.get("source").and_then(JsonValue::as_str) {
-                engine.query_exports_source(file, src)
+                EmbedEngine::source_declarations(file, src)
             } else {
                 return Err((2, "missing `source` or matching file".to_owned(), None));
             };
-            Ok(exports_to_json(&exports, &bag))
+            Ok(exports_to_json(&exports, &data_types, &bag))
         }
         "imports" => {
             let clean = file.trim_start_matches("./").trim_start_matches('/');
@@ -1919,20 +1930,30 @@ fn annotation_info_to_json(ann: &AnnotationInfo) -> JsonValue {
     annotation_to_json(&ann.name, &ann.args)
 }
 
+fn optional_string(value: Option<&String>) -> JsonValue {
+    value.map_or(JsonValue::Null, |s| JsonValue::String(s.clone()))
+}
+
 fn type_struct_to_json(ts: &TypeStruct) -> JsonValue {
     match ts {
         TypeStruct::Unit => {
             JsonValue::Object(vec![("kind".into(), JsonValue::String("unit".into()))])
         }
-        TypeStruct::Con { name, args } => JsonValue::Object(vec![
+        TypeStruct::Con { name, args, origin } => JsonValue::Object(vec![
             ("kind".into(), JsonValue::String("con".into())),
             ("name".into(), JsonValue::String(name.clone())),
             (
                 "args".into(),
                 JsonValue::Array(args.iter().map(type_struct_to_json).collect()),
             ),
+            ("origin".into(), optional_string(origin.as_ref())),
         ]),
-        TypeStruct::QualCon { module, name, args } => JsonValue::Object(vec![
+        TypeStruct::QualCon {
+            module,
+            name,
+            args,
+            origin,
+        } => JsonValue::Object(vec![
             ("kind".into(), JsonValue::String("qual_con".into())),
             (
                 "module".into(),
@@ -1948,6 +1969,7 @@ fn type_struct_to_json(ts: &TypeStruct) -> JsonValue {
                 "args".into(),
                 JsonValue::Array(args.iter().map(type_struct_to_json).collect()),
             ),
+            ("origin".into(), optional_string(origin.as_ref())),
         ]),
         TypeStruct::Var { name } => JsonValue::Object(vec![
             ("kind".into(), JsonValue::String("var".into())),
@@ -2000,13 +2022,60 @@ fn type_struct_to_json(ts: &TypeStruct) -> JsonValue {
     }
 }
 
-fn exports_to_json(exports: &[ExportInfo], bag: &DiagnosticBag) -> JsonValue {
+fn exports_to_json(
+    exports: &[ExportInfo],
+    data_types: &[DataTypeInfo],
+    bag: &DiagnosticBag,
+) -> JsonValue {
     JsonValue::Object(vec![
         (
             "exports".into(),
             JsonValue::Array(exports.iter().map(export_info_to_json).collect()),
         ),
+        (
+            "data_types".into(),
+            JsonValue::Array(data_types.iter().map(data_type_to_json).collect()),
+        ),
         ("diagnostics".into(), diagnostics_to_json(bag)),
+    ])
+}
+
+fn data_type_to_json(data_type: &DataTypeInfo) -> JsonValue {
+    let string = |s: &String| JsonValue::String(s.clone());
+    let constructor = |ctor: &ConstructorInfo| {
+        let fields = ctor.fields.iter().map(|field| {
+            JsonValue::Object(vec![
+                ("name".into(), optional_string(field.name.as_ref())),
+                (
+                    "visibility".into(),
+                    optional_string(field.visibility.as_ref()),
+                ),
+                ("type".into(), type_struct_to_json(&field.ty)),
+            ])
+        });
+        JsonValue::Object(vec![
+            ("name".into(), string(&ctor.name)),
+            ("fields".into(), JsonValue::Array(fields.collect())),
+            ("result".into(), type_struct_to_json(&ctor.result)),
+        ])
+    };
+    JsonValue::Object(vec![
+        ("name".into(), string(&data_type.name)),
+        ("module".into(), string(&data_type.module)),
+        ("file".into(), string(&data_type.file)),
+        ("visibility".into(), string(&data_type.visibility)),
+        (
+            "declaration_line".into(),
+            JsonValue::Number(data_type.declaration_line.to_string()),
+        ),
+        (
+            "params".into(),
+            JsonValue::Array(data_type.params.iter().map(string).collect()),
+        ),
+        (
+            "constructors".into(),
+            JsonValue::Array(data_type.constructors.iter().map(constructor).collect()),
+        ),
     ])
 }
 
