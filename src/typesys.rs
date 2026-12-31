@@ -1604,6 +1604,9 @@ pub(crate) struct ResolvedClassSites {
     /// Projections, updates, extensions and record patterns, and the type each one works on
     /// (Emet ADR 0149).
     pub(crate) records: BTreeMap<ByteRange, RecordSite>,
+    /// The names whose declared type is a synonym of a type of no plain value, such as one
+    /// with an effect row. They are no CAFs (Emet ADR 0134).
+    pub(crate) computed: BTreeSet<String>,
     /// The module is one of the standard library, compiled as itself.
     pub(crate) is_standard: bool,
 }
@@ -1639,6 +1642,13 @@ impl ResolvedClassSites {
             && self.appends.is_empty()
             && self.numbers.is_empty()
             && self.records.is_empty()
+            && self.computed.is_empty()
+    }
+
+    /// Whether the top-level 0-arity binding `name` with the signature `sig` is a CAF
+    /// (Emet ADR 0134).
+    pub(crate) fn is_caf(sites: Option<&Self>, name: &str, sig: &TypeExpr) -> bool {
+        sig.is_caf_value_type() && !sites.is_some_and(|sites| sites.computed.contains(name))
     }
 
     /// Adds the references that `other` has.
@@ -1651,6 +1661,7 @@ impl ResolvedClassSites {
         self.local_instances.extend(other.local_instances);
         self.numbers.extend(other.numbers);
         self.records.extend(other.records);
+        self.computed.extend(other.computed);
     }
 
     /// The argument of the standard class `class_name` at `span`.
@@ -15310,6 +15321,19 @@ fn declared_data(env: &TypeEnv) -> BTreeMap<String, CheckedData> {
     data
 }
 
+/// Whether `ty`, with its synonyms replaced, is a type of plain values, as
+/// [`TypeExpr::is_caf_value_type`] says it of a written type.
+fn is_plain_value(ty: &Ty) -> bool {
+    match ty {
+        Ty::Fun { .. } | Ty::Eff(..) | Ty::Var(_) | Ty::Forall { .. } | Ty::SynApp { .. } => false,
+        Ty::List(inner) | Ty::Maybe(inner) | Ty::Lazy(inner) => is_plain_value(inner),
+        Ty::Refined { base, .. } => is_plain_value(base),
+        Ty::App(f, a) => is_plain_value(f) && is_plain_value(a),
+        Ty::Tuple(items) => items.iter().all(is_plain_value),
+        _ => true,
+    }
+}
+
 /// Records for the lowerings which classes the names of a module mean (Emet ADR 0155).
 fn record_declared_classes(
     file: &str,
@@ -16358,6 +16382,12 @@ fn check_module_with_env_repl_allowed_and_profile(
             } else {
                 let mut scheme = signature_scheme(&kc, &ty.node, env, &sig_vk);
                 scheme.literals = Some(Arc::default());
+                if let Some(sites) = env.resolved_class_sites.as_mut()
+                    && ty.node.is_caf_value_type()
+                    && !is_plain_value(&scheme.ty)
+                {
+                    sites.computed.insert(name.clone());
+                }
                 env.haskell_refs.remove(name);
                 env.top_sigs.insert(name.clone(), scheme);
                 env.method_classes.remove(name);

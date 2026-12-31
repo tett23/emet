@@ -1002,6 +1002,7 @@ fn adr0166_i3_i4_mutable_cells_to_their_own_scope() {
                 lazy_params: Rc::from([false]),
                 return_type: None,
                 return_type_hint: None,
+                is_caf: false,
                 equations: Rc::from([]),
                 raw_equations: Rc::from([]),
                 captured_env: Some(env),
