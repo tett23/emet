@@ -42,6 +42,9 @@ pub(crate) struct NumberSites {
     /// classes. A variable of a local function has the name
     /// `function.local.variable`.
     pub(crate) operands: BTreeMap<ByteRange, Operand>,
+    /// The types of the bases of the operators `**` that are `Rat` or a type variable (Emet
+    /// ADR 0186).
+    pub(crate) power_bases: BTreeMap<ByteRange, Ty>,
     /// The types of the values that references with `Semigroup` or `Monoid` join (Emet ADR
     /// 0152).
     pub(crate) joined: BTreeMap<ByteRange, Ty>,
@@ -156,6 +159,7 @@ impl NumberSites {
 
     pub(crate) fn extend(&mut self, other: Self) {
         self.operands.extend(other.operands);
+        self.power_bases.extend(other.power_bases);
         self.joined.extend(other.joined);
         self.converted.extend(other.converted);
         self.nat_to_fixed.extend(other.nat_to_fixed);
@@ -230,6 +234,8 @@ fn add_vars(out: &mut OpenVars, vars: &OpenVars) -> Vec<String> {
 pub(super) struct PendingNumbers {
     /// The operands of the operators, and the scrutinee of the literal patterns.
     operands: Vec<(ByteRange, Ty, Option<Ty>)>,
+    /// The operators `**` among them.
+    powers: BTreeSet<ByteRange>,
     /// The types of the references to names with type variables.
     references: BTreeMap<ByteRange, BTreeMap<String, Ty>>,
     /// The references to the standard library.
@@ -461,6 +467,11 @@ impl TypeEngine<'_> {
         self.numbers
             .operands
             .push((span, lhs.clone(), rhs.cloned()));
+    }
+
+    /// Records that the operator at `span` is `**`, so that the type of its base is kept.
+    pub(super) fn note_power(&mut self, span: ByteRange) {
+        self.numbers.powers.insert(span);
     }
 
     /// Records the types of the references to methods of the number classes, of `Eq`, and of
@@ -857,6 +868,14 @@ impl TypeEngine<'_> {
             // does not tell on which side a `Nat` is.
             if rhs.is_none() && self.numbers.sites.operands.contains_key(&span) {
                 continue;
+            }
+            if self.numbers.powers.contains(&span) {
+                let base = self.named(&lhs).unlazy().strip_refined().clone();
+                if base == Ty::Rat || ty_is_open(&base) {
+                    self.numbers.sites.power_bases.insert(span, base);
+                } else {
+                    self.numbers.sites.power_bases.remove(&span);
+                }
             }
             let mut operand = self.operand(&lhs, rhs.as_ref());
             operand.ty = with_declared_names(&operand.ty, &self.env.type_modules);

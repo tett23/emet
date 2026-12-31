@@ -323,6 +323,9 @@ peg-hs の構文解析の結果（`{ cst, ast, errors }`）の CBOR は、深さ
 エスケープは `\"`、`\'`、`\\`、`\n`、`\t`、および `\u{16進数}` のみに限定し、閉じ引用符欠落やサロゲートおよび `U+10FFFF` 超過は構文エラーとする。
 - **単位値と記号**：単位型 `Unit` の値とパターンとして `()` を持ち、`Symbol` リテラル（`:name`、`: "文字列"`）を持つ。
 - **演算子順位と結合性**：1 関数適用（左結合）、2 `**`（右結合）、3 単項 `-`（前置）、4 `*` および `/` および `%`（左結合）、5 `+` および `-`（左結合）、6 `++` および `:`（右結合）、7 `==`、`/=`、`<`、`<=`、`>`、`>=`（非結合、`1 < x < 3` の連鎖はエラー）、8 `&&`（右結合、短絡評価）、9 `||`（右結合、短絡評価）、10 `? :`（偽の枝で右結合、真の枝で括弧なし `:` と `?` を禁止）。
+- **冪**：`**` の結果は、底の値の作られ方でなく、型検査が決めた底の型で決まる（[ADR 0186](adr/0186-use-the-static-type-of-the-base-of-a-power.md)）。
+  底の型が `Rat` なら有理数で計算し、`x ** (0 - n)` は `1 / x ** n` になる。底が `0` で指数が負なら `E04103` で止まる。底の型が型変数なら、呼び出しで決まった型を使う。
+  底の型が `Nat` か `Int` で指数が負なら、式に求められる型が `Rat` でも `E02101` で止まり、底を `Rat` で書く help を付ける。`2 ** (0 - 2)` は止まり、`2.0 ** (0 - 2)` は `1/4` になる。
 
 ### 改行区切り（レイアウト非依存）
 
@@ -1404,3 +1407,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0180: 構文解析の結果を入口の間で共有し、読み込んだプログラムから公開関数の一覧を返す](adr/0180-share-parsed-modules-between-entry-points.md)（`accepted-pending`）
 - [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`accepted-pending`）
 - [ADR 0185: `length` の戻り値を `Nat` にし、`String.toInt`、`String.all`、`String.any` を足す](adr/0185-return-nat-from-length-and-add-string-to-int.md)（`accepted-pending`）
+- [ADR 0186: `Rat` 型の底の負の冪を、値の作られ方によらず計算する](adr/0186-use-the-static-type-of-the-base-of-a-power.md)（`accepted-pending`）

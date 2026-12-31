@@ -75,6 +75,44 @@ fn fixed_ty(ty: &Ty) -> Option<FixedTy> {
     FixedTy::from_name(&head_con_name(ty)?)
 }
 
+/// Whether a value is converted to `Rat`: always, or when the type variable is `Rat`.
+#[derive(Debug, Clone)]
+pub(super) enum ToRat {
+    Always,
+    When(Rc<str>),
+}
+
+impl ToRat {
+    pub(super) fn applies(&self, env: &Env, classes: &ClassRuntime) -> bool {
+        match self {
+            Self::Always => true,
+            Self::When(var) => env
+                .evidence()
+                .and_then(|evidence| classes.type_name(var, evidence))
+                .is_some_and(|name| name == "Rat"),
+        }
+    }
+}
+
+/// The base of the operator `**` at `span`, which is a `Rat` when its type is `Rat`, whatever
+/// the form of its value is (Emet ADR 0186).
+pub(super) fn power_base(value: EvalExprRef, span: ByteRange, ctx: &LowerCtx<'_>) -> EvalExprRef {
+    let base = ctx
+        .class_sites
+        .and_then(|sites| sites.numbers.power_bases.get(&span));
+    let when = match base {
+        Some(Ty::Var(name) | Ty::Skolem { name, .. }) => ToRat::When(Rc::from(name.as_str())),
+        Some(_) => ToRat::Always,
+        None => return value,
+    };
+    EvalExprRef::new(EvalExpr::ToRat { value, when })
+}
+
+/// A number in the form of `Rat`.
+pub(super) fn to_rat(val: RuntimeVal) -> RuntimeVal {
+    to_numeric(&val).map_or(val, |n| RuntimeVal::Rat(n.widen_to_rat()))
+}
+
 /// The type of the result of the arithmetic operator at `span`.
 pub(super) fn operator_ty(op: BinOp, span: ByteRange, ctx: &LowerCtx<'_>) -> Option<NumberTy> {
     if !matches!(

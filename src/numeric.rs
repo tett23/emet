@@ -56,6 +56,14 @@ impl NumericError {
             Self::WorkLimitExceeded => "E04100",
         }
     }
+
+    /// How to change the program (Emet ADR 0186).
+    pub(crate) const fn help(&self) -> Option<&'static str> {
+        match self {
+            Self::NegativeExponent => Some("write the base as a `Rat`, such as `2.0 ** k`"),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for NumericError {

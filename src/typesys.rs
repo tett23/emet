@@ -12017,6 +12017,9 @@ impl<'a> TypeEngine<'a> {
         if !matches!(op, BinOp::And | BinOp::Or | BinOp::Concat | BinOp::Cons) {
             self.note_operands(span, &l, Some(&r));
         }
+        if op == BinOp::Pow {
+            self.note_power(span);
+        }
         if op == BinOp::Div && self.reject_fixed_division(span, &l, &r) {
             return self.fresh_meta();
         }

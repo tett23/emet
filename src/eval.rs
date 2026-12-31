@@ -508,6 +508,11 @@ enum EvalExpr {
         value: EvalExprRef,
         ty: integers::NumberTy,
     },
+    /// The value of the expression, as a `Rat` when `when` applies (Emet ADR 0186).
+    ToRat {
+        value: EvalExprRef,
+        when: integers::ToRat,
+    },
     /// A numeric literal whose type is a type variable (Emet ADR 0146).
     OpenLiteral {
         ty: integers::NumberTy,
@@ -3541,7 +3546,11 @@ fn lower_expr_node(
                 },
                 other => EvalExpr::BinOp {
                     op: *other,
-                    lhs: l,
+                    lhs: if *other == BinOp::Pow {
+                        integers::power_base(l, expr.span, ctx)
+                    } else {
+                        l
+                    },
                     rhs: r,
                     ty: integers::operator_ty(*other, expr.span, ctx),
                 },
@@ -4544,6 +4553,8 @@ enum Frame {
     UnaryNeg,
     /// Checks that the value fits in the type (Emet ADR 0144).
     InRange(FixedTy),
+    /// Converts the number to `Rat` (Emet ADR 0186).
+    ToRat,
     /// Gives a local function the types of its type variables (Emet ADR 0144).
     LocalEvidence(Rc<Evidence>),
     BinOpLhs {
@@ -6703,6 +6714,17 @@ impl<'a> Machine<'a> {
                     tail: tail && ty.is_none(),
                 })
             }
+            EvalExpr::ToRat { value, when } => {
+                let applies = when.applies(&env, &self.program.classes);
+                if applies {
+                    self.kont.push(Frame::ToRat);
+                }
+                Ok(Control::Eval {
+                    expr: value.clone(),
+                    env,
+                    tail: tail && !applies,
+                })
+            }
             EvalExpr::OpenLiteral {
                 ty,
                 float,
@@ -8247,6 +8269,14 @@ impl<'a> Machine<'a> {
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
                 let val = integers::in_range(ty, val)?;
+                Ok(StepResult::Next(Control::ApplyVal { val, tail }))
+            }
+            Frame::ToRat => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::ToRat);
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                let val = integers::to_rat(val);
                 Ok(StepResult::Next(Control::ApplyVal { val, tail }))
             }
             Frame::LocalEvidence(evidence) => {
@@ -18916,7 +18946,11 @@ fn to_numeric(val: &RuntimeVal) -> Option<NumericValue> {
 }
 
 fn map_num_err(err: NumericError) -> Box<Diagnostic> {
-    Machine::err(err.code(), err.to_string())
+    let diagnostic = Machine::err(err.code(), err.to_string());
+    match err.help() {
+        Some(help) => Box::new(diagnostic.with_help(help)),
+        None => diagnostic,
+    }
 }
 
 fn eval_binop(
