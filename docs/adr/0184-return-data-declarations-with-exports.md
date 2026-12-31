@@ -1,6 +1,6 @@
 # ADR 0184: 公開関数の一覧と一緒に、公開データ型の宣言を返す
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 
