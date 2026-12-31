@@ -264,6 +264,13 @@ String.fromNat	String.fromNat 1180591620717411303424	"1180591620717411303424"
 String.fromRat	String.fromRat	E09008
 String.join	text (String.join "-" ["a", "b"])	"'a-b'"
 String.toNat	String.toNat	E09008
+String.toInt	maybeOf int (String.toInt "-12")	"some -12"
+String.toInt	maybeOf int (String.toInt "007")	"some 7"
+String.toInt	maybeOf int (String.toInt " 1")	"none"
+String.all	bool (String.all (\c -> c == 'a') "aéa")	"no"
+String.all	bool (String.all (\c -> c == 'a') "")	"yes"
+String.any	bool (String.any (\c -> c == 'é') "aéa")	"yes"
+String.any	bool (String.any (\c -> c == 'é') "")	"no"
 Symbol.name	text (Symbol.name :north)	"'north'"
 Symbol.fromString	text (Symbol.name (Symbol.fromString "south"))	"'south'"
 Bytes.empty	int (Bytes.length Bytes.empty + 1)	"1"

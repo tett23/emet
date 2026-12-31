@@ -1075,8 +1075,11 @@ fn check_fun_equations_with_context(
         if !is_valid_absurd
             && !is_mistyped
             && !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env)
+            && !(eq.params.iter().all(is_variable)
+                && !is_useful_with_gadt(&[], &row, &col_types, assumptions, env))
+            && !has_unreachable(bag, file, patterns_range(&eq.params))
         {
-            bag.push(Diagnostic::warning(
+            bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, *span),
                 format!("unreachable pattern branch in `{}`", eq.name),
@@ -1122,7 +1125,7 @@ fn check_body_guards(
             let mut saw_otherwise = false;
             for b in branches {
                 if saw_otherwise {
-                    bag.push(Diagnostic::warning(
+                    bag.push(Diagnostic::error(
                         DiagnosticCode::from_static("E07100"),
                         span_for(file, source, b.span),
                         "unreachable guard branch after `otherwise`",
@@ -1444,6 +1447,98 @@ fn check_lambda_params(
     }
 }
 
+/// Whether `pat` is a variable or `_`. An equation or a branch of such patterns can be the only
+/// way to write a function on a type without values (Emet ADR 0187).
+fn is_variable(pat: &Spanned<Pattern>) -> bool {
+    match &pat.node {
+        Pattern::Var(_) | Pattern::Wildcard => true,
+        Pattern::Lazy(inner) => is_variable(inner),
+        _ => false,
+    }
+}
+
+/// The range from the first to the last of `patterns`.
+pub(crate) fn patterns_range(patterns: &[Spanned<Pattern>]) -> ByteRange {
+    match patterns {
+        [first, .., last] => ByteRange::new(first.span.start, last.span.end),
+        [only] => only.span,
+        [] => ByteRange::new(0, 0),
+    }
+}
+
+/// Whether `bag` already has the diagnostic of an unreachable branch for the patterns at
+/// `range`, so that a branch has one at most (Emet ADR 0187).
+pub(crate) fn has_unreachable(bag: &DiagnosticBag, file: &str, range: ByteRange) -> bool {
+    bag.has_code_in("E07100", file, range)
+}
+
+/// The variables that `patterns` bind again after the first time. The alternatives of an
+/// or-pattern do not bind for each other (Emet ADR 0187).
+pub(crate) fn repeated_variables(patterns: &[Spanned<Pattern>]) -> Vec<(&str, ByteRange)> {
+    fn visit<'p>(
+        pat: &'p Spanned<Pattern>,
+        bound: &mut BTreeSet<&'p str>,
+        repeated: &mut Vec<(&'p str, ByteRange)>,
+    ) {
+        match &pat.node {
+            Pattern::Var(name) => {
+                if !bound.insert(name) {
+                    repeated.push((name, pat.span));
+                }
+            }
+            Pattern::Lazy(inner) => visit(inner, bound, repeated),
+            Pattern::Tuple(parts) | Pattern::List(parts) | Pattern::Con { args: parts, .. } => {
+                for part in parts {
+                    visit(part, bound, repeated);
+                }
+            }
+            Pattern::Cons(head, tail) => {
+                visit(head, bound, repeated);
+                visit(tail, bound, repeated);
+            }
+            Pattern::Record { fields, .. } => {
+                for (_, part) in fields {
+                    visit(part, bound, repeated);
+                }
+            }
+            Pattern::AnonRecord { fields, rest } => {
+                for (_, part) in fields {
+                    visit(part, bound, repeated);
+                }
+                if let Some(name) = rest
+                    && !bound.insert(name)
+                {
+                    repeated.push((name, pat.span));
+                }
+            }
+            Pattern::Or(alternatives) => {
+                let before = bound.clone();
+                for alternative in alternatives {
+                    let mut in_alternative = before.clone();
+                    visit(alternative, &mut in_alternative, repeated);
+                    bound.extend(in_alternative);
+                }
+            }
+            Pattern::Wildcard
+            | Pattern::Unit
+            | Pattern::Bool(_)
+            | Pattern::Nat(_)
+            | Pattern::NegNat(_)
+            | Pattern::Rat(_)
+            | Pattern::NegRat(_)
+            | Pattern::Char(_)
+            | Pattern::String(_)
+            | Pattern::Symbol(_) => {}
+        }
+    }
+    let mut bound = BTreeSet::new();
+    let mut repeated = Vec::new();
+    for pattern in patterns {
+        visit(pattern, &mut bound, &mut repeated);
+    }
+    repeated
+}
+
 fn is_unit_type_expr(ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Unit => true,
@@ -1500,8 +1595,11 @@ fn check_case_branches(
         }
         if !env.is_of_another_type(&row[0], col_types[0].as_ref())
             && !is_useful_with_gadt(&covered, &row, &col_types, assumptions, env)
+            && !(is_variable(&b.node.pat)
+                && !is_useful_with_gadt(&[], &row, &col_types, assumptions, env))
+            && !has_unreachable(bag, file, b.node.pat.span)
         {
-            bag.push(Diagnostic::warning(
+            bag.push(Diagnostic::error(
                 DiagnosticCode::from_static("E07100"),
                 span_for(file, source, b.span),
                 "unreachable `case` branch",

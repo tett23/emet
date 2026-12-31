@@ -261,15 +261,17 @@ fn adr0151_i3_fully_exported_types_are_unchanged() {
     );
     let project = Project::new(&hs, &program("T, mk", &format!("{branches}; _ -> 4 }}")));
     let diags = project.diagnostics();
+    // The `_` is never chosen, which is an error (Emet ADR 0187).
+    let unreachable: Vec<_> = diags
+        .iter()
+        .filter(|d| d.code().as_str() == "E07100")
+        .map(|d| d.severity())
+        .collect();
     assert_eq!(
-        diags
-            .iter()
-            .filter(|d| d.code().as_str() == "E07100")
-            .count(),
-        1,
+        unreachable,
+        [emet::diagnostic::Severity::Error],
         "{diags:#?}"
     );
-    project.assert_runs("wildcard after all constructors", "3");
 }
 
 #[test]
@@ -335,7 +337,7 @@ main = Haskell.toInt (through (mk (Haskell.fromInt 0)))
     );
 }
 
-/// A pattern of another type has one warning, and the check for a missing `_` stays.
+/// A pattern of another type has one `E07100`, and the check for a missing `_` stays.
 #[test]
 fn adr0151_i1_pattern_of_another_type_is_reported_once() {
     let hs = [("M.hs", "module M (m) where\nm :: Maybe Int\nm = Nothing\n")];

@@ -1,6 +1,7 @@
+import std::Char
 import std::List
 
-pub length :: String -> Int
+pub length :: String -> Nat
 
 pub null :: String -> Bool
 
@@ -59,3 +60,23 @@ pub map :: (Char -> <|e> Char) -> String -> <|e> String
 map f s = String.fromChars (List.map f (String.chars s))
 
 pub toNat :: String -> Maybe Nat
+
+-- | Reads the digits that `toNat` reads, after at most one `-`.
+pub toInt :: String -> Maybe Int
+toInt s = case String.chars s of {
+  [] -> Nothing
+  ['-'] -> Nothing
+  ('-' : digits) -> go (-1) 0 digits
+  digits -> go 1 0 digits
+}
+  where {
+    go :: Int -> Int -> List Char -> Maybe Int
+    go _ n [] = Just n
+    go sign n (c : cs) = Char.isDigit c ? go sign (n * 10 + sign * (Char.ord c - 48)) cs : Nothing
+  }
+
+pub all :: (Char -> <|e> Bool) -> String -> <|e> Bool
+all f s = List.all f (String.chars s)
+
+pub any :: (Char -> <|e> Bool) -> String -> <|e> Bool
+any f s = List.any f (String.chars s)

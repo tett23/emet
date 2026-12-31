@@ -851,12 +851,18 @@ wrong _ _ _ = 0
 /// of two equal values `max` and `min` return.
 fn floating_growth(wrap: &str) -> String {
     let wrapped = |x: &str| wrap.replace('X', x);
+    // A pair and a type with one constructor match alone, and a later branch would be
+    // unreachable (ADR 0187).
+    let otherwise = match wrap {
+        "(X, X)" | "Box X" | "Down X" => "",
+        _ => "\n      _ -> 9",
+    };
     format!(
         "{FLOATING}f :: Ord a => Int -> a -> a -> (a -> Int) -> Int
 f n x y see = n <= 0 ? int (x < y) + 2 * int (x <= y) + 4 * int (x > y) + 8 * int (x >= y) \
     + 16 * int (x == y) + 32 * int (x /= y) + 64 * (compare x y + 1) \
     + 256 * see (max x y) + 1024 * see (min x y) + 4096 * int (app (\\p q -> p > q) x y) \
-  : f (n - 1) ({}) ({}) (\\z -> case z of {{\n      {} -> see w\n      _ -> 9\n    }})",
+  : f (n - 1) ({}) ({}) (\\z -> case z of {{\n      {} -> see w{otherwise}\n    }})",
         wrapped("x"),
         wrapped("y"),
         wrapped("w").replace("(w, w)", "(w, _)"),

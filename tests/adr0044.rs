@@ -52,6 +52,8 @@ import std::String
 
 bigger :: Int -> Bool
 bigger n = n > 2
+size :: String -> Int
+size s = String.length s
 
 main :: (Maybe Int, List Int, Maybe Unit, Maybe (Maybe Int), Maybe Int, List Int, Bool)
 main = (
@@ -61,7 +63,7 @@ main = (
   Applicative.optional Nothing,
   Applicative.asum [Nothing, Just 9, Just 10],
   Monad.msum [[1], [], [2]],
-  Contravariant.getPredicate (Contravariant.contramap String.length (Predicate bigger)) "abc"
+  Contravariant.getPredicate (Contravariant.contramap size (Predicate bigger)) "abc"
 )
 "#;
     assert_eq!(
@@ -95,12 +97,14 @@ dec :: Int -> Int
 dec x = x - 1
 negateInt :: Int -> Int
 negateInt x = -x
+size :: String -> Int
+size s = String.length s
 
 main :: ((Int, String), Int, String, Int, Int, (Int, Int))
 main = (
   Bifunctor.bimap inc show (1, 2),
   Comonad.extract (Comonad.extract (Comonad.duplicate (NonEmpty 10 [20]))),
-  Profunctor.dimap String.length show inc "ab",
+  Profunctor.dimap size show inc "ab",
   Category.cid 42,
   Semigroupoid.comp negateInt String.length "abc",
   Arrow.splitA inc dec (1, 5)
@@ -460,8 +464,10 @@ import std::Data::Profunctor
 import std::String
 inc :: Int -> Int
 inc n = n + 1
+size :: String -> Int
+size s = String.length s
 pub main :: String
-main = Profunctor.dimap String.length show inc "éb"
+main = Profunctor.dimap size show inc "éb"
 "#,
         ),
         (

@@ -33,7 +33,7 @@ use crate::module::{
 use crate::numeric::{BigInt, BigRat, NumericTier, join_numeric_tier};
 use crate::pattern::{
     ExternalCtorSpec, ExternalDataSpec, PatternCheckContext, check_all_patterns_with_context,
-    head_type_name,
+    has_unreachable, head_type_name, patterns_range, repeated_variables,
 };
 use crate::profiler::TypeCheckProfile;
 use crate::standard_classes;
@@ -7403,6 +7403,8 @@ struct TypeEngine<'a> {
     pending_applications: Vec<(Ty, Ty, ByteRange)>,
     /// The range of the expression whose type is being compared.
     current_span: ByteRange,
+    /// The range of the patterns of the branch being checked.
+    branch_patterns: ByteRange,
     /// Set while the first-order rule is tried for a deferred application, and while the
     /// deferred applications are tried again at the end.
     no_defer: bool,
@@ -7557,6 +7559,7 @@ impl<'a> TypeEngine<'a> {
             level: 0,
             pending_applications: Vec::new(),
             current_span: ByteRange::new(0, 0),
+            branch_patterns: ByteRange::new(0, 0),
             no_defer: false,
             kinds: KindChecker::new(),
             meta_kinds: Vec::new(),
@@ -10197,6 +10200,7 @@ impl<'a> TypeEngine<'a> {
                     let mut branch_scope = scope.clone();
                     let mut branch_assumptions = assumptions.to_vec();
                     let mut branch_eqs = local_eqs.clone();
+                    self.start_patterns(std::slice::from_ref(&b.node.pat));
                     let reachable = self.bind_pattern(
                         &b.node.pat.node,
                         b.node.pat.span,
@@ -11009,6 +11013,7 @@ impl<'a> TypeEngine<'a> {
                     let mut branch_scope = scope.clone();
                     let mut branch_assumptions = assumptions.to_vec();
                     let mut branch_eqs = local_eqs.clone();
+                    self.start_patterns(std::slice::from_ref(&b.node.pat));
                     let reachable = self.bind_pattern(
                         &b.node.pat.node,
                         b.node.pat.span,
@@ -11447,6 +11452,7 @@ impl<'a> TypeEngine<'a> {
         let mut lambda_scope = scope.clone();
         let mut lambda_assumptions = assumptions.to_vec();
         let mut lambda_eqs = local_eqs.clone();
+        self.start_patterns(params);
         for (p, ty) in params.iter().zip(&param_tys) {
             self.bind_pattern(
                 &p.node,
@@ -11696,6 +11702,7 @@ impl<'a> TypeEngine<'a> {
             let mut ret_assumptions = assumptions.to_vec();
             let mut ret_eqs = local_eqs.clone();
             let resolved_body = subst_skolem(&self.resolve(&body_ty), local_eqs);
+            self.start_patterns(std::slice::from_ref(&rc.node.pat));
             let _ = self.bind_pattern(
                 &rc.node.pat.node,
                 rc.node.pat.span,
@@ -11767,6 +11774,7 @@ impl<'a> TypeEngine<'a> {
             let mut op_scope = scope.clone();
             let mut op_assumptions = assumptions.to_vec();
             let mut op_eqs = local_eqs.clone();
+            self.start_patterns(&oc.node.params);
             for (idx, pat) in oc.node.params.iter().enumerate() {
                 let pty = op_info
                     .arg_tys
@@ -11868,6 +11876,7 @@ impl<'a> TypeEngine<'a> {
                         let p = self.condition_pred(scrutinee);
                         branch_assumptions.push(if val { p } else { p.not() });
                     }
+                    self.start_patterns(std::slice::from_ref(&b.node.pat));
                     let reachable = self.bind_pattern(
                         &b.node.pat.node,
                         b.node.pat.span,
@@ -12016,6 +12025,9 @@ impl<'a> TypeEngine<'a> {
             .clone();
         if !matches!(op, BinOp::And | BinOp::Or | BinOp::Concat | BinOp::Cons) {
             self.note_operands(span, &l, Some(&r));
+        }
+        if op == BinOp::Pow {
+            self.note_power(span);
         }
         if op == BinOp::Div && self.reject_fixed_division(span, &l, &r) {
             return self.fresh_meta();
@@ -12238,6 +12250,19 @@ impl<'a> TypeEngine<'a> {
             };
         }
         ty
+    }
+
+    /// Starts the patterns of one branch, lambda, or clause, and reports the variables that
+    /// they bind again (Emet ADR 0187).
+    fn start_patterns(&mut self, patterns: &[Spanned<Pattern>]) {
+        self.branch_patterns = patterns_range(patterns);
+        for (name, span) in repeated_variables(patterns) {
+            self.bag.push(Diagnostic::error(
+                DiagnosticCode::from_static("E02104"),
+                span_for(self.file, self.source, span),
+                format!("duplicate variable `{name}` in the patterns"),
+            ));
+        }
     }
 
     fn bind_pattern(
@@ -12663,13 +12688,16 @@ impl<'a> TypeEngine<'a> {
 
         // Unify ctor_ret with scrutinee_ty to extract local type equalities & index equalities
         if !self.match_gadt_return(&ctor_ret, scrutinee_ty, assumptions, local_eqs) {
+            if has_unreachable(self.bag, self.file, self.branch_patterns) {
+                return None;
+            }
             let help = names::mismatch_help(
                 self.resolve(&ctor_ret).strip_refined(),
                 self.resolve(scrutinee_ty).strip_refined(),
                 self.env.haskell_types.names(),
             );
             self.bag.push(with_optional_help(
-                Diagnostic::warning(
+                Diagnostic::error(
                     DiagnosticCode::from_static("E07100"),
                     span_for(self.file, self.source, span),
                     format!("pattern branch is unreachable for type `{scrutinee_ty}`"),
@@ -16978,6 +17006,7 @@ fn check_fun_group_with_ambient_and_allowed(
                     (ps, engine.fresh_row_meta(), None)
                 }
             };
+            engine.start_patterns(&weq.params);
             for (idx, pat) in weq.params.iter().enumerate() {
                 engine.bind_pattern(
                     &pat.node,
@@ -17149,6 +17178,7 @@ fn check_fun_group_with_ambient_and_allowed(
             }
         }
 
+        engine.start_patterns(&eq.params);
         for (idx, pat) in eq.params.iter().enumerate() {
             let pty = param_tys
                 .get(idx)

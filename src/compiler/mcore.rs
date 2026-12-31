@@ -4149,6 +4149,11 @@ fn lower_expr(
                     return Ok(lowered);
                 }
                 let op = map_binop(*other);
+                let l = if op == PrimOp::Pow {
+                    ctx.power_base(l, span, scope)
+                } else {
+                    l
+                };
                 if op.compares() && *other != BinOp::Cons {
                     let kind = if matches!(op, PrimOp::Eq | PrimOp::Ne) {
                         CompareKind::Eq

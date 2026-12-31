@@ -508,6 +508,11 @@ enum EvalExpr {
         value: EvalExprRef,
         ty: integers::NumberTy,
     },
+    /// The value of the expression, as a `Rat` when `when` applies (Emet ADR 0186).
+    ToRat {
+        value: EvalExprRef,
+        when: integers::ToRat,
+    },
     /// A numeric literal whose type is a type variable (Emet ADR 0146).
     OpenLiteral {
         ty: integers::NumberTy,
@@ -3541,7 +3546,11 @@ fn lower_expr_node(
                 },
                 other => EvalExpr::BinOp {
                     op: *other,
-                    lhs: l,
+                    lhs: if *other == BinOp::Pow {
+                        integers::power_base(l, expr.span, ctx)
+                    } else {
+                        l
+                    },
                     rhs: r,
                     ty: integers::operator_ty(*other, expr.span, ctx),
                 },
@@ -4544,6 +4553,8 @@ enum Frame {
     UnaryNeg,
     /// Checks that the value fits in the type (Emet ADR 0144).
     InRange(FixedTy),
+    /// Converts the number to `Rat` (Emet ADR 0186).
+    ToRat,
     /// Gives a local function the types of its type variables (Emet ADR 0144).
     LocalEvidence(Rc<Evidence>),
     BinOpLhs {
@@ -6703,6 +6714,17 @@ impl<'a> Machine<'a> {
                     tail: tail && ty.is_none(),
                 })
             }
+            EvalExpr::ToRat { value, when } => {
+                let applies = when.applies(&env, &self.program.classes);
+                if applies {
+                    self.kont.push(Frame::ToRat);
+                }
+                Ok(Control::Eval {
+                    expr: value.clone(),
+                    env,
+                    tail: tail && !applies,
+                })
+            }
             EvalExpr::OpenLiteral {
                 ty,
                 float,
@@ -8247,6 +8269,14 @@ impl<'a> Machine<'a> {
                     return Ok(StepResult::Next(self.force_or_continue(val, false)?));
                 }
                 let val = integers::in_range(ty, val)?;
+                Ok(StepResult::Next(Control::ApplyVal { val, tail }))
+            }
+            Frame::ToRat => {
+                if matches!(val, RuntimeVal::Thunk(_)) {
+                    self.kont.push(Frame::ToRat);
+                    return Ok(StepResult::Next(self.force_or_continue(val, false)?));
+                }
+                let val = integers::to_rat(val);
                 Ok(StepResult::Next(Control::ApplyVal { val, tail }))
             }
             Frame::LocalEvidence(evidence) => {
@@ -10936,10 +10966,10 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            (names::LIST_ANY, [_, RuntimeVal::List(_)]) => {
-                let xs = pop_list_vec(&mut args);
+            (names::LIST_ANY, [_, RuntimeVal::List(_)])
+            | (names::STRING_ANY, [_, RuntimeVal::String(_)]) => {
+                let mut rem = pop_items(&mut args);
                 let p = args.pop().unwrap();
-                let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::Any {
                         p: p.clone(),
@@ -10954,10 +10984,10 @@ impl<'a> Machine<'a> {
                     })
                 }
             }
-            (names::LIST_ALL, [_, RuntimeVal::List(_)]) => {
-                let xs = pop_list_vec(&mut args);
+            (names::LIST_ALL, [_, RuntimeVal::List(_)])
+            | (names::STRING_ALL, [_, RuntimeVal::String(_)]) => {
+                let mut rem = pop_items(&mut args);
                 let p = args.pop().unwrap();
-                let mut rem: VecDeque<RuntimeVal> = xs.into();
                 if let Some(first) = rem.pop_front() {
                     self.kont.push(Frame::StdHo(StdHoState::All {
                         p: p.clone(),
@@ -14390,8 +14420,8 @@ impl<'a> Machine<'a> {
             }
             (names::LIST_EMPTY, []) => Ok(vec_to_list_val(Vec::new())),
             (names::LIST_LENGTH, [RuntimeVal::List(c)]) => {
-                let len = list_cell_to_vec(c).len() as i64;
-                Ok(RuntimeVal::Int(BigInt::from_i64(len)))
+                let len = list_cell_to_vec(c).len() as u64;
+                Ok(RuntimeVal::Nat(BigNat::from_u64(len)))
             }
             (names::LIST_NULL | names::LIST_IS_EMPTY, [RuntimeVal::List(c)]) => {
                 Ok(RuntimeVal::Bool(list_uncons(c).is_none()))
@@ -14946,6 +14976,9 @@ impl<'a> Machine<'a> {
                         Err(e) => Err(map_num_err(e)),
                     }
                 }
+            }
+            (names::STRING_TO_INT, [RuntimeVal::String(s)]) => {
+                read_number(BigInt::from_decimal(s, &mut self.work()), RuntimeVal::Int)
             }
             (names::BYTES_EMPTY, []) => Ok(pack_bytes(&[][..])),
             (names::BYTES_SINGLETON, [b]) => {
@@ -18028,6 +18061,16 @@ fn pop_list_vec(args: &mut Vec<RuntimeVal>) -> Vec<RuntimeVal> {
     }
 }
 
+/// The elements of the last argument, which is a list or a string.
+fn pop_items(args: &mut Vec<RuntimeVal>) -> VecDeque<RuntimeVal> {
+    if let Some(RuntimeVal::String(s)) = args.last() {
+        let items = s.chars().map(RuntimeVal::Char).collect();
+        args.pop();
+        return items;
+    }
+    pop_list_vec(args).into()
+}
+
 /// Splits a list into its head and rest for a list operation outside the
 /// machine. A pending `lazy` tail is noted for the machine, which forces it
 /// and runs the operation again (Emet ADR 0134).
@@ -18903,7 +18946,11 @@ fn to_numeric(val: &RuntimeVal) -> Option<NumericValue> {
 }
 
 fn map_num_err(err: NumericError) -> Box<Diagnostic> {
-    Machine::err(err.code(), err.to_string())
+    let diagnostic = Machine::err(err.code(), err.to_string());
+    match err.help() {
+        Some(help) => Box::new(diagnostic.with_help(help)),
+        None => diagnostic,
+    }
 }
 
 fn eval_binop(

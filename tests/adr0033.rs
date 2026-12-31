@@ -325,7 +325,7 @@ import golem::host::*
 @cmd(\"block\", \"price-table\", title = \"注意\", neg = -5, big = 99999999999999999999999, rat = 0.75, sym = :ok, ch = 'a', ident = raw_id, tup = (1, ()), xs = [1, 2])
 pub priceTable :: Int -> List String -> <HostEff | e> Block
 @impl_first
-priceTable n xs = make_block \"ok\"
+priceTable 0 xs = make_block \"ok\"
 @impl_second
 priceTable _ _ = make_block \"fallback\"
 

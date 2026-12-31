@@ -166,6 +166,30 @@ impl LowerCtx {
         }
     }
 
+    /// The base of the operator `**` at `span`, which is a `Rat` when its type is `Rat`,
+    /// whatever the form of its value is (Emet ADR 0186). Only the mSSA VM runs the result.
+    pub(super) fn power_base(
+        &self,
+        base: CoreExpr,
+        span: Option<ByteRange>,
+        scope: &FnLowerScope,
+    ) -> CoreExpr {
+        let is_rat = span
+            .and_then(|span| {
+                let sites = self.class_sites.get(&scope.module_id)?;
+                sites.numbers.power_bases.get(&span)
+            })
+            .is_some_and(|ty| self.ty_repr(ty, scope) == OperandRepr::Rat);
+        if !is_rat {
+            return base;
+        }
+        CoreExpr::App {
+            func: format!("Fractional.fromRational{FOR_RAT}"),
+            args: vec![base],
+            is_tail: false,
+        }
+    }
+
     /// The representation of the values that are compared at `span`.
     pub(super) fn comparison_repr(
         &mut self,
