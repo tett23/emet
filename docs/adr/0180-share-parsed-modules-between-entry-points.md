@@ -1,6 +1,6 @@
 # ADR 0180: 構文解析の結果を入口の間で共有し、読み込んだプログラムから公開関数の一覧を返す
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
