@@ -355,7 +355,10 @@ impl SourceProvider for MemorySourceProvider {
     }
 }
 
-fn normalize_mem_relative(path: &Path, allow_contained_parent: bool) -> Result<String, String> {
+pub(crate) fn normalize_mem_relative(
+    path: &Path,
+    allow_contained_parent: bool,
+) -> Result<String, String> {
     let raw = path.to_string_lossy();
     if raw.contains('\0') {
         return Err("NUL byte is disallowed in virtual path".to_owned());

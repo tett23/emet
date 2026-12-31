@@ -4,6 +4,7 @@
 
 mod comparisons;
 mod cycles;
+mod declared;
 mod deriving;
 mod deriving_via;
 mod floats;
@@ -11,6 +12,7 @@ mod joins;
 pub(crate) mod numbers;
 mod typeclassopedia;
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -42,6 +44,7 @@ use crate::syntax::{
 };
 use crate::type_table::{TypeId, TypeTable};
 use crate::vfs::{OsSourceProvider, SourceProvider};
+pub(crate) use declared::{DeclaredTy, DeclaredTypes};
 use floats::{LiteralRef, LiteralVar, LiteralVars};
 use joins::Known;
 use numbers::{NumberSites, PendingNumbers};
@@ -5705,6 +5708,8 @@ struct LowerCx<'a> {
     env: Option<&'a TypeEnv>,
     row_vars: BTreeSet<String>,
     kind_var_names: Option<&'a BTreeMap<String, Kind>>,
+    /// With this, the `data` types of packages have their [`declared_name`] (Emet ADR 0184).
+    declared: Option<declared::Scope<'a>>,
 }
 
 impl<'a> LowerCx<'a> {
@@ -5714,6 +5719,7 @@ impl<'a> LowerCx<'a> {
             env: None,
             row_vars: BTreeSet::new(),
             kind_var_names: None,
+            declared: None,
         }
     }
 
@@ -5723,6 +5729,7 @@ impl<'a> LowerCx<'a> {
             env: Some(env),
             row_vars: BTreeSet::new(),
             kind_var_names: None,
+            declared: None,
         }
     }
 
@@ -5734,6 +5741,27 @@ impl<'a> LowerCx<'a> {
             row_vars: row_kinded_vars(&spanned, env, &[], &BTreeSet::new()),
             ..Self::of_env(env)
         }
+    }
+
+    /// The synonym that `name` stands for.
+    fn synonym(&self, name: &str) -> Option<Cow<'a, SynonymInfo>> {
+        let syn = self.type_synonyms.get(name)?;
+        let body = self.declared.and_then(|scope| scope.synonym_body(name));
+        Some(body.map_or(Cow::Borrowed(syn), |body| {
+            Cow::Owned(SynonymInfo {
+                body,
+                ..syn.clone()
+            })
+        }))
+    }
+
+    /// The type constructor `con`, which the source writes as `name` with the qualifier
+    /// `quals`.
+    fn con(&self, quals: &[String], name: &str, con: &str) -> Ty {
+        let module = self
+            .declared
+            .and_then(|scope| scope.data_module(quals, name));
+        Ty::Con(module.map_or_else(|| con.to_owned(), |m| declared_name(con, &m.to_string())))
     }
 
     /// The kind of the type constructor `head`, when it is known.
@@ -5923,10 +5951,16 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             Box::new(lower_ty(&lhs.node, cx)),
             Box::new(lower_ty(&rhs.node, cx)),
         ),
-        TypeExpr::QualifiedCon(segs) => cx.env.map_or_else(
-            || names::builtin_type(segs).unwrap_or_else(|| Ty::Con(segs.join("."))),
-            |e| e.resolve_qualified_type(segs),
-        ),
+        TypeExpr::QualifiedCon(segs) => {
+            let lowered = cx.env.map_or_else(
+                || names::builtin_type(segs).unwrap_or_else(|| Ty::Con(segs.join("."))),
+                |e| e.resolve_qualified_type(segs),
+            );
+            match (&lowered, segs.split_last()) {
+                (Ty::Con(con), Some((name, quals))) => cx.con(quals, name, con),
+                _ => lowered,
+            }
+        }
         TypeExpr::Con(name) => match name.as_str() {
             "Nat" => Ty::Nat,
             "Int" => Ty::Int,
@@ -5936,7 +5970,7 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
             "Char" => Ty::Char,
             "String" => Ty::String,
             "Symbol" => Ty::Symbol,
-            _ => match cx.type_synonyms.get(name) {
+            _ => match cx.synonym(name) {
                 Some(syn) if syn.params.is_empty() => syn.body.clone(),
                 // A synonym without its arguments is a type operator (Emet ADR 0076).
                 Some(_) => Ty::SynApp {
@@ -5945,10 +5979,10 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                 },
                 None => match floats::builtin_type(name, cx.env) {
                     Some(width) => Ty::Floating(width),
-                    None => Ty::Con(cx.env.map_or_else(
-                        || name.clone(),
-                        |e| e.resolve_con_canonical(name).to_owned(),
-                    )),
+                    None => {
+                        let con = cx.env.map_or(&**name, |e| e.resolve_con_canonical(name));
+                        cx.con(&[], name, con)
+                    }
                 },
             },
         },
@@ -5968,6 +6002,7 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                 env: cx.env,
                 row_vars: cx.row_vars.clone(),
                 kind_var_names: cx.kind_var_names,
+                declared: cx.declared,
             };
             for b in binders {
                 if is_row(b) {
@@ -6029,14 +6064,20 @@ fn lower_ty(ty: &TypeExpr, cx: &LowerCx<'_>) -> Ty {
                 TypeExpr::Con(name) if name == "List" && args.len() == 1 => {
                     Ty::List(Box::new(args.remove(0)))
                 }
-                TypeExpr::Con(name) if name == "Maybe" && args.len() == 1 => {
+                TypeExpr::Con(name)
+                    if name == "Maybe"
+                        && args.len() == 1
+                        && cx
+                            .declared
+                            .is_none_or(|scope| scope.data_module(&[], name).is_none()) =>
+                {
                     Ty::Maybe(Box::new(args.remove(0)))
                 }
                 TypeExpr::Con(name) => {
-                    if let Some(syn) = cx.type_synonyms.get(name) {
-                        return apply_synonym(name, syn, args);
+                    if let Some(syn) = cx.synonym(name) {
+                        return apply_synonym(name, &syn, args);
                     }
-                    let mut acc = Ty::Con(name.clone());
+                    let mut acc = cx.con(&[], name, name);
                     for arg in args {
                         acc = Ty::App(Box::new(acc), Box::new(arg));
                     }
@@ -14226,6 +14267,8 @@ pub(crate) struct ProjectCheckOutput {
     pub(crate) resolved_class_sites: BTreeMap<String, ResolvedClassSites>,
     pub compiled_haskell: CompiledHaskellBundle,
     pub bag: DiagnosticBag,
+    /// The environment of each checked module.
+    envs: BTreeMap<ModuleId, TypeEnv>,
 }
 
 /// Resolves and checks all modules in an `emet.toml` project directory,
@@ -14358,6 +14401,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
             resolved_class_sites,
             compiled_haskell: CompiledHaskellBundle::default(),
             bag,
+            envs: BTreeMap::new(),
         };
     };
 
@@ -14435,6 +14479,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
                     resolved_class_sites,
                     compiled_haskell: CompiledHaskellBundle::default(),
                     bag,
+                    envs: BTreeMap::new(),
                 };
             }
         }
@@ -14448,6 +14493,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
             resolved_class_sites,
             compiled_haskell,
             bag,
+            envs: BTreeMap::new(),
         };
     }
     let haskell_types = Arc::new(HaskellTypes::new(&compiled_haskell));
@@ -14596,6 +14642,7 @@ pub(crate) fn check_project_modules_with_provider_overlay_host_options_profile_a
         resolved_class_sites,
         compiled_haskell,
         bag,
+        envs: mod_envs,
     }
 }
 
