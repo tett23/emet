@@ -1418,6 +1418,6 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0179: 比較の命令数の合否を一度だけ CI で確かめて issue に記録する](adr/0179-report-comparison-instruction-benchmark-failures.md)（`accepted`）
 - [ADR 0180: 構文解析の結果を入口の間で共有し、読み込んだプログラムから公開関数の一覧を返す](adr/0180-share-parsed-modules-between-entry-points.md)（`accepted-pending`）
 - [ADR 0183: 応答とステップの数を変えずに、評価器の命令数を減らす](adr/0183-reduce-evaluator-instructions-without-changing-steps.md)（`accepted-pending`）
-- [ADR 0185: `length` の戻り値を `Nat` にし、`String.toInt`、`String.all`、`String.any` を足す](adr/0185-return-nat-from-length-and-add-string-to-int.md)（`accepted-pending`）
-- [ADR 0186: `Rat` 型の底の負の冪を、値の作られ方によらず計算する](adr/0186-use-the-static-type-of-the-base-of-a-power.md)（`accepted-pending`）
-- [ADR 0187: 選ばれない枝と、一つのパターンの変数の二度書きを、型検査の誤りにする](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)（`accepted-pending`）
+- [ADR 0185: `length` の戻り値を `Nat` にし、`String.toInt`、`String.all`、`String.any` を足す](adr/0185-return-nat-from-length-and-add-string-to-int.md)（`accepted`）
+- [ADR 0186: `Rat` 型の底の負の冪を、値の作られ方によらず計算する](adr/0186-use-the-static-type-of-the-base-of-a-power.md)（`accepted`）
+- [ADR 0187: 選ばれない枝と、一つのパターンの変数の二度書きを、型検査の誤りにする](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)（`accepted`）

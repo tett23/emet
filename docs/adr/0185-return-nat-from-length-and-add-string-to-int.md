@@ -1,6 +1,6 @@
 # ADR 0185: `length` の戻り値を `Nat` にし、`String.toInt`、`String.all`、`String.any` を足す
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

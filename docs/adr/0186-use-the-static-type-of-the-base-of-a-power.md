@@ -1,6 +1,6 @@
 # ADR 0186: `Rat` 型の底の負の冪を、値の作られ方によらず計算する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 

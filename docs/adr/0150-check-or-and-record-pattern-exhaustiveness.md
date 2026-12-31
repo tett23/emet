@@ -1,6 +1,6 @@
 # ADR 0150: or パターンと、名前の無いレコードのパターンの網羅性を正しく調べる
 
-Status: accepted
+Status: superseded [{"part":"実装すること","by":["docs/adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md"],"kind":"replace","note":"選ばれない枝の E07100 を警告から誤りにする。判定は変えない"}]
 
 ## 文脈
 

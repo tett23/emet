@@ -1,6 +1,6 @@
 # ADR 0020: スコープ解決とパッケージ横断検査を備えたリンタの完全化
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"空の取り込み行の E07101 除外および重複・矛盾取り込み E03009 と E03010 を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0028-empty-import-syntax-and-semantics.md"],"kind":"supplement","note":"空の取り込み行の E07101 除外および重複・矛盾取り込み E03009 と E03010 を追加"},{"part":"不変条件","by":["docs/adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md"],"kind":"replace","note":"E07100 は警告でなく誤りになり、emet lint の終了コードは 1 になる。ほかの警告は変えない"}]
 
 ## 文脈
 

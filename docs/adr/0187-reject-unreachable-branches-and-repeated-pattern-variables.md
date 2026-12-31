@@ -1,6 +1,6 @@
 # ADR 0187: 選ばれない枝と、一つのパターンの変数の二度書きを、型検査の誤りにする
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
