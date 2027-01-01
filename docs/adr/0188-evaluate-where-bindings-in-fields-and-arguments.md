@@ -1,6 +1,6 @@
 # ADR 0188: `where` の 0 引数束縛を、フィールドと引数に置く前に評価する
 
-Status: proposed
+Status: accepted
 
 ## 文脈
 
