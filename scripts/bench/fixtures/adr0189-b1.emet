@@ -1,0 +1,16 @@
+step :: Int -> Int -> Int
+step acc i
+  | i % 3 == 0 = acc + k
+  | i % 3 == 1 = acc - d
+  | otherwise = acc + k - d
+  where {
+    k = 17 * 19 % 1009
+    d = k * 2 + 1
+  }
+
+loop :: Int -> Int -> Int
+loop 0 acc = acc
+loop i acc = loop (i - 1) (step acc i)
+
+pub main :: Int
+main = loop 3000000 0

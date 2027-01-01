@@ -1,0 +1,16 @@
+fib :: Int -> Int
+fib n = n < 2 ? n : fib (n - 1) + fib (n - 2)
+
+step :: Int -> Int -> Int
+step acc i
+  | i % 3 == 0 = acc + k
+  | i % 3 == 1 = acc + 1
+  | otherwise = acc + k * 2
+  where { k = fib 5 }
+
+loop :: Int -> Int -> Int
+loop 0 acc = acc
+loop i acc = loop (i - 1) (step acc i)
+
+pub main :: Int
+main = loop 3000000 0

@@ -1,6 +1,6 @@
 # ADR 0189: コンパイルしたコードでも、`where` の 0 引数束縛を使うときに一度だけ評価する
 
-Status: proposed
+Status: accepted-pending
 
 ## 文脈
 

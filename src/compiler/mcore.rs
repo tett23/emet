@@ -745,6 +745,8 @@ struct FnLowerScope {
     where_fns: BTreeMap<String, WhereFnInfo>,
     /// The variables in scope, which hide the functions of the same name.
     locals: BTreeSet<String>,
+    /// The 0-arity `where` bindings in `locals` that are evaluated when they are requested.
+    requested: BTreeSet<String>,
     var_types: BTreeMap<String, String>,
     var_type_exprs: BTreeMap<String, TypeExpr>,
     spec_type_map: BTreeMap<String, String>,
@@ -769,7 +771,18 @@ impl FnLowerScope {
         self.where_fns.remove(name);
         self.var_types.remove(name);
         self.var_type_exprs.remove(name);
+        self.requested.remove(name);
         self.locals.insert(name.to_owned());
+    }
+
+    /// A reference to the variable `name`.
+    fn local_ref(&self, name: &str) -> CoreExpr {
+        let var = CoreExpr::Var(name.to_owned());
+        if self.requested.contains(name) {
+            CoreExpr::Force(Box::new(var))
+        } else {
+            var
+        }
     }
 
     fn bind_pattern(&mut self, pat: &Pattern) {
@@ -1680,6 +1693,7 @@ fn lower_modules_with(
             qualified_aliases: inst.qualified_aliases,
             where_fns: BTreeMap::new(),
             locals: BTreeSet::new(),
+            requested: BTreeSet::new(),
             var_types: BTreeMap::new(),
             var_type_exprs: BTreeMap::new(),
             spec_type_map,
@@ -1752,6 +1766,7 @@ fn lower_modules_with(
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
                 locals: BTreeSet::new(),
+                requested: BTreeSet::new(),
                 var_types,
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
@@ -1789,6 +1804,7 @@ fn lower_modules_with(
                 qualified_aliases: pfn.qualified_aliases,
                 where_fns: BTreeMap::new(),
                 locals: BTreeSet::new(),
+                requested: BTreeSet::new(),
                 var_types,
                 var_type_exprs,
                 spec_type_map: BTreeMap::new(),
@@ -1848,6 +1864,7 @@ fn lower_modules_with(
         } else if ctx.keeps_lazy_thunks {
             lazy::force_demanded_values_in(&mut funcs);
         }
+        lazy::place_where_bindings(&mut funcs);
         Ok(Lowered::Package(Box::new(LoweredPackage {
             program: CoreProgram {
                 funcs,
@@ -2602,6 +2619,11 @@ fn lower_function(
     lowered
 }
 
+/// Whether the right-hand side is a lambda, whose evaluation does nothing.
+fn is_lambda_body(body: &EqBody) -> bool {
+    matches!(body, EqBody::Simple(e) if matches!(e.node, Expr::Lambda { .. }))
+}
+
 /// The source range of the right-hand side of an equation, which the tree
 /// evaluator's `E04102` points at (Emet ADR 0135).
 fn eq_body_range(body: &EqBody) -> Option<ByteRange> {
@@ -2656,6 +2678,9 @@ fn lower_function_body(
             if warity == 0 && weqs.len() == 1 {
                 thunk_names.insert(wname.clone());
                 fn_scope.bind(wname);
+                if !is_lambda_body(&weqs[0].body) {
+                    fn_scope.requested.insert(wname.clone());
+                }
             } else {
                 let lifted_name = format!("{name}__where_{wname}_{}", ctx.next_id);
                 ctx.next_id += 1;
@@ -2763,42 +2788,23 @@ fn lower_function_body(
     }
 
     let mut cyclic_where = lazy::cyclic_where_names(&where_thunks);
+    let requested = fn_scope.requested.clone();
     if !ctx.haskell_functions.is_empty() {
         cyclic_where.extend(lazy::deferred_where_names(&where_thunks, &body));
     }
-    let has_forward_or_mutual_where = where_thunks.len() >= 2
-        && where_thunks.iter().enumerate().any(|(i, (_, val))| {
-            where_thunks[i + 1..]
-                .iter()
-                .any(|(later_name, _)| expr_mentions_var(val, later_name))
-        });
     if !cyclic_where.is_empty() {
         // A binding that requests itself is a thunk whose references are
         // forced, so that a cycle is `E04102` (Emet ADR 0134). So is one that
         // an argument of Haskell mentions (Emet ADR 0142).
-        body = lazy::cyclic_where_letrec(where_thunks, &cyclic_where, &where_origins, body);
-    } else if has_forward_or_mutual_where {
-        let bindings = where_thunks
-            .into_iter()
-            .map(|(wname, wval)| CoreRecBinding {
-                name: wname,
-                cycle_mode: CycleMode::StrictCycleError,
-                value: wval,
-            })
-            .collect();
-        body = CoreExpr::LetRec {
-            bindings,
-            body: Box::new(body),
-        };
+        body = lazy::cyclic_where_letrec(
+            where_thunks,
+            &cyclic_where,
+            &requested,
+            &where_origins,
+            body,
+        );
     } else {
-        for (wname, wval) in where_thunks.into_iter().rev() {
-            body = CoreExpr::LetThunk {
-                name: wname,
-                cycle_mode: CycleMode::StrictCycleError,
-                value: Box::new(wval),
-                body: Box::new(body),
-            };
-        }
+        body = lazy::requested_where(where_thunks, &requested, &where_origins, body);
     }
 
     let purity = body.purity();
@@ -3795,7 +3801,7 @@ fn lower_expr(
                 return Ok(ctx.saturated(func, captures, arity, tail_pos));
             }
             if scope.locals.contains(v) {
-                return Ok(CoreExpr::Var(v.clone()));
+                return Ok(scope.local_ref(v));
             }
             let mut resolved = scope.global(v);
             if let Some(copy) = ctx
@@ -4863,7 +4869,7 @@ fn lower_app_chain(
 
             if scope.locals.contains(name) {
                 return Ok(CoreExpr::CallClosure {
-                    callee: Box::new(CoreExpr::Var(name.clone())),
+                    callee: Box::new(scope.local_ref(name)),
                     args,
                     is_tail: tail_pos,
                 });

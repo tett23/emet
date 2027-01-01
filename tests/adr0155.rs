@@ -881,7 +881,8 @@ fn adr0155_i7_other_programs_unchanged() {
         let _ = write!(dump, "# {name}\n{}\n", funcs.join("\n"));
     }
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/adr0155/unchanged.txt");
-    // The record comes from the version before ADR 0155. Write it only from there.
+    // The record comes from the version before ADR 0155. ADR 0189 wrote the functions with a
+    // 0-arity `where` binding again. Write it only for a change that is meant to alter it.
     if std::env::var_os("EMET_ADR0155_RECORD").is_some() {
         std::fs::create_dir_all(path.parent().expect("parent")).expect("create fixture dir");
         std::fs::write(&path, &dump).expect("write fixture");
