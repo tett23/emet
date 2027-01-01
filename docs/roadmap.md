@@ -36,6 +36,14 @@
 このコードを一つの関数にまとめる。mimoid の変更が要る。
 着手は言語の機能の実装が済んだ後とし、大きさの上限の値はその時の ADR で決める（[ADR 0170](adr/0170-record-the-size-of-shared-haskell-values.md)）。
 
+## `where` の束縛の評価で、mimoid の変更を待つもの
+
+コンパイルしたコードで `where` の 0 引数束縛を使うときに評価する決まりのうち、次の二つは mimoid の変更を待つ（[ADR 0189](adr/0189-evaluate-where-bindings-when-requested-in-compiled-code.md)）。
+mimoid の版を上げるときに、次の例を `tests/adr0189.rs` に足し、木構造の評価器、ネイティブの既定と `--no-opt`、wasm で確かめる。
+
+- `perform` を使う束縛を、最初に使う位置の handler の下で実行する。`n = perform Src.get 1` のとき、`1 + (x > 0 ? 7 : n) + (x > 0 ? 0 : n)` は `n` を使わないので、`resume` しない handler でも 8 になる。`handle (n + 1) with { Src.get a -> resume 50 }` の `n` は、内側の handler が受ける。
+- 条件を通して使わない引数に渡した束縛の失敗を、最適化で消さない。`n = div 1 0` のとき、`k 7 (1 > 0 ? n : 0)` は 0 除算で止まる。
+
 ## v2 で扱う事項（時期は未定）
 
 - **FFI（Foreign Function Interface、他言語関数インタフェース）への対応**：v1 では libc 非依存および OpenSSL 非依存の自己完結ランタイムを維持して一般 FFI を持たず、v2 で外部言語（C ABI 等）との相互運用を行う FFI 機構を導入する。

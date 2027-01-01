@@ -344,28 +344,3 @@ fn adr0189_i4_effectful_binding_in_an_untaken_branch_is_not_performed() {
         "7",
     );
 }
-
-/// The rows of ADR 0189 that the changes of mimoid named there make right.
-#[test]
-#[ignore = "waits for the changes of mimoid that ADR 0189 names"]
-fn adr0189_i4_effectful_binding_is_performed_at_the_first_use() {
-    assert_all(
-        "twice",
-        &without_resume("1 + (x > 0 ? 7 : n) + (x > 0 ? 0 : n)"),
-        "8",
-    );
-    let inner_handler = format!(
-        "{SRC}h :: Int -> <Src> Int
-h x = handle (n + 1) with {{ Src.get a -> resume 50 }}
-  where {{ n = perform Src.get 1 }}
-
-f :: Int -> Int
-f x = handle (1 + h x) with {{ Src.get a -> resume 5 }}
-
-pub main :: Int
-main = f 1
-"
-    );
-    assert_all("inner", &inner_handler, "52");
-    assert_all("choice", &requested("k 7 (1 > 0 ? n : 0)"), "E04103");
-}
