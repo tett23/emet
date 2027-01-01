@@ -10,6 +10,7 @@
 mod classes;
 mod comparison;
 mod integers;
+mod liveness;
 mod name;
 mod names;
 mod typeclassopedia;
@@ -919,6 +920,8 @@ fn guard_alive(guard: &std::sync::Weak<ForceGuard>) -> bool {
 #[derive(Debug)]
 struct ForceGuard {
     cell: ThunkUpdate,
+    /// The machine that evaluates the cell (Emet ADR 0190).
+    machine: u64,
 }
 
 impl Drop for ForceGuard {
@@ -982,7 +985,23 @@ enum ThunkStart {
     Done(RuntimeVal),
     /// The cell is being evaluated; the binding it belongs to, when known.
     Cycle(Option<CycleSite>),
+    /// A frame that evaluates the cell is left. It may be one that nothing can resume (Emet ADR
+    /// 0190).
+    Busy(BusyCell),
     Eval(ThunkEval),
+}
+
+/// A request for a cell that is marked as being evaluated.
+struct BusyRequest {
+    thunk: ResolvedThunk,
+    cell: BusyCell,
+    tail: bool,
+}
+
+/// A cell that is marked as being evaluated.
+struct BusyCell {
+    guard: std::sync::Weak<ForceGuard>,
+    site: Option<CycleSite>,
 }
 
 /// The binding of a cell found in a cycle: its name and the source range of
@@ -1020,7 +1039,8 @@ impl ResolvedThunk {
         )))
     }
 
-    fn start(&self) -> ThunkStart {
+    /// Requests the value for `machine`. A cell whose guard is `abandoned` starts again.
+    fn start(&self, machine: u64, abandoned: Option<&std::sync::Weak<ForceGuard>>) -> ThunkStart {
         /// Judges a request in the order of Emet ADR 0081 while holding the
         /// cell's lock. `eval` returns `None` for a spec that cannot be
         /// evaluated (a typeclass knot), which is a cycle.
@@ -1030,6 +1050,8 @@ impl ResolvedThunk {
         fn start_cell<P>(
             cell: &MemoCell<P>,
             update: ThunkUpdate,
+            machine: u64,
+            abandoned: Option<&std::sync::Weak<ForceGuard>>,
             eval: impl FnOnce(&P) -> Option<ThunkCode>,
             site: impl Fn(&P) -> Option<CycleSite>,
         ) -> ThunkStart {
@@ -1038,9 +1060,15 @@ impl ResolvedThunk {
             loop {
                 match &*state {
                     ThunkState::Done(val) => return ThunkStart::Done(val.clone()),
-                    ThunkState::Busy { owner, guard, spec } if guard_alive(guard) => {
+                    ThunkState::Busy { owner, guard, spec }
+                        if guard_alive(guard)
+                            && !abandoned.is_some_and(|known| known.ptr_eq(guard)) =>
+                    {
                         if *owner == me {
-                            return ThunkStart::Cycle(site(spec));
+                            return ThunkStart::Busy(BusyCell {
+                                guard: guard.clone(),
+                                site: site(spec),
+                            });
                         }
                         // Step 4: another thread owns the evaluation, so wait
                         // until it writes the value or drops its guard, then
@@ -1059,6 +1087,7 @@ impl ResolvedThunk {
                         };
                         let guard = Arc::new(ForceGuard {
                             cell: update.clone(),
+                            machine,
                         });
                         let weak = Arc::downgrade(&guard);
                         let previous =
@@ -1086,6 +1115,8 @@ impl ResolvedThunk {
             Self::Lazy(cell) => start_cell(
                 cell,
                 ThunkUpdate::Lazy(Arc::clone(cell)),
+                machine,
+                abandoned,
                 |spec| match spec {
                     LazySpec::Expr(lazy) => Some(ThunkCode {
                         body: ThunkBody::Expr {
@@ -1110,6 +1141,8 @@ impl ResolvedThunk {
             Self::Local { cell, defining } => start_cell(
                 cell,
                 ThunkUpdate::Local(Arc::clone(cell)),
+                machine,
+                abandoned,
                 |spec| {
                     Some(ThunkCode {
                         body: ThunkBody::Expr {
@@ -1244,19 +1277,6 @@ impl Env {
 
     fn local_frame(bindings: BTreeMap<String, LocalBinding>, parent: Env) -> Self {
         Self(Rc::new(EnvNode::LocalFrame { bindings, parent }))
-    }
-
-    /// The environment for the operands from `idx` of `len`. After the last one it is empty, so
-    /// that a frame does not keep a `resume` that nothing can use (Emet ADR 0081).
-    fn for_operands_from(&self, idx: usize, len: usize) -> Self {
-        thread_local! {
-            static EMPTY: Env = Env::scope(BTreeMap::new(), None);
-        }
-        if idx < len {
-            self.clone()
-        } else {
-            EMPTY.with(Clone::clone)
-        }
     }
 
     fn with_evidence(evidence: Rc<Evidence>, parent: Env) -> Self {
@@ -4533,6 +4553,9 @@ enum Control {
         env: Env,
         tail: bool,
     },
+    /// A request for a cell that is marked as being evaluated. It is judged when the frames of
+    /// the step are in place (Emet ADR 0190).
+    JudgeBusy(Box<BusyRequest>),
     Exit(i64),
 }
 
@@ -5701,6 +5724,8 @@ fn field_of(val: &RuntimeVal, field: &str) -> EvalRes<RuntimeVal> {
 }
 
 struct Machine<'a> {
+    /// Tells the machines of a run apart (Emet ADR 0190).
+    id: u64,
     /// Whether [`Machine::direct`] merges steps. The tests compare the runs that do not.
     #[cfg(test)]
     merges_steps: bool,
@@ -5721,6 +5746,13 @@ struct Machine<'a> {
     /// Memo cells of the top-level 0-arity bindings of this run, keyed by
     /// the address of their `FnDef` (Emet ADR 0134).
     cafs: Cafs,
+}
+
+fn next_machine_id() -> u64 {
+    thread_local! {
+        static NEXT: Cell<u64> = const { Cell::new(0) };
+    }
+    NEXT.replace(NEXT.get() + 1)
 }
 
 type Cafs = Rc<RefCell<BTreeMap<usize, ResolvedThunk>>>;
@@ -5863,6 +5895,7 @@ impl<'a> Machine<'a> {
             .enable_profiling
             .then(EvalProfilerState::start);
         Self {
+            id: next_machine_id(),
             program,
             config,
             effective_config,
@@ -5884,6 +5917,7 @@ impl<'a> Machine<'a> {
 
     fn new_sub(&self, host_handler: Option<&'a dyn HostEffectHandler>) -> Self {
         Self {
+            id: next_machine_id(),
             program: self.program,
             config: self.config,
             effective_config: self.effective_config.clone(),
@@ -6043,6 +6077,7 @@ impl<'a> Machine<'a> {
                     env,
                     tail,
                 } => self.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                Control::JudgeBusy(request) => self.judge_busy(*request)?,
                 Control::ApplyVal { val, tail } => match self.kont.pop() {
                     None => {
                         let out_val = runtime_to_value(&val, &self.order.meter)?;
@@ -6062,74 +6097,103 @@ impl<'a> Machine<'a> {
 
     fn force_or_continue(&mut self, val: RuntimeVal, tail: bool) -> EvalRes<Control> {
         if let RuntimeVal::Thunk(thunk) = &val {
-            match thunk.start() {
+            match thunk.start(self.id, None) {
                 ThunkStart::Done(v) => {
                     if let Some(ref mut p) = self.profiler {
                         p.on_thunk_memo_hit();
                     }
                     return self.force_or_continue(v, tail);
                 }
-                ThunkStart::Cycle(None) => {
-                    return Err(Self::err(
-                        "E04102",
-                        "cyclic evaluation detected in `where` or `lazy` thunk",
-                    ));
+                ThunkStart::Cycle(site) => return Err(Self::cycle(site)),
+                ThunkStart::Busy(cell) => {
+                    let thunk = thunk.clone();
+                    let request = BusyRequest { thunk, cell, tail };
+                    return Ok(Control::JudgeBusy(Box::new(request)));
                 }
-                // The binding and its right-hand side (Emet ADR 0135). The
-                // range is mapped to a line and column by the caller that
-                // knows the source; see `locate_eval_span`.
-                ThunkStart::Cycle(Some(site)) => {
-                    return Err(Box::new(Diagnostic::error(
-                        DiagnosticCode::from_static("E04102"),
-                        Span::new(EVAL_FILE, 1, 1, site.range),
-                        format!(
-                            "cyclic evaluation detected: `{}` is demanded while it is being evaluated",
-                            site.name
-                        ),
-                    )));
-                }
-                ThunkStart::Eval(ThunkEval {
-                    code:
-                        ThunkCode {
-                            trace_name,
-                            body,
-                            type_hint,
-                        },
-                    update,
-                    guard,
-                }) => {
-                    if let Some(ref mut p) = self.profiler {
-                        p.on_thunk_force_start(update.identity());
-                    }
-                    if self.config.record_trace
-                        && let Some(tname) = trace_name
-                    {
-                        self.stats.trace.push(tname.as_ref().to_owned());
-                    }
-                    let saved_hint_len = self.target_type_hints.len();
-                    if let Some(hint) = type_hint {
-                        self.target_type_hints.push(hint);
-                    }
-                    self.kont.push(Frame::ForceThunk {
-                        update,
-                        guard,
-                        saved_hint_len,
-                        tail,
-                    });
-                    return match body {
-                        ThunkBody::Expr { expr, env } => Ok(Control::Eval {
-                            expr,
-                            env,
-                            tail: true,
-                        }),
-                        ThunkBody::Caf(fn_def) => {
-                            self.invoke_fn_control(fn_def, None, Vec::new(), true)
-                        }
-                    };
-                }
+                ThunkStart::Eval(eval) => return self.evaluate_thunk(eval, tail),
             }
         }
         Ok(Control::ApplyVal { val, tail })
+    }
+
+    /// The diagnostic of a cycle, with the binding and its right-hand side (Emet ADR 0135). The
+    /// range is mapped to a line and column by the caller that knows the source; see
+    /// `locate_eval_span`.
+    fn cycle(site: Option<CycleSite>) -> Box<Diagnostic> {
+        let Some(site) = site else {
+            return Self::err(
+                "E04102",
+                "cyclic evaluation detected in `where` or `lazy` thunk",
+            );
+        };
+        Box::new(Diagnostic::error(
+            DiagnosticCode::from_static("E04102"),
+            Span::new(EVAL_FILE, 1, 1, site.range),
+            format!(
+                "cyclic evaluation detected: `{}` is demanded while it is being evaluated",
+                site.name
+            ),
+        ))
+    }
+
+    /// Starts the evaluation of `thunk` again when nothing that is left of the run can resume
+    /// the one that `cell` marks. Otherwise the request is a cycle (Emet ADR 0190).
+    fn judge_busy(&mut self, request: BusyRequest) -> EvalRes<Control> {
+        let BusyRequest { thunk, cell, tail } = request;
+        // The frames of another machine are out of sight.
+        let is_ours = cell
+            .guard
+            .upgrade()
+            .is_none_or(|guard| guard.machine == self.id);
+        if !is_ours || self.can_still_finish(&thunk, cell.guard.as_ptr())? {
+            return Err(Self::cycle(cell.site));
+        }
+        match thunk.start(self.id, Some(&cell.guard)) {
+            ThunkStart::Done(val) => self.force_or_continue(val, tail),
+            ThunkStart::Eval(eval) => self.evaluate_thunk(eval, tail),
+            ThunkStart::Cycle(site) | ThunkStart::Busy(BusyCell { site, .. }) => {
+                Err(Self::cycle(site))
+            }
+        }
+    }
+
+    fn evaluate_thunk(&mut self, eval: ThunkEval, tail: bool) -> EvalRes<Control> {
+        let ThunkEval {
+            code:
+                ThunkCode {
+                    trace_name,
+                    body,
+                    type_hint,
+                },
+            update,
+            guard,
+        } = eval;
+        if let Some(ref mut p) = self.profiler {
+            p.on_thunk_force_start(update.identity());
+        }
+        if self.config.record_trace
+            && let Some(tname) = trace_name
+        {
+            self.stats.trace.push(tname.as_ref().to_owned());
+        }
+        let saved_hint_len = self.target_type_hints.len();
+        if let Some(hint) = type_hint {
+            self.target_type_hints.push(hint);
+        }
+        self.kont.push(Frame::ForceThunk {
+            update,
+            guard,
+            saved_hint_len,
+            tail,
+        });
+        match body {
+            ThunkBody::Expr { expr, env } => Ok(Control::Eval {
+                expr,
+                env,
+                tail: true,
+            }),
+            ThunkBody::Caf(fn_def) => self.invoke_fn_control(fn_def, None, Vec::new(), true),
+        }
     }
 
     fn resolve_var_from_env_val(&mut self, val: RuntimeVal, tail: bool) -> EvalRes<Control> {
@@ -6565,12 +6629,11 @@ impl<'a> Machine<'a> {
         if let Some(control) =
             self.direct_elements(&elems, |elem| elem, &mut done, &mut idx, &env)?
         {
-            let rest_env = env.for_operands_from(idx, elems.len());
             let frame = Frame::MakeTuple {
                 done,
                 elems,
                 idx,
-                env: rest_env,
+                env,
             };
             self.kont.insert(base, frame);
             return Ok(control);
@@ -6593,12 +6656,11 @@ impl<'a> Machine<'a> {
         if let Some(control) =
             self.direct_elements(&elems, |elem| elem, &mut done, &mut idx, &env)?
         {
-            let rest_env = env.for_operands_from(idx, elems.len());
             let frame = Frame::MakeList {
                 done,
                 elems,
                 idx,
-                env: rest_env,
+                env,
             };
             self.kont.insert(base, frame);
             return Ok(control);
@@ -6897,14 +6959,13 @@ impl<'a> Machine<'a> {
             }
             EvalExpr::Record { name, fields } => {
                 if let Some((fname, fexpr)) = fields.first() {
-                    let rest_env = env.for_operands_from(1, fields.len());
                     self.kont.push(Frame::MakeRecord {
                         ctor_name: Rc::clone(name),
                         current_field: Rc::clone(fname),
                         done: Vec::with_capacity(fields.len()),
                         fields: Rc::clone(fields),
                         idx: 1,
-                        env: rest_env,
+                        env: env.clone(),
                     });
                     Ok(Control::Eval {
                         expr: fexpr.clone(),
@@ -6917,13 +6978,12 @@ impl<'a> Machine<'a> {
             }
             EvalExpr::AnonRecord { fields } => {
                 if let Some((fname, fexpr)) = fields.first() {
-                    let rest_env = env.for_operands_from(1, fields.len());
                     self.kont.push(Frame::MakeAnonRecord {
                         current_field: Rc::clone(fname),
                         done: Vec::with_capacity(fields.len()),
                         fields: Rc::clone(fields),
                         idx: 1,
-                        env: rest_env,
+                        env: env.clone(),
                     });
                     Ok(Control::Eval {
                         expr: fexpr.clone(),
@@ -7063,14 +7123,13 @@ impl<'a> Machine<'a> {
             },
             EvalExpr::Perform { effect, op, args } => {
                 if let Some(first) = args.first() {
-                    let rest_env = env.for_operands_from(1, args.len());
                     self.kont.push(Frame::PerformArgs {
                         effect: effect.clone(),
                         op: Rc::clone(op),
                         evaluated: Vec::with_capacity(args.len()),
                         args: Rc::clone(args),
                         idx: 1,
-                        env: rest_env,
+                        env: env.clone(),
                         tail,
                     });
                     Ok(Control::Eval {
@@ -8492,14 +8551,13 @@ impl<'a> Machine<'a> {
                 if let Some((next_field, next_expr)) = fields.get(idx) {
                     let next_field = Rc::clone(next_field);
                     let next_expr = next_expr.clone();
-                    let rest_env = env.for_operands_from(idx + 1, fields.len());
                     self.kont.push(Frame::MakeRecord {
                         ctor_name,
                         current_field: next_field,
                         done,
                         fields,
                         idx: idx + 1,
-                        env: rest_env,
+                        env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: next_expr,
@@ -8557,13 +8615,12 @@ impl<'a> Machine<'a> {
                 if let Some((next_field, next_expr)) = fields.get(idx) {
                     let next_field = Rc::clone(next_field);
                     let next_expr = next_expr.clone();
-                    let rest_env = env.for_operands_from(idx + 1, fields.len());
                     self.kont.push(Frame::MakeAnonRecord {
                         current_field: next_field,
                         done,
                         fields,
                         idx: idx + 1,
-                        env: rest_env,
+                        env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: next_expr,
@@ -8606,7 +8663,6 @@ impl<'a> Machine<'a> {
                 let base_fields: Vec<(String, RuntimeVal)> =
                     names.iter().cloned().zip(fields).collect();
                 if let Some((fname, is_upd, fexpr)) = ops.first() {
-                    let rest_env = env.for_operands_from(1, ops.len());
                     self.kont.push(Frame::RecordUpdateOp {
                         base_fields,
                         current_field: Rc::clone(fname),
@@ -8614,7 +8670,7 @@ impl<'a> Machine<'a> {
                         done: Vec::with_capacity(ops.len()),
                         ops: Rc::clone(&ops),
                         idx: 1,
-                        env: rest_env,
+                        env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: fexpr.clone(),
@@ -8652,7 +8708,6 @@ impl<'a> Machine<'a> {
                     let next_field = Rc::clone(next_field);
                     let next_upd = *next_upd;
                     let next_expr = next_expr.clone();
-                    let rest_env = env.for_operands_from(idx + 1, ops.len());
                     self.kont.push(Frame::RecordUpdateOp {
                         base_fields,
                         current_field: next_field,
@@ -8660,7 +8715,7 @@ impl<'a> Machine<'a> {
                         done,
                         ops,
                         idx: idx + 1,
-                        env: rest_env,
+                        env: env.clone(),
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: next_expr,
@@ -8888,14 +8943,13 @@ impl<'a> Machine<'a> {
                 evaluated.push(val);
                 if let Some(next_expr) = args.get(idx) {
                     let next_expr = next_expr.clone();
-                    let rest_env = env.for_operands_from(idx + 1, args.len());
                     self.kont.push(Frame::PerformArgs {
                         effect,
                         op,
                         evaluated,
                         args,
                         idx: idx + 1,
-                        env: rest_env,
+                        env: env.clone(),
                         tail: perf_tail,
                     });
                     Ok(StepResult::Next(Control::Eval {
@@ -9073,7 +9127,6 @@ impl<'a> Machine<'a> {
                 match next {
                     Direct::Val(val) => evaluated.push(val),
                     Direct::Stuck(control) => {
-                        let rest_env = env.for_operands_from(idx, args.len());
                         let frame = Frame::AppArg {
                             range,
                             callee,
@@ -9081,7 +9134,7 @@ impl<'a> Machine<'a> {
                             args,
                             idx,
                             prev_len,
-                            env: rest_env,
+                            env,
                             tail,
                         };
                         self.kont.insert(base, frame);
@@ -9544,6 +9597,10 @@ impl<'a> Machine<'a> {
                     env,
                     tail,
                 } => match self.step_match_case(scrutinee, branches, branch_idx, env, tail) {
+                    Ok(c) => c,
+                    Err(e) => break Err(e),
+                },
+                Control::JudgeBusy(request) => match self.judge_busy(*request) {
                     Ok(c) => c,
                     Err(e) => break Err(e),
                 },
@@ -20889,6 +20946,7 @@ impl<'a> Machine<'a> {
                     env,
                     tail,
                 } => self.step_match_case(scrutinee, branches, branch_idx, env, tail)?,
+                Control::JudgeBusy(request) => self.judge_busy(*request)?,
                 Control::ApplyVal { val, tail } => match self.kont.pop() {
                     None => break val,
                     Some(frame) => match self.step_frame(frame, val, tail)? {

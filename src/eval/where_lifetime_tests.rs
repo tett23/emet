@@ -286,15 +286,18 @@ fn adr0081_i6_owner_recorded() {
         ThunkState::Pending(_) | ThunkState::Done(_) => None,
     };
 
-    let ThunkStart::Eval(first) = thunk.start() else {
+    let ThunkStart::Eval(first) = thunk.start(0, None) else {
         panic!("expected the evaluation to start");
     };
     assert_eq!(busy_owner(cell), Some((me, true)));
-    assert!(matches!(thunk.start(), ThunkStart::Cycle(Some(_))));
+    assert!(matches!(
+        thunk.start(0, None),
+        ThunkStart::Busy(super::BusyCell { site: Some(_), .. })
+    ));
 
     drop(first);
     assert_eq!(busy_owner(cell), Some((me, false)));
-    let ThunkStart::Eval(second) = thunk.start() else {
+    let ThunkStart::Eval(second) = thunk.start(0, None) else {
         panic!("expected a released cell to start again");
     };
     assert_eq!(busy_owner(cell), Some((me, true)));
@@ -302,7 +305,7 @@ fn adr0081_i6_owner_recorded() {
     second.update.complete(RuntimeVal::Nat(BigNat::from_u64(8)));
     drop(second);
     assert!(matches!(
-        thunk.start(),
+        thunk.start(0, None),
         ThunkStart::Done(RuntimeVal::Nat(_))
     ));
 }
