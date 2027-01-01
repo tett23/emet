@@ -446,6 +446,28 @@ pub(super) struct ProgramComparison {
     range: Option<ByteRange>,
 }
 
+impl ProgramComparison {
+    /// Calls `visit` with each value that is left to compare (Emet ADR 0190).
+    pub(super) fn for_each_value(&self, visit: &mut impl FnMut(&RuntimeVal)) {
+        [&self.lhs, &self.rhs].into_iter().for_each(&mut *visit);
+        if let Some(Pair { lhs, rhs, plan: _ }) = &self.rest.current {
+            [lhs, rhs].into_iter().for_each(&mut *visit);
+        }
+        for (parts, _) in &self.rest.pending {
+            match parts {
+                Parts::Fields { lhs, rhs, next: _ } => {
+                    lhs.iter().chain(rhs.iter()).for_each(&mut *visit);
+                }
+                Parts::Lists(lhs, rhs) => {
+                    for cell in [lhs, rhs] {
+                        visit(&RuntimeVal::List(Rc::clone(cell)));
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl<'a> Machine<'a> {
     /// The calls of written methods from the builtins of this machine.
     fn methods(&self) -> Rc<Methods<'a>> {
@@ -851,6 +873,7 @@ impl<'a> Methods<'a> {
             order: ValueOrder::new(self.program, Rc::clone(meter)),
             _reentrant_guard: None,
             non_tail_depth: self.depth,
+            id: super::next_machine_id(),
             kont: vec![Frame::SubcallStop],
             target_type_hints: Vec::new(),
             exit_code: None,
