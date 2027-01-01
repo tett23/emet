@@ -700,7 +700,10 @@ GADT の構築子はカインドが多相なパラメータを分岐ごとに精
 `where` 内の 0 引数束縛、および明示的に `lazy` キーワードを付けた対象（遅延評価させたい引数、束縛、または式）は初回必要時に一度だけ評価してメモ化する call-by-need 評価とし、評価中の自己循環時は即座に停止エラーとする。
   束縛の名前を構築子のフィールド（リストリテラル、タプル、レコードとその更新を含む）か引数（関数、構築子、`perform` の引数）に書いたときも、束縛が必要になったと数え、値を置く前に左から右の順に評価する。`lazy n` と書いたときと、`lazy` と宣言した引数に渡すときは評価しない（[ADR 0188](adr/0188-evaluate-where-bindings-in-fields-and-arguments.md)）。
   メモ化セルは、評価を始めたスレッドと、評価中のフレームが持つ見張りへの弱参照を記録する。
-  見張りが生きているセルを同じスレッドがもう一度要求したときだけ `E04102` とし、ハンドラが評価中のフレームを捨てて見張りが解放されたセルは、次の要求で式を最初から評価する。
+  ハンドラが評価中のフレームを捨てて見張りが解放されたセルは、次の要求で式を最初から評価する。
+  見張りが生きているセルを同じスレッドがもう一度要求したときは、中断した評価を残りの計算が再開しうる場合だけ `E04102` とし、再開しえない場合は式を最初から評価する（[ADR 0190](adr/0190-judge-a-cycle-by-what-can-still-resume.md)）。
+  再開しうるかは、継続に積まれたフレーム、要求したセル、および値の求まったトップレベルの 0 引数束縛から、まだ評価していない式が使う変数だけをたどり、その見張りを持つフレームに届くかで決める。実行されない枝に書いた `resume` も、使う変数に数える。たどったフレームと値の数は、評価のステップに足す。
+  組み込み関数が利用者の関数を呼ぶときは、評価器の別の実行を作ることがある。別の実行が評価を始めたセルの要求は、たどらずに `E04102` とする。
   セルと見張りは `Arc` と `Mutex` で持つ。別のスレッドが評価中のセルの要求は待ちとし、待ちの連鎖が自分に戻るときは `E04102` とする手順を決めてあるが、評価器は今は一つのスレッドで動く（[ADR 0081](adr/0081-release-busy-thunks-dropped-by-handlers.md)）。
 等式、`case`、ガード、三項演算子、ならびに `&&` と `||` 右辺の末尾位置にある呼び出しは相互再帰を含めてフレームを増やさず実行する（[ADR 0040](adr/0040-frontend-formatter-eval-and-lsp-optimizations.md)、[ADR 0041](adr/0041-cek-eval-non-cloning-ir-and-env-cache.md)）。
 内部表現では、`Program` 構築時と `thaw_frozen_val` 時に公開 AST を共有不変 IR（`EvalExprRef`、`EvalExpr`、`EvalPattern`、事前グループ化 `EvalWhereTemplate`、および末尾再開分類済み `EvalHandlerOp`）へ変換して継続フレームをスライス添字カーソル化し、空束縛時の親環境再利用、`Rc<str>` キーの上限 `8` 変数 `SmallScope`（`9` 変数以上は `BTreeMap` へフォールバック）、`Program::cached_top_env`、ならびに `is_local` 静的スコープ判定で複製と割り当てを省く。
@@ -1373,7 +1376,7 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0077: 行のカインドと、行をパラメータに取る型](adr/0077-row-kind-and-row-parameterized-types.md)（`accepted`）
 - [ADR 0078: 宣言の先頭で量化するカインド多相](adr/0078-prenex-kind-polymorphism.md)（`accepted`）
 - [ADR 0079: 式のラムダ](adr/0079-lambda-expressions.md)（`accepted`）
-- [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`accepted`）
+- [ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める](adr/0081-release-busy-thunks-dropped-by-handlers.md)（`superseded`、評価中のセルの要求を循環とする条件を [ADR 0190](adr/0190-judge-a-cycle-by-what-can-still-resume.md) が置き換える）
 - [ADR 0082: テストの関数に捕捉された where の未評価の束縛と局所関数を凍結で失わない](adr/0082-freeze-unevaluated-where-bindings-in-test-closures.md)（`accepted`）
 - [ADR 0084: `tasty` および `falsify` 準拠と依存型、精製型、`Row` カインド統合型テスト基盤の拡充](adr/0084-tasty-falsify-dependent-pbt-and-test-framework.md)（`accepted`）
 - [ADR 0085: `containers` 平衡木化、`Array` / `Ix`、エフェクトベース可変配列、依存型コレクションの拡充](adr/0085-containers-arrays-and-effectful-mutable-collections.md)（`accepted`）
@@ -1428,3 +1431,4 @@ Haskell から取り込んだ関数か構築子を評価したテストは `E080
 - [ADR 0187: 選ばれない枝と、一つのパターンの変数の二度書きを、型検査の誤りにする](adr/0187-reject-unreachable-branches-and-repeated-pattern-variables.md)（`accepted`）
 - [ADR 0188: `where` の 0 引数束縛を、フィールドと引数に置く前に評価する](adr/0188-evaluate-where-bindings-in-fields-and-arguments.md)（`accepted`）
 - [ADR 0189: コンパイルしたコードでも、`where` の 0 引数束縛を使うときに一度だけ評価する](adr/0189-evaluate-where-bindings-when-requested-in-compiled-code.md)（`accepted-pending`）
+- [ADR 0190: 中断した束縛の要求を、この先で再開しうるかで循環と判定する](adr/0190-judge-a-cycle-by-what-can-still-resume.md)（`accepted`）

@@ -1,6 +1,6 @@
 # ADR 0081: ハンドラが捨てた評価中のサンクを未評価に戻し、スレッド間の要求の手順を決める
 
-Status: accepted
+Status: superseded [{"part":"「実装すること」の、結果を書く枠が生きている継続に残っていれば評価中とみなす条件と、継続を走査せず参照カウントで判定する文","by":["docs/adr/0190-judge-a-cycle-by-what-can-still-resume.md"],"kind":"replace"},{"part":"「実装すること」と「アルゴリズム」の 3 の、見張りが生きていて所有者が自分なら E04102 とする決まり","by":["docs/adr/0190-judge-a-cycle-by-what-can-still-resume.md"],"kind":"replace"},{"part":"「実装しないこと」の、継続が生きている間に節の本体から要求したら E04102 とする文","by":["docs/adr/0190-judge-a-cycle-by-what-can-still-resume.md"],"kind":"replace"},{"part":"不変条件の I2","by":["docs/adr/0190-judge-a-cycle-by-what-can-still-resume.md"],"kind":"replace"},{"part":"境界の表の、GeneralCont が継続を保持したまま本体から同じサンクを要求する行","by":["docs/adr/0190-judge-a-cycle-by-what-can-still-resume.md"],"kind":"replace"}]
 
 ## 文脈
 

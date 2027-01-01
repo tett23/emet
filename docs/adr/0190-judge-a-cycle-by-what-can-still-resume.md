@@ -1,6 +1,6 @@
 # ADR 0190: 中断した束縛の要求を、この先で再開しうるかで循環と判定する
 
-Status: accepted-pending
+Status: accepted
 
 ## 文脈
 
