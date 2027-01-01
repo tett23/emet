@@ -40,7 +40,7 @@ use crate::syntax::{
 };
 use crate::typesys::{
     Scheme, Ty, TypeCheckArtifacts, check_module_with_host_and_allowed_profiled,
-    format_scheme_for_hover, format_ty_for_hover,
+    format_scheme_for_hover, format_ty_for_hover, std_constructor_type,
 };
 use crate::vfs::{
     MemorySourceProvider, OsSourceProvider, SourceProvider, has_windows_drive_prefix,
@@ -2692,21 +2692,7 @@ fn compute_completions(
     // 2. Qualified `Mod::partial` completion
     if let Some((mod_qual, partial)) = split_qualified_completion_prefix(line_prefix) {
         let segs: Vec<String> = mod_qual.split("::").map(str::to_owned).collect();
-        if let Some(std_exp) = ExportedModuleSymbols::from_std_module(&segs) {
-            add_exported_completions(&std_exp, partial, &mut push_item);
-            let sub = if segs.first().is_some_and(|s| s == "std") {
-                &segs[1..]
-            } else {
-                segs.as_slice()
-            };
-            let joined = sub.join(".");
-            let norm = normalize_module_name(&joined);
-            for sig in module_exports(norm) {
-                if sig.name.starts_with(partial) {
-                    push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
-                }
-            }
-        }
+        add_std_module_completions(doc, &segs, partial, &mut push_item);
         for imp in &doc.scope.imports {
             if imp.is_empty {
                 continue;
@@ -2714,11 +2700,8 @@ fn compute_completions(
             let mod_matches = imp.display_name().eq_ignore_ascii_case(mod_qual)
                 || matches!(&imp.target, ImportTarget::ModulePath(s) if s.join("::") == mod_qual || s.last().is_some_and(|l| l.eq_ignore_ascii_case(mod_qual)));
             if mod_matches && let Some(ref target_id) = imp.resolved_module {
-                if target_id.package == PackageOrigin::Std
-                    && let Some(std_exp) =
-                        ExportedModuleSymbols::from_std_module(&target_id.segments)
-                {
-                    add_exported_completions(&std_exp, partial, &mut push_item);
+                if target_id.package == PackageOrigin::Std {
+                    add_std_module_completions(doc, &target_id.segments, partial, &mut push_item);
                 } else if let Some(snap) = ws
                     && let Some(exp) = snap.exports.get(target_id)
                 {
@@ -2738,20 +2721,20 @@ fn compute_completions(
                 .next()
                 .unwrap_or(lhs_word);
             let module = normalize_module_name(module.strip_prefix("std::").unwrap_or(module));
-            if matches!(
-                module,
-                "ByteString" | "ByteString.Char8" | "Text" | "Text.Encoding"
-            ) {
-                for sig in module_exports(module) {
-                    if sig.name.starts_with(partial) {
-                        push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
-                    }
-                }
-            }
+            let mut effect_ops = BTreeSet::new();
             for spec in BUILTIN_HOST_OPS.iter().chain(BUILTIN_TEST_OPS.iter()) {
                 if spec.effect == lhs_word && spec.op.starts_with(partial) {
+                    effect_ops.insert(spec.op);
                     push_item(spec.op.to_owned(), 2, Some(format_builtin_op_sig(spec)));
                 }
+            }
+            if !names_user_import(doc, module) {
+                // `File.readText` is an operation and a function: offer the name once.
+                add_std_value_completions(doc, module, partial, &mut |label, kind, detail| {
+                    if !effect_ops.contains(label.as_str()) {
+                        push_item(label, kind, detail);
+                    }
+                });
             }
             for decl in &doc.prefix.recovered.decls {
                 if let Decl::Effect { name, ops, .. } = &decl.node
@@ -2925,6 +2908,73 @@ fn compute_completions(
     }
 
     items
+}
+
+/// Whether a module that is not of the standard library is imported under the name `qualifier`.
+fn names_user_import(doc: &DocumentState, qualifier: &str) -> bool {
+    doc.scope.imports.iter().any(|imp| {
+        !imp.is_empty
+            && imp.display_name().eq_ignore_ascii_case(qualifier)
+            && imp
+                .resolved_module
+                .as_ref()
+                .is_none_or(|m| m.package != PackageOrigin::Std)
+    })
+}
+
+/// Offers the public names of the standard module `segs`, which may start with `std`.
+fn add_std_module_completions(
+    doc: &DocumentState,
+    segs: &[String],
+    partial: &str,
+    push_item: &mut impl FnMut(String, u64, Option<String>),
+) {
+    let Some(mut exports) = ExportedModuleSymbols::from_std_module(segs) else {
+        return;
+    };
+    let joined = segs
+        .strip_prefix(&["std".to_owned()])
+        .unwrap_or(segs)
+        .join(".");
+    add_std_value_completions(doc, normalize_module_name(&joined), partial, push_item);
+    exports.values.clear();
+    exports.constructors.clear();
+    add_exported_completions(&exports, partial, push_item);
+}
+
+/// Offers, with their types, the functions of the standard module `module` and those of its
+/// constructors that the document can use. The functions need no import.
+fn add_std_value_completions(
+    doc: &DocumentState,
+    module: &str,
+    partial: &str,
+    push_item: &mut impl FnMut(String, u64, Option<String>),
+) {
+    let segs: Vec<String> = module.split('.').map(str::to_owned).collect();
+    let Some(exports) = ExportedModuleSymbols::from_std_module(&segs) else {
+        return;
+    };
+    for sig in module_exports(module) {
+        if sig.name.starts_with(partial) {
+            push_item(sig.name.to_owned(), 3, Some(sig.signature.to_owned()));
+        }
+    }
+    let is_imported = doc.scope.imports.iter().any(|imp| {
+        !imp.is_empty
+            && imp.resolved_module.as_ref().is_some_and(|m| {
+                m.package == PackageOrigin::Std
+                    && normalize_module_name(&m.segments.join(".")) == module
+            })
+    });
+    for ctor in exports
+        .constructors
+        .iter()
+        .filter(|c| c.starts_with(partial))
+    {
+        if let Some(ty) = std_constructor_type(module, ctor, is_imported) {
+            push_item(ctor.clone(), 20, Some(format_ty_for_hover(&ty)));
+        }
+    }
 }
 
 fn add_exported_completions(
@@ -3736,6 +3786,19 @@ fn resolve_symbol_at(
                     },
                 ));
             }
+            // The scope has the functions of the modules that are not imported, and not their
+            // constructors, such as `Maybe.Just`.
+            ScopeTarget::Unresolved(_, name)
+                if name.ends_with(ident) && std_constructor_hover(name).is_some() =>
+            {
+                return Some((
+                    tok.span,
+                    ResolvedTarget::Builtin {
+                        namespace: Namespace::Constructor,
+                        name: name.clone(),
+                    },
+                ));
+            }
             ScopeTarget::Unresolved(ns, name) => {
                 return Some((
                     tok.span,
@@ -4393,6 +4456,13 @@ fn collect_std_hover(mod_id: &ModuleId, name: &str, hover_lines: &mut Vec<String
             return;
         }
     }
+    if ExportedModuleSymbols::from_std_module(&mod_id.segments)
+        .is_some_and(|exports| exports.constructors.contains(name))
+        && let Some(ty) = std_constructor_type(norm, name, true)
+    {
+        hover_lines.push(format!("`{norm}.{name} :: {}`", format_ty_for_hover(&ty)));
+        return;
+    }
     let segs: Vec<String> = mod_id
         .segments
         .iter()
@@ -4404,6 +4474,23 @@ fn collect_std_hover(mod_id: &ModuleId, name: &str, hover_lines: &mut Vec<String
     } else if hover_lines.is_empty() {
         hover_lines.push(format!("`{mod_id}::{name}`"));
     }
+}
+
+/// The hover of a qualified constructor, such as `Maybe.Just`, that needs no import.
+fn std_constructor_hover(qualified: &str) -> Option<String> {
+    let segs: Vec<String> = qualified.split('.').map(str::to_owned).collect();
+    let (name, module) = segs.split_last()?;
+    let exports = ExportedModuleSymbols::from_std_module(module)?;
+    if !exports.constructors.contains(name) {
+        return None;
+    }
+    let joined = module
+        .strip_prefix(&["std".to_owned()])
+        .unwrap_or(module)
+        .join(".");
+    let norm = normalize_module_name(&joined);
+    let ty = std_constructor_type(norm, name, false)?;
+    Some(format!("`{norm}.{name} :: {}`", format_ty_for_hover(&ty)))
 }
 
 fn collect_builtin_hover(name: &str, hover_lines: &mut Vec<String>) {
@@ -4427,6 +4514,15 @@ fn collect_builtin_hover(name: &str, hover_lines: &mut Vec<String>) {
             hover_lines.push(format!("`effect {}`", spec.effect));
             return;
         }
+    }
+    let segs: Vec<String> = name.split('.').map(str::to_owned).collect();
+    if let Some(sig) = lookup_qualified_segs(&segs) {
+        hover_lines.push(format!("`{} :: {}`", sig.canonical, sig.signature));
+        return;
+    }
+    if let Some(line) = std_constructor_hover(name) {
+        hover_lines.push(line);
+        return;
     }
     if matches!(
         name,
