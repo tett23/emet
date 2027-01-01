@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -163,12 +164,17 @@ const TIME_LIMIT: Duration = Duration::from_secs(60);
 
 /// Runs a program that prints little, and stops it after `limit`.
 fn output_within(command: &mut Command, limit: Duration) -> Result<Output, String> {
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run the program");
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let start = Instant::now();
+    // Linux refuses to run a file while another test forks with it open for writing.
+    let mut child = loop {
+        match command.spawn() {
+            Err(e) if e.kind() == ErrorKind::ExecutableFileBusy && start.elapsed() < limit => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            child => break child.expect("run the program"),
+        }
+    };
     while child.try_wait().expect("wait for the program").is_none() {
         if start.elapsed() > limit {
             let _ = child.kill();

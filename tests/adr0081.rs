@@ -155,3 +155,38 @@ main = (handle y with {{
     );
     assert_eq!(eval_main(&src), Ok(int(1)));
 }
+
+/// A clause can request the suspended binding in the last operand of a call, a tuple, a list
+/// or a record, because nothing can use `resume` after it.
+#[test]
+fn adr0081_i1_i3_clause_requests_in_the_last_operand() {
+    for operand in [
+        "sel (x > 0 ? n : resume 2)",
+        "second (1, x > 0 ? n : resume 2)",
+        "total [0, x > 0 ? n : resume 2]",
+        "(Box { v = x > 0 ? n : resume 2 }).v",
+        "{ w = 0, v = x > 0 ? n : resume 2 }.v",
+    ] {
+        let src = format!(
+            "
+effect Src {{
+  get :: Int -> Int
+}}
+data Box = Box {{ v :: Int }}
+sel :: Int -> Int
+sel a = a
+second :: (Int, Int) -> Int
+second (_, b) = b
+total :: List Int -> Int
+total [] = 0
+total (x : xs) = x + total xs
+g :: Int -> <Src> Int
+g x = handle (n + 1) with {{ Src.get a -> {operand} }}
+  where {{ n = perform Src.get 1 }}
+pub main :: Int
+main = handle g 1 with {{ Src.get a -> resume 55 }}
+"
+        );
+        assert_eq!(eval_main(&src), Ok(int(55)), "{operand}");
+    }
+}
