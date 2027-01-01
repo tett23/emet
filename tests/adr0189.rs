@@ -344,3 +344,25 @@ fn adr0189_i4_effectful_binding_in_an_untaken_branch_is_not_performed() {
         "7",
     );
 }
+
+#[test]
+fn adr0189_i1_function_captures_a_later_binding() {
+    let src = "\
+f :: Int -> Int
+f x = a + h 2
+  where {
+    a = h 1
+    h :: Int -> Int
+    h k = k > 9 ? unused : g k
+    g :: Int -> Int
+    g k = k + y
+    y = 40 + b
+    b = 2
+    unused = div 1 0
+  }
+
+pub main :: Int
+main = f 1
+";
+    assert_all("later", src, "87");
+}

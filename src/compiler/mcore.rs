@@ -2624,6 +2624,30 @@ fn is_lambda_body(body: &EqBody) -> bool {
     matches!(body, EqBody::Simple(e) if matches!(e.node, Expr::Lambda { .. }))
 }
 
+/// The free variables of the local functions, with those of the local functions that they
+/// call: a call passes what the callee captures.
+fn with_free_vars_of_callees(
+    mut free_vars: BTreeMap<String, BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<String>> {
+    loop {
+        let added: Vec<(String, BTreeSet<String>)> = free_vars
+            .iter()
+            .filter_map(|(name, vars)| {
+                let of_callees = vars.iter().filter_map(|v| free_vars.get(v)).flatten();
+                let new: BTreeSet<String> =
+                    of_callees.filter(|v| !vars.contains(*v)).cloned().collect();
+                (!new.is_empty()).then(|| (name.clone(), new))
+            })
+            .collect();
+        if added.is_empty() {
+            return free_vars;
+        }
+        for (name, new) in added {
+            free_vars.entry(name).or_default().extend(new);
+        }
+    }
+}
+
 /// The source range of the right-hand side of an equation, which the tree
 /// evaluator's `E04102` points at (Emet ADR 0135).
 fn eq_body_range(body: &EqBody) -> Option<ByteRange> {
@@ -2669,25 +2693,39 @@ fn lower_function_body(
         }
 
         // First pass: register local thunks and lifted local function signatures.
+        // The thunks come first, because a function can capture a later binding.
         let mut pending_local_fns: Vec<(String, Vec<FunEq>, Vec<String>)> = Vec::new();
+        for wname in &local_order {
+            if let Some([weq]) = local_eqs.get(wname).map(Vec::as_slice)
+                && weq.params.is_empty()
+            {
+                thunk_names.insert(wname.clone());
+                fn_scope.bind(wname);
+                if !is_lambda_body(&weq.body) {
+                    fn_scope.requested.insert(wname.clone());
+                }
+            }
+        }
+        let captured =
+            |v: &String| thunk_names.contains(v) || parent_scope.var_types.contains_key(v);
+        let free_vars = local_eqs
+            .iter()
+            .filter(|(wname, _)| !thunk_names.contains(*wname))
+            .map(|(wname, weqs)| (wname.clone(), collect_free_vars_fun_eqs(weqs)))
+            .collect();
+        let free_vars = with_free_vars_of_callees(free_vars);
         for wname in &local_order {
             let Some(weqs) = local_eqs.get(wname) else {
                 continue;
             };
             let warity = weqs.first().map_or(0, |e| e.params.len());
-            if warity == 0 && weqs.len() == 1 {
-                thunk_names.insert(wname.clone());
-                fn_scope.bind(wname);
-                if !is_lambda_body(&weqs[0].body) {
-                    fn_scope.requested.insert(wname.clone());
-                }
-            } else {
+            if let Some(fv) = free_vars.get(wname) {
                 let lifted_name = format!("{name}__where_{wname}_{}", ctx.next_id);
                 ctx.next_id += 1;
-                let fv = collect_free_vars_fun_eqs(weqs);
                 let captures: Vec<String> = fv
-                    .into_iter()
-                    .filter(|v| thunk_names.contains(v) || parent_scope.var_types.contains_key(v))
+                    .iter()
+                    .filter(|v| captured(v))
+                    .cloned()
                     .chain(parent_scope.dicts.iter().map(|dict| dict.var.clone()))
                     .collect();
                 ctx.fn_arities
