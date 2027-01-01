@@ -1246,6 +1246,19 @@ impl Env {
         Self(Rc::new(EnvNode::LocalFrame { bindings, parent }))
     }
 
+    /// The environment for the operands from `idx` of `len`. After the last one it is empty, so
+    /// that a frame does not keep a `resume` that nothing can use (Emet ADR 0081).
+    fn for_operands_from(&self, idx: usize, len: usize) -> Self {
+        thread_local! {
+            static EMPTY: Env = Env::scope(BTreeMap::new(), None);
+        }
+        if idx < len {
+            self.clone()
+        } else {
+            EMPTY.with(Clone::clone)
+        }
+    }
+
     fn with_evidence(evidence: Rc<Evidence>, parent: Env) -> Self {
         Self(Rc::new(EnvNode::Evidence { evidence, parent }))
     }
@@ -6552,11 +6565,12 @@ impl<'a> Machine<'a> {
         if let Some(control) =
             self.direct_elements(&elems, |elem| elem, &mut done, &mut idx, &env)?
         {
+            let rest_env = env.for_operands_from(idx, elems.len());
             let frame = Frame::MakeTuple {
                 done,
                 elems,
                 idx,
-                env,
+                env: rest_env,
             };
             self.kont.insert(base, frame);
             return Ok(control);
@@ -6579,11 +6593,12 @@ impl<'a> Machine<'a> {
         if let Some(control) =
             self.direct_elements(&elems, |elem| elem, &mut done, &mut idx, &env)?
         {
+            let rest_env = env.for_operands_from(idx, elems.len());
             let frame = Frame::MakeList {
                 done,
                 elems,
                 idx,
-                env,
+                env: rest_env,
             };
             self.kont.insert(base, frame);
             return Ok(control);
@@ -6882,13 +6897,14 @@ impl<'a> Machine<'a> {
             }
             EvalExpr::Record { name, fields } => {
                 if let Some((fname, fexpr)) = fields.first() {
+                    let rest_env = env.for_operands_from(1, fields.len());
                     self.kont.push(Frame::MakeRecord {
                         ctor_name: Rc::clone(name),
                         current_field: Rc::clone(fname),
                         done: Vec::with_capacity(fields.len()),
                         fields: Rc::clone(fields),
                         idx: 1,
-                        env: env.clone(),
+                        env: rest_env,
                     });
                     Ok(Control::Eval {
                         expr: fexpr.clone(),
@@ -6901,12 +6917,13 @@ impl<'a> Machine<'a> {
             }
             EvalExpr::AnonRecord { fields } => {
                 if let Some((fname, fexpr)) = fields.first() {
+                    let rest_env = env.for_operands_from(1, fields.len());
                     self.kont.push(Frame::MakeAnonRecord {
                         current_field: Rc::clone(fname),
                         done: Vec::with_capacity(fields.len()),
                         fields: Rc::clone(fields),
                         idx: 1,
-                        env: env.clone(),
+                        env: rest_env,
                     });
                     Ok(Control::Eval {
                         expr: fexpr.clone(),
@@ -7046,13 +7063,14 @@ impl<'a> Machine<'a> {
             },
             EvalExpr::Perform { effect, op, args } => {
                 if let Some(first) = args.first() {
+                    let rest_env = env.for_operands_from(1, args.len());
                     self.kont.push(Frame::PerformArgs {
                         effect: effect.clone(),
                         op: Rc::clone(op),
                         evaluated: Vec::with_capacity(args.len()),
                         args: Rc::clone(args),
                         idx: 1,
-                        env: env.clone(),
+                        env: rest_env,
                         tail,
                     });
                     Ok(Control::Eval {
@@ -8474,13 +8492,14 @@ impl<'a> Machine<'a> {
                 if let Some((next_field, next_expr)) = fields.get(idx) {
                     let next_field = Rc::clone(next_field);
                     let next_expr = next_expr.clone();
+                    let rest_env = env.for_operands_from(idx + 1, fields.len());
                     self.kont.push(Frame::MakeRecord {
                         ctor_name,
                         current_field: next_field,
                         done,
                         fields,
                         idx: idx + 1,
-                        env: env.clone(),
+                        env: rest_env,
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: next_expr,
@@ -8538,12 +8557,13 @@ impl<'a> Machine<'a> {
                 if let Some((next_field, next_expr)) = fields.get(idx) {
                     let next_field = Rc::clone(next_field);
                     let next_expr = next_expr.clone();
+                    let rest_env = env.for_operands_from(idx + 1, fields.len());
                     self.kont.push(Frame::MakeAnonRecord {
                         current_field: next_field,
                         done,
                         fields,
                         idx: idx + 1,
-                        env: env.clone(),
+                        env: rest_env,
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: next_expr,
@@ -8586,6 +8606,7 @@ impl<'a> Machine<'a> {
                 let base_fields: Vec<(String, RuntimeVal)> =
                     names.iter().cloned().zip(fields).collect();
                 if let Some((fname, is_upd, fexpr)) = ops.first() {
+                    let rest_env = env.for_operands_from(1, ops.len());
                     self.kont.push(Frame::RecordUpdateOp {
                         base_fields,
                         current_field: Rc::clone(fname),
@@ -8593,7 +8614,7 @@ impl<'a> Machine<'a> {
                         done: Vec::with_capacity(ops.len()),
                         ops: Rc::clone(&ops),
                         idx: 1,
-                        env: env.clone(),
+                        env: rest_env,
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: fexpr.clone(),
@@ -8631,6 +8652,7 @@ impl<'a> Machine<'a> {
                     let next_field = Rc::clone(next_field);
                     let next_upd = *next_upd;
                     let next_expr = next_expr.clone();
+                    let rest_env = env.for_operands_from(idx + 1, ops.len());
                     self.kont.push(Frame::RecordUpdateOp {
                         base_fields,
                         current_field: next_field,
@@ -8638,7 +8660,7 @@ impl<'a> Machine<'a> {
                         done,
                         ops,
                         idx: idx + 1,
-                        env: env.clone(),
+                        env: rest_env,
                     });
                     Ok(StepResult::Next(Control::Eval {
                         expr: next_expr,
@@ -8866,13 +8888,14 @@ impl<'a> Machine<'a> {
                 evaluated.push(val);
                 if let Some(next_expr) = args.get(idx) {
                     let next_expr = next_expr.clone();
+                    let rest_env = env.for_operands_from(idx + 1, args.len());
                     self.kont.push(Frame::PerformArgs {
                         effect,
                         op,
                         evaluated,
                         args,
                         idx: idx + 1,
-                        env: env.clone(),
+                        env: rest_env,
                         tail: perf_tail,
                     });
                     Ok(StepResult::Next(Control::Eval {
@@ -9050,6 +9073,7 @@ impl<'a> Machine<'a> {
                 match next {
                     Direct::Val(val) => evaluated.push(val),
                     Direct::Stuck(control) => {
+                        let rest_env = env.for_operands_from(idx, args.len());
                         let frame = Frame::AppArg {
                             range,
                             callee,
@@ -9057,7 +9081,7 @@ impl<'a> Machine<'a> {
                             args,
                             idx,
                             prev_len,
-                            env,
+                            env: rest_env,
                             tail,
                         };
                         self.kont.insert(base, frame);
