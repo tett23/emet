@@ -98,3 +98,40 @@ deep x = x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+(x+x)))))
         steps_agree(src);
     }
 }
+
+#[test]
+fn adr0188_i3_bindings_in_fields_and_arguments_count_the_same_steps() {
+    for src in [
+        "
+data Box = Box Int Int
+data Rec = Rec { f :: Int, g :: Int }
+main :: (List Int, (Int, Int), Box, Rec, Int)
+main = ([n, n], (n, m), Box m n, Rec { f = n, g = m }, k n m)
+  where {
+    n = 1 + 2
+    m = n * 2
+  }
+k :: Int -> Int -> Int
+k a b = a
+",
+        // A binding that is not read after it is stored fails.
+        "
+main :: Int
+main = hd [7, n]
+  where { n = div 1 0 }
+hd :: List Int -> Int
+hd [] = 0
+hd (x : r) = x
+",
+        // An explicit `lazy` is not evaluated.
+        "
+main :: Int
+main = k 7 (lazy n)
+  where { n = div 1 0 }
+k :: Int -> Int -> Int
+k a b = a
+",
+    ] {
+        steps_agree(src);
+    }
+}

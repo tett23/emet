@@ -1,6 +1,6 @@
 # ADR 0134: 明示した `lazy` のサンクを、置いた場所で保ち、全バックエンドの結果をそろえる
 
-Status: accepted
+Status: superseded [{"part":"不変条件の I1 のうち、フィールドか引数に書いた `where` の 0 引数束縛の評価の時点","by":["docs/adr/0188-evaluate-where-bindings-in-fields-and-arguments.md"],"kind":"replace"}]
 
 ## 文脈
 

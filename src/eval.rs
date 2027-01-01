@@ -6528,7 +6528,10 @@ impl<'a> Machine<'a> {
             match self.direct(expr_of(elem), env, 0)? {
                 Direct::Val(val) => {
                     self.tick()?;
-                    done.push(val);
+                    match bound_value(val) {
+                        Ok(val) => done.push(val),
+                        Err(thunk) => return self.force_or_continue(thunk, false).map(Some),
+                    }
                 }
                 Direct::Stuck(control) => return Ok(Some(control)),
             }
@@ -8207,6 +8210,17 @@ impl<'a> Machine<'a> {
     }
 
     fn step_frame(&mut self, frame: Frame, val: RuntimeVal, tail: bool) -> EvalRes<StepResult> {
+        let val = if stores_value(&frame) {
+            match bound_value(val) {
+                Ok(val) => val,
+                Err(thunk) => {
+                    self.kont.push(frame);
+                    return Ok(StepResult::Next(self.force_or_continue(thunk, false)?));
+                }
+            }
+        } else {
+            val
+        };
         match frame {
             Frame::ForceTopResult => {
                 let forced =
@@ -9023,11 +9037,18 @@ impl<'a> Machine<'a> {
                 evaluated.push(RuntimeVal::Thunk(thunk));
             } else {
                 let base = self.kont.len();
-                match self.direct(&arg_expr, &env, 0)? {
+                let next = match self.direct(&arg_expr, &env, 0)? {
                     Direct::Val(val) => {
                         self.tick()?;
-                        evaluated.push(val);
+                        match bound_value(val) {
+                            Ok(val) => Direct::Val(val),
+                            Err(thunk) => Direct::Stuck(self.force_or_continue(thunk, false)?),
+                        }
                     }
+                    stuck => stuck,
+                };
+                match next {
+                    Direct::Val(val) => evaluated.push(val),
                     Direct::Stuck(control) => {
                         let frame = Frame::AppArg {
                             range,
@@ -18088,6 +18109,32 @@ fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
 /// head and tail of `:` are constructor fields (Emet ADR 0134).
 fn keeps_lazy_operand(op: BinOp, val: &RuntimeVal) -> bool {
     matches!(op, BinOp::Cons) && matches!(val, RuntimeVal::Thunk(ResolvedThunk::Lazy(_)))
+}
+
+/// Whether `frame` puts the value that it receives in a field or an argument.
+fn stores_value(frame: &Frame) -> bool {
+    matches!(
+        frame,
+        Frame::AppArg { .. }
+            | Frame::MakeTuple { .. }
+            | Frame::MakeList { .. }
+            | Frame::MakeRecord { .. }
+            | Frame::MakeAnonRecord { .. }
+            | Frame::RecordUpdateOp { .. }
+            | Frame::PerformArgs { .. }
+    )
+}
+
+/// The value to put in a field or an argument, or the `where` binding to evaluate before
+/// that. An explicit `lazy` thunk stays a thunk (Emet ADR 0134).
+fn bound_value(val: RuntimeVal) -> Result<RuntimeVal, RuntimeVal> {
+    let RuntimeVal::Thunk(thunk @ ResolvedThunk::Local { .. }) = &val else {
+        return Ok(val);
+    };
+    match thunk.map_done(Clone::clone) {
+        Some(done) if !matches!(done, RuntimeVal::Thunk(_)) => Ok(done),
+        _ => Err(val),
+    }
 }
 
 /// The value to match again after a pattern forced a thunk. The forced
