@@ -2063,6 +2063,28 @@ struct TypeEnv {
     literal_refs: RefCell<Vec<LiteralRef>>,
 }
 
+/// The type of the constructor `name` of the standard module `module` as a function of its
+/// fields. `None` when a file cannot use it, which depends on whether it imports `module`.
+pub(crate) fn std_constructor_type(module: &str, name: &str, is_imported: bool) -> Option<Ty> {
+    let mut env = TypeEnv::new(None);
+    if is_imported {
+        env.load_std_module_imports(module);
+    }
+    let ctor = env.get_ctor(name)?;
+    Some(
+        ctor.field_types
+            .iter()
+            .rev()
+            .fold(ctor.ret_type.clone(), |ret, field| Ty::Fun {
+                multiplicity: Multiplicity::Many,
+                param_name: None,
+                param: Box::new(field.clone()),
+                effect: EffRow::pure(),
+                ret: Box::new(ret),
+            }),
+    )
+}
+
 impl TypeEnv {
     fn new(current_module: Option<ModuleId>) -> Self {
         static BASE_ENV: std::sync::OnceLock<BaseTypeEnv> = std::sync::OnceLock::new();

@@ -860,6 +860,8 @@ Rust の内部 API は、対象の関数名、命題、証明木を受け取り�
 `emet lsp --stdio` は `positionEncoding: "utf-16"`（`utf8_offset_to_lsp_pos` と `lsp_pos_to_utf8_offset`）、`openClose: true` と `change: 2` と `save: true` の増分同期、大文字小文字非依存の `Content-Length` 解析（上限 `16 MiB`）、および不正 JSON に対する `-32700` 応答を提供する（[ADR 0021](adr/0021-lsp-full-features-workspace-and-utf16.md)）。
 `emet.toml` 配下では開いているバッファ群をディスク上のモジュールと `std::*` に重ね合わせて解析し、現在バッファおよび影響を受ける開バッファへ `textDocument/publishDiagnostics` を配信する。
 構文エラーを含む編集中バッファでもコメントおよび文字列中の括弧に阻害されない `parsedPrefix` 復旧を行い、`semanticTokens/full`、階層 `documentSymbol`（`TypeSig` と `FunEq` の統合、`where` 子要素、`Struct` と `Enum` の区別、識別子 `selectionRange`）、`definition`、および `completion` を返す。
+`completion` は、標準ライブラリのモジュール名に続く `List.` や `List::` の後ろに、`import` の有無によらず、そのモジュールの公開の関数と、そのファイルで使える構築子を型つきで返す。同じ名前の利用者のモジュールを取り込んだファイルでは、`.` の後ろに標準ライブラリの名前を出さない。
+`hover` は、標準ライブラリの関数と構築子の修飾名（`List.length`、`Maybe.Just`）に型を表示し、`definition` は、ファイルを持たないこれらの名前に `null` を返す。
 `hover` による局所変数と `where` 束縛と推論型表示および `typeDefinition` ジャンプは、現行バッファと `last_checked_text` が一致するときだけ `TypeCheckArtifacts` を参照し、古いスナップショット上での推測返却を行わない。
 `prepareRename` と `rename` は組み込み名、キーワード、およびリテラルを拒否し、`src/scope.rs` を用いて局所スコープまたはインポート関連モジュール跨ぎの `WorkspaceEdit` を生成し、不正識別子や衝突（`E02104` / `E02108`）を `-32602` で拒否する。
 `formatting` は `format_source` へ接続して構文エラー時は編集を返さず、`codeAction` は要求範囲と `context.only` を尊重した上で `E07102` への衝突安全な `_<name>` 置換と `E07101` および `E02109` の行削除を返す（空の取り込み `import M ()` と `import "<path>" ()` は `E07101` クイックフィックス、補完、およびホバーの名前供給元から除外しつつアウトラインとリネームで保持する、[ADR 0028](adr/0028-empty-import-syntax-and-semantics.md)）。
