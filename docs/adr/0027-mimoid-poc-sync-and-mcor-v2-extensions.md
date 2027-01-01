@@ -1,6 +1,6 @@
 # ADR 0027: `mimoid` 最新 PoC（`ADR 0019`–`ADR 0023`）への追従と `MCOR` v2 拡張統合
 
-Status: superseded [{"part":"実装すること","by":["docs/adr/0038-mimoid-head-sync-and-compile-options.md"],"kind":"supplement","note":"mimoid HEAD (840acc9) への rev 更新、fuzz/Cargo.lock 同期、および CompileOptions::default() 継承追従を追加"}]
+Status: superseded [{"part":"実装すること","by":["docs/adr/0038-mimoid-head-sync-and-compile-options.md"],"kind":"supplement","note":"mimoid HEAD (840acc9) への rev 更新、fuzz/Cargo.lock 同期、および CompileOptions::default() 継承追従を追加"},{"part":"不変条件の I3 のうち、循環しない `where` の 0 引数束縛を `StrictCycleError` の `LetRec` にする決まり","by":["docs/adr/0189-evaluate-where-bindings-when-requested-in-compiled-code.md"],"kind":"replace"}]
 
 ## 文脈
 

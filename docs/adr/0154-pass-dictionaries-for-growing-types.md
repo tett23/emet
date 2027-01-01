@@ -1,6 +1,6 @@
 # ADR 0154: 型引数が際限なく大きくなる関数に、複製の代わりにインスタンスの辞書を渡す
 
-Status: superseded-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0152-use-instances-in-comparison-operators.md","docs/adr/0155-select-class-instances-by-type.md"],"changes":[{"part":"不変条件の I4、受けいれ条件の A5","by":["docs/adr/0177-judge-comparison-cost-by-instructions.md"],"kind":"supplement"}]}
+Status: superseded-pending {"depends":["docs/adr/0144-lower-int-and-nat-to-exact-integers.md","docs/adr/0147-compare-structured-values-natively.md","docs/adr/0152-use-instances-in-comparison-operators.md","docs/adr/0155-select-class-instances-by-type.md"],"changes":[{"part":"不変条件の I4、受けいれ条件の A5","by":["docs/adr/0177-judge-comparison-cost-by-instructions.md"],"kind":"supplement"},{"part":"不変条件の I4 と受けいれ条件の A5 のうち、`where` の 0 引数束縛を持つ関数の本体","by":["docs/adr/0189-evaluate-where-bindings-when-requested-in-compiled-code.md"],"kind":"replace"}]}
 
 ## 文脈
 

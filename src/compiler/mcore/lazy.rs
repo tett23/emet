@@ -5,13 +5,14 @@
 //! A `where` binding that requests itself, directly or through other
 //! bindings, becomes a `Blackhole` thunk of a `LetRec`, and every reference
 //! to it is forced, so that requesting it while it is evaluated is
-//! `E04102` instead of a cyclic structure.
+//! `E04102` instead of a cyclic structure. Any other `where` binding is such a thunk too,
+//! unless it can be evaluated where it is requested (Emet ADR 0189).
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CoreAlt, CoreExpr, CoreFunc, CoreHandler, CoreRecBinding, OperandRepr, PrimOp,
-    expr_mentions_var,
+    CoreAlt, CoreExpr, CoreFunc, CoreHandler, CoreRecBinding, CycleMode, OperandRepr, PrimOp,
+    Purity, expr_mentions_var,
 };
 
 /// Prefix of the fresh names of explicit `lazy` thunks.
@@ -100,19 +101,20 @@ pub(super) fn deferred_where_names(
 pub(super) fn cyclic_where_letrec(
     thunks: Vec<(String, CoreExpr)>,
     cyclic: &BTreeSet<String>,
+    requested: &BTreeSet<String>,
     origins: &BTreeMap<String, u32>,
     body: CoreExpr,
 ) -> CoreExpr {
     let bindings = thunks
         .into_iter()
         .map(|(name, value)| CoreRecBinding {
-            cycle_mode: if cyclic.contains(&name) {
+            cycle_mode: if cyclic.contains(&name) || requested.contains(&name) {
                 // The cycle names the binding (Emet ADR 0135).
-                origins.get(&name).map_or(super::CycleMode::Blackhole, |o| {
-                    super::CycleMode::BlackholeAt(*o)
-                })
+                origins
+                    .get(&name)
+                    .map_or(CycleMode::Blackhole, |o| CycleMode::BlackholeAt(*o))
             } else {
-                super::CycleMode::StrictCycleError
+                CycleMode::StrictCycleError
             },
             value: force_refs(value, cyclic),
             name,
@@ -725,5 +727,420 @@ fn map_children(expr: CoreExpr, f: &mut impl FnMut(CoreExpr) -> CoreExpr) -> Cor
             cond: boxed(cond, f),
             body: boxed(body, f),
         },
+    }
+}
+
+/// The `where` bindings without a cycle, each after the ones that it mentions. A binding in
+/// `requested` is a thunk that its references force (Emet ADR 0189).
+pub(super) fn requested_where(
+    thunks: Vec<(String, CoreExpr)>,
+    requested: &BTreeSet<String>,
+    origins: &BTreeMap<String, u32>,
+    body: CoreExpr,
+) -> CoreExpr {
+    let mut rest = thunks;
+    let mut ordered = Vec::new();
+    while !rest.is_empty() {
+        let at = (0..rest.len())
+            .find(|&i| {
+                let mut others = rest.iter().enumerate().filter(|(j, _)| *j != i);
+                others.all(|(_, (other, _))| !expr_mentions_var(&rest[i].1, other))
+            })
+            .unwrap_or(0);
+        ordered.push(rest.remove(at));
+    }
+    ordered
+        .into_iter()
+        .rev()
+        .fold(body, |body, (name, value)| CoreExpr::LetThunk {
+            cycle_mode: if requested.contains(&name) {
+                origins
+                    .get(&name)
+                    .map_or(CycleMode::Blackhole, |o| CycleMode::BlackholeAt(*o))
+            } else {
+                CycleMode::StrictCycleError
+            },
+            name,
+            value: Box::new(value),
+            body: Box::new(body),
+        })
+}
+
+/// Avoids the thunks of the `where` bindings where that does not change when they are
+/// evaluated: moves each binding into the branches that request it, and evaluates at once the
+/// one that is requested before anything else can happen (Emet ADR 0189).
+///
+/// This runs after the forces of the explicit `lazy` are in, because a variable that can hold
+/// such a thunk can fail when it is requested.
+pub(super) fn place_where_bindings(funcs: &mut [CoreFunc]) {
+    let performing = performing_functions(funcs);
+    for func in funcs {
+        let mut found = false;
+        visit(&func.body, &mut |e| found |= where_thunk(e).is_some());
+        if found {
+            let body = std::mem::replace(&mut func.body, CoreExpr::Erased);
+            let body = sink_bindings(body, &performing, &BTreeSet::new());
+            func.body = evaluate_first(body, &BTreeSet::new());
+        }
+    }
+}
+
+/// The name of the binding if `e` is the thunk of a `where` binding without a cycle.
+fn where_thunk(e: &CoreExpr) -> Option<&str> {
+    match e {
+        CoreExpr::LetThunk {
+            name, cycle_mode, ..
+        } if *cycle_mode != CycleMode::StrictCycleError && !is_explicit_lazy_thunk(name) => {
+            Some(name)
+        }
+        _ => None,
+    }
+}
+
+/// The functions that may perform an effect when they are called.
+fn performing_functions(funcs: &[CoreFunc]) -> BTreeSet<String> {
+    let mut performing = BTreeSet::new();
+    loop {
+        let before = performing.len();
+        for func in funcs {
+            if !performing.contains(&func.name)
+                && performs(&func.body, &performing, &BTreeSet::new())
+            {
+                performing.insert(func.name.clone());
+            }
+        }
+        if performing.len() == before {
+            return performing;
+        }
+    }
+}
+
+/// Whether the evaluation of `e` may perform an effect, after which a handler can resume more
+/// than once. `quiet` has the thunks whose values perform none.
+fn performs(e: &CoreExpr, performing: &BTreeSet<String>, quiet: &BTreeSet<String>) -> bool {
+    let mut found = false;
+    visit(e, &mut |e| {
+        found |= match e {
+            CoreExpr::Perform { .. } | CoreExpr::Resume(_) | CoreExpr::CallClosure { .. } => true,
+            CoreExpr::App { func, .. } => performing.contains(func),
+            CoreExpr::Force(inner) => {
+                matches!(inner.as_ref(), CoreExpr::Var(v) if !quiet.contains(v))
+            }
+            _ => false,
+        };
+    });
+    found
+}
+
+/// The largest value, in nodes, that is copied into more than one branch.
+const MAX_COPIED_NODES: usize = 24;
+
+struct Binding<'a> {
+    name: String,
+    cycle_mode: CycleMode,
+    value: CoreExpr,
+    /// The variables of `value`.
+    free: BTreeSet<String>,
+    /// Whether `value` is small enough to be in more than one branch.
+    copied: bool,
+    performing: &'a BTreeSet<String>,
+    quiet: &'a BTreeSet<String>,
+}
+
+fn sink_bindings(e: CoreExpr, performing: &BTreeSet<String>, quiet: &BTreeSet<String>) -> CoreExpr {
+    if where_thunk(&e).is_none() {
+        return map_children(e, &mut |c| sink_bindings(c, performing, quiet));
+    }
+    let CoreExpr::LetThunk {
+        name,
+        cycle_mode,
+        value,
+        body,
+    } = e
+    else {
+        return e;
+    };
+    let mut inner = quiet.clone();
+    if performs(&value, performing, quiet) {
+        inner.remove(&name);
+    } else {
+        inner.insert(name.clone());
+    }
+    let body = sink_bindings(*body, performing, &inner);
+    let mut free = BTreeSet::new();
+    super::collect_core_free_vars(&value, &BTreeSet::new(), &mut free);
+    let mut nodes = 0;
+    visit(&value, &mut |_| nodes += 1);
+    Binding {
+        name,
+        cycle_mode,
+        value: *value,
+        free,
+        copied: nodes <= MAX_COPIED_NODES,
+        performing,
+        quiet: &inner,
+    }
+    .sink(body)
+}
+
+impl Binding<'_> {
+    fn used(&self, e: &CoreExpr) -> bool {
+        expr_mentions_var(e, &self.name)
+    }
+
+    /// Whether the code after `e` can have the binding: `e` does not request it, and does not
+    /// continue more than once.
+    fn passes(&self, e: &CoreExpr) -> bool {
+        !self.used(e) && !performs(e, self.performing, self.quiet)
+    }
+
+    /// Whether the variable `name` would hide the binding or a variable of its value.
+    fn hidden_by(&self, name: &String) -> bool {
+        *name == self.name || self.free.contains(name)
+    }
+
+    fn around(&self, body: CoreExpr) -> CoreExpr {
+        CoreExpr::LetThunk {
+            name: self.name.clone(),
+            cycle_mode: self.cycle_mode,
+            value: Box::new(self.value.clone()),
+            body: Box::new(body),
+        }
+    }
+
+    /// `body` with the binding around the parts that request it. A run goes through at most
+    /// one of them.
+    fn sink(&self, body: CoreExpr) -> CoreExpr {
+        if !self.used(&body) {
+            return body;
+        }
+        match body {
+            CoreExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } if self.passes(&cond)
+                && (self.copied || !(self.used(&then_br) && self.used(&else_br))) =>
+            {
+                CoreExpr::If {
+                    cond,
+                    then_br: Box::new(self.sink(*then_br)),
+                    else_br: Box::new(self.sink(*else_br)),
+                }
+            }
+            CoreExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } if self.passes(&scrutinee)
+                && !alts
+                    .iter()
+                    .any(|a| a.bindings.iter().any(|n| self.hidden_by(n)))
+                && (self.copied
+                    || alts
+                        .iter()
+                        .map(|a| &a.body)
+                        .chain(default.as_deref())
+                        .filter(|e| self.used(e))
+                        .count()
+                        <= 1) =>
+            {
+                CoreExpr::Case {
+                    scrutinee,
+                    alts: alts
+                        .into_iter()
+                        .map(|a| CoreAlt {
+                            body: self.sink(a.body),
+                            ..a
+                        })
+                        .collect(),
+                    default: default.map(|d| Box::new(self.sink(*d))),
+                }
+            }
+            CoreExpr::Let {
+                name,
+                value,
+                body,
+                purity,
+            } if self.passes(&value) && !self.hidden_by(&name) => CoreExpr::Let {
+                name,
+                value,
+                body: Box::new(self.sink(*body)),
+                purity,
+            },
+            CoreExpr::LetThunk {
+                name,
+                cycle_mode,
+                value,
+                body,
+            } if !self.used(&value) && !self.hidden_by(&name) => CoreExpr::LetThunk {
+                name,
+                cycle_mode,
+                value,
+                body: Box::new(self.sink(*body)),
+            },
+            CoreExpr::Join {
+                name,
+                params,
+                body,
+                cont,
+            } if !params.iter().any(|n| self.hidden_by(n))
+                && (!self.used(&body) || self.passes(&cont)) =>
+            {
+                CoreExpr::Join {
+                    name,
+                    params,
+                    body: Box::new(self.sink(*body)),
+                    cont: Box::new(self.sink(*cont)),
+                }
+            }
+            other => self.around(other),
+        }
+    }
+}
+
+/// What the evaluation of an expression does first with respect to a binding.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Need {
+    /// It requests the binding before anything that can fail, perform an effect, or not end.
+    First,
+    /// It does none of these, and does not request the binding.
+    Clean,
+    Unknown,
+}
+
+impl Need {
+    fn then(self, next: impl FnOnce() -> Self) -> Self {
+        if self == Self::Clean { next() } else { self }
+    }
+
+    /// The need of a choice between branches.
+    fn either(branches: impl IntoIterator<Item = Self>) -> Self {
+        branches
+            .into_iter()
+            .reduce(|a, b| if a == b { a } else { Self::Unknown })
+            .unwrap_or(Self::Unknown)
+    }
+
+    /// The need for `name` of expressions that are evaluated in order.
+    fn of_all<'e>(
+        exprs: impl IntoIterator<Item = &'e CoreExpr>,
+        name: &str,
+        known: &BTreeSet<String>,
+    ) -> Self {
+        exprs
+            .into_iter()
+            .map(|e| Self::of(e, name, known))
+            .find(|need| *need != Self::Clean)
+            .unwrap_or(Self::Clean)
+    }
+
+    /// The need of `e` for `name`. `known` has the bindings that are evaluated already.
+    fn of(e: &CoreExpr, name: &str, known: &BTreeSet<String>) -> Self {
+        let of = |e: &CoreExpr| Self::of(e, name, known);
+        let unknown = || Self::Unknown;
+        match e {
+            CoreExpr::Force(inner) => match inner.as_ref() {
+                CoreExpr::Var(v) if v == name => Self::First,
+                CoreExpr::Var(v) if known.contains(v) => Self::Clean,
+                other => of(other).then(unknown),
+            },
+            CoreExpr::Var(_) | CoreExpr::Lit(_) | CoreExpr::Erased | CoreExpr::Closure { .. } => {
+                Self::Clean
+            }
+            CoreExpr::LetThunk { body, .. } => of(body),
+            CoreExpr::Let { value, body, .. } => of(value).then(|| of(body)),
+            CoreExpr::Prim { op, repr, args } => Self::of_all(args, name, known).then(|| {
+                if repr.purity(*op) == Purity::TotalPure {
+                    Self::Clean
+                } else {
+                    Self::Unknown
+                }
+            }),
+            CoreExpr::MakeCon { fields, .. }
+            | CoreExpr::MakeTuple(fields)
+            | CoreExpr::MakeList(fields) => Self::of_all(fields, name, known),
+            CoreExpr::App { args, .. } | CoreExpr::Perform { args, .. } => {
+                Self::of_all(args, name, known).then(unknown)
+            }
+            CoreExpr::CallClosure { callee, args, .. } => {
+                let parts = std::iter::once(callee.as_ref()).chain(args);
+                Self::of_all(parts, name, known).then(unknown)
+            }
+            CoreExpr::If {
+                cond,
+                then_br,
+                else_br,
+            } => of(cond).then(|| Self::either([of(then_br), of(else_br)])),
+            CoreExpr::Case {
+                scrutinee,
+                alts,
+                default,
+            } => of(scrutinee).then(|| {
+                let bodies = alts.iter().map(|a| &a.body).chain(default.as_deref());
+                Self::either(bodies.map(of))
+            }),
+            CoreExpr::Join { cont, .. } => of(cont).then(unknown),
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// Evaluates at once the bindings that are requested first. `known` has the ones around `e`.
+fn evaluate_first(e: CoreExpr, known: &BTreeSet<String>) -> CoreExpr {
+    match e {
+        CoreExpr::LetThunk {
+            name,
+            value,
+            body,
+            cycle_mode,
+        } if cycle_mode != CycleMode::StrictCycleError
+            && is_requested_first(&name, &body, known) =>
+        {
+            let mut inner = known.clone();
+            inner.insert(name.clone());
+            let value = evaluate_first(*value, known);
+            CoreExpr::Let {
+                purity: value.purity(),
+                value: Box::new(value),
+                body: Box::new(evaluate_first(without_force(*body, &name), &inner)),
+                name,
+            }
+        }
+        other => map_children(other, &mut |c| evaluate_first(c, known)),
+    }
+}
+
+/// Whether the thunk `name` around `body` can be its value instead. A variable of the same
+/// name inside could hold a thunk of its own.
+fn is_requested_first(name: &String, body: &CoreExpr, known: &BTreeSet<String>) -> bool {
+    !is_explicit_lazy_thunk(name)
+        && Need::of(body, name, known) == Need::First
+        && !binds_again(body, name)
+}
+
+fn binds_again(e: &CoreExpr, name: &String) -> bool {
+    let mut found = false;
+    visit(e, &mut |e| {
+        found |= match e {
+            CoreExpr::Let { name: n, .. } | CoreExpr::LetThunk { name: n, .. } => n == name,
+            CoreExpr::LetRec { bindings, .. } => bindings.iter().any(|b| b.name == *name),
+            CoreExpr::Case { alts, .. } => alts.iter().any(|a| a.bindings.contains(name)),
+            CoreExpr::Join { params, .. } => params.contains(name),
+            CoreExpr::Handle { handlers, ret, .. } => {
+                handlers.iter().any(|h| h.params.contains(name))
+                    || ret.as_ref().is_some_and(|(n, _)| n == name)
+            }
+            _ => false,
+        };
+    });
+    found
+}
+
+/// `e` with the variable `name` in place of its requests.
+fn without_force(e: CoreExpr, name: &str) -> CoreExpr {
+    match e {
+        CoreExpr::Force(inner) if matches!(inner.as_ref(), CoreExpr::Var(v) if v == name) => *inner,
+        other => map_children(other, &mut |c| without_force(c, name)),
     }
 }

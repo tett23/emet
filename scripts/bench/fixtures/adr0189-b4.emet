@@ -1,0 +1,17 @@
+fib :: Int -> Int
+fib n = n < 2 ? n : fib (n - 1) + fib (n - 2)
+
+step :: Int -> Int -> Int
+step acc i = acc + sel i + sel (i + 1)
+  where {
+    k = fib 5
+    sel :: Int -> Int
+    sel j = j % 2 == 0 ? k : j
+  }
+
+loop :: Int -> Int -> Int
+loop 0 acc = acc
+loop i acc = loop (i - 1) (step acc i)
+
+pub main :: Int
+main = loop 3000000 0

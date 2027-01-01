@@ -1,6 +1,6 @@
 # ADR 0155: 利用者のクラスのインスタンスを型で選び、文脈をメソッドの本体に渡す
 
-Status: superseded-pending [{"part":"不変条件の表","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"`Size (Nest a)` のインスタンスは、`E09008` にせずに動かす"},{"part":"標準のクラスとの境界、実装しないこと","by":["docs/adr/0156-use-standard-class-instances-everywhere.md"],"kind":"replace","note":"標準のクラスの手書きのインスタンスを全ての経路で使い、メソッド自身の制約をインスタンスの本体で使えるようにする"}]
+Status: superseded-pending [{"part":"不変条件の表","by":["docs/adr/0154-pass-dictionaries-for-growing-types.md"],"kind":"replace","note":"`Size (Nest a)` のインスタンスは、`E09008` にせずに動かす"},{"part":"標準のクラスとの境界、実装しないこと","by":["docs/adr/0156-use-standard-class-instances-everywhere.md"],"kind":"replace","note":"標準のクラスの手書きのインスタンスを全ての経路で使い、メソッド自身の制約をインスタンスの本体で使えるようにする"},{"part":"不変条件の I7 のうち、`where` の 0 引数束縛を持つ関数の本体","by":["docs/adr/0189-evaluate-where-bindings-when-requested-in-compiled-code.md"],"kind":"replace"}]
 
 ## 文脈
 

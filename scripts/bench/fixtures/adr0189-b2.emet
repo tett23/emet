@@ -1,0 +1,14 @@
+step :: Int -> Int -> Int
+step acc i = acc + a * b - c + i
+  where {
+    a = div 1000 7
+    b = a + div 2000 11
+    c = mod (a * b) 13
+  }
+
+loop :: Int -> Int -> Int
+loop 0 acc = acc
+loop i acc = loop (i - 1) (step acc i)
+
+pub main :: Int
+main = loop 3000000 0
