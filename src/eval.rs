@@ -754,28 +754,32 @@ impl ListCell {
     /// A list whose cells are produced by an explicit `lazy` thunk
     /// (Emet ADR 0134).
     fn lazy(thunk: ResolvedThunk) -> Self {
-        LAZY_LIST_CELLS_CREATED.with(|created| created.set(true));
+        note_lazy_value_stored();
         Self(ListCellInner::Lazy(thunk))
     }
 }
 
 thread_local! {
-    /// Set once a `ListCellInner::Lazy` cell is created on this thread, so
-    /// that programs without a `lazy` list tail skip the retry bookkeeping
-    /// of list builtins (Emet ADR 0134).
-    static LAZY_LIST_CELLS_CREATED: Cell<bool> = const { Cell::new(false) };
-    /// The first pending `lazy` list tail that a list operation outside the
-    /// machine reached. The machine forces it and runs the operation again
+    /// Set once a `lazy` thunk is put in a field, an argument, or the tail
+    /// of a list on this thread, so that the other programs skip the retry
+    /// bookkeeping of builtins (Emet ADR 0134).
+    static LAZY_VALUES_STORED: Cell<bool> = const { Cell::new(false) };
+    /// The first pending thunk that an operation outside the machine
+    /// reached. The machine forces it and runs the operation again
     /// (Emet ADR 0134).
-    static PENDING_LAZY_LIST: RefCell<Option<ResolvedThunk>> = const { RefCell::new(None) };
+    static PENDING_THUNK: RefCell<Option<ResolvedThunk>> = const { RefCell::new(None) };
 }
 
-fn lazy_list_cells_created() -> bool {
-    LAZY_LIST_CELLS_CREATED.with(Cell::get)
+fn note_lazy_value_stored() {
+    LAZY_VALUES_STORED.with(|stored| stored.set(true));
 }
 
-fn note_pending_lazy_list(thunk: ResolvedThunk) {
-    PENDING_LAZY_LIST.with(|pending| {
+fn lazy_values_stored() -> bool {
+    LAZY_VALUES_STORED.with(Cell::get)
+}
+
+fn note_pending_thunk(thunk: ResolvedThunk) {
+    PENDING_THUNK.with(|pending| {
         let mut pending = pending.borrow_mut();
         if pending.is_none() {
             *pending = Some(thunk);
@@ -783,12 +787,12 @@ fn note_pending_lazy_list(thunk: ResolvedThunk) {
     });
 }
 
-fn has_pending_lazy_list() -> bool {
-    PENDING_LAZY_LIST.with(|pending| pending.borrow().is_some())
+fn has_pending_thunk() -> bool {
+    PENDING_THUNK.with(|pending| pending.borrow().is_some())
 }
 
-fn take_pending_lazy_list() -> Option<ResolvedThunk> {
-    PENDING_LAZY_LIST.with(|pending| pending.borrow_mut().take())
+fn take_pending_thunk() -> Option<ResolvedThunk> {
+    PENDING_THUNK.with(|pending| pending.borrow_mut().take())
 }
 
 /// Resolves the cells of a `lazy` list tail. Returns the thunk when it has
@@ -4218,7 +4222,7 @@ struct MovedProgram(Box<Program>);
 
 // SAFETY: every `Rc` of a program is reachable only from the program. A run drops its values
 // before the program is put back, and its result is a [`Value`], which has no `Rc`.
-// [`KeptProgram::put_back`] empties `PENDING_LAZY_LIST`, the variable of the thread where a run
+// [`KeptProgram::put_back`] empties `PENDING_THUNK`, the variable of the thread where a run
 // can leave a thunk. The whole program therefore moves to another thread at once.
 unsafe impl Send for MovedProgram {}
 
@@ -4233,7 +4237,7 @@ impl KeptProgram {
 
     fn put_back(&self, program: Box<Program>) {
         program.classes.forget_calls();
-        drop(take_pending_lazy_list());
+        drop(take_pending_thunk());
         let replaced = self.slot().replace(MovedProgram(program));
         drop(replaced);
     }
@@ -5310,6 +5314,50 @@ enum StdHoState {
     },
 }
 
+impl StdHoState {
+    /// Whether the builtin puts the result of a function in a field, or gives it to another
+    /// function, without using its value.
+    fn keeps_result(&self) -> bool {
+        matches!(
+            self,
+            Self::Typeclassopedia { .. }
+                | Self::ApplyOuter { .. }
+                | Self::OnStep1 { .. }
+                | Self::OnStep2 { .. }
+                | Self::WrapJust
+                | Self::WrapJustTail { .. }
+                | Self::WrapRightTail { .. }
+                | Self::WrapDerivedDataTail { .. }
+                | Self::WrapNonEmptyHead { .. }
+                | Self::MapIntoNonEmpty { .. }
+                | Self::WrapTupleLast { .. }
+                | Self::ListAp { .. }
+                | Self::ListLiftA2 { .. }
+                | Self::Map { .. }
+                | Self::Foldl { .. }
+                | Self::Foldr { .. }
+                | Self::ZipWith { .. }
+                | Self::ZipWith3 { .. }
+                | Self::MapMap { .. }
+                | Self::UntilStep { .. }
+                | Self::Scanl { .. }
+                | Self::Scanr { .. }
+                | Self::ReaderAsks { .. }
+                | Self::ReaderLocal { .. }
+                | Self::StateGets { .. }
+                | Self::StateModifyApply { .. }
+                | Self::StateModifyPut { .. }
+                | Self::ComparingStep1 { .. }
+                | Self::IterateN { .. }
+                | Self::VecMap { .. }
+                | Self::EitherMapLeft { .. }
+                | Self::BracketUse { .. }
+                | Self::BracketRelease { .. }
+                | Self::WithLinearUse { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BracketMode {
     Plain,
@@ -5815,7 +5863,7 @@ impl StepMeter {
     /// counted it before it started again. Once it has to start again, its
     /// result is not used, so the error only ends the comparison.
     fn tick_pair(&self) -> EvalRes<()> {
-        if self.restarts.get() && has_pending_lazy_list() {
+        if self.restarts.get() && has_pending_thunk() {
             return Err(Machine::err("E02101", "a `lazy` list tail is pending"));
         }
         self.add(self.uncounted_pairs(1))
@@ -9078,6 +9126,9 @@ impl<'a> Machine<'a> {
                     ))
                 }
             }
+            Frame::StdHo(state) if matches!(val, RuntimeVal::Thunk(_)) => {
+                self.step_std_ho_with_thunk(state, val)
+            }
             Frame::StdHo(state) => self.step_std_ho(state, val),
             Frame::SubcallStop => Ok(StepResult::Done(val)),
         }
@@ -9475,14 +9526,14 @@ impl<'a> Machine<'a> {
     }
 
     fn eval_unfold_tree(&mut self, f: RuntimeVal, seed: RuntimeVal) -> EvalRes<RuntimeVal> {
-        let pair = self.eval_pure_subcall(f.clone(), vec![seed])?;
+        let pair = self.eval_demanded_subcall(f.clone(), vec![seed])?;
         let RuntimeVal::Tuple(mut elems) = pair else {
             return Err(Self::err("E02101", "Tree.unfoldTree expects (a, List b)"));
         };
         if elems.len() != 2 {
             return Err(Self::err("E02101", "Tree.unfoldTree expects 2-tuple"));
         }
-        let seeds_val = elems.pop().unwrap();
+        let seeds_val = self.force_single_thunk(elems.pop().unwrap())?;
         let label = elems.pop().unwrap();
         let RuntimeVal::List(cell) = seeds_val else {
             return Err(Self::err("E02101", "Tree.unfoldTree expects List b"));
@@ -9506,7 +9557,37 @@ impl<'a> Machine<'a> {
         fn_val: RuntimeVal,
         args: Vec<RuntimeVal>,
     ) -> EvalRes<RuntimeVal> {
-        self.eval_subcall_with_host(fn_val, args, self.host_handler)
+        let val = self.eval_subcall_with_host(fn_val, args, self.host_handler)?;
+        bound_value(val).or_else(|thunk| self.force_single_thunk(thunk))
+    }
+
+    /// The result of a function that the builtin needs to continue, such as that of a predicate.
+    fn eval_demanded_subcall(
+        &mut self,
+        fn_val: RuntimeVal,
+        args: Vec<RuntimeVal>,
+    ) -> EvalRes<RuntimeVal> {
+        let val = self.eval_pure_subcall(fn_val, args)?;
+        self.force_single_thunk(val)
+    }
+
+    /// Runs `compare`, which compares results of functions, and runs it again after forcing a
+    /// thunk that it reached. The builtin itself cannot start again, since the functions would
+    /// give new thunks.
+    fn compare_results<T>(
+        &mut self,
+        mut compare: impl FnMut(&ValueOrder<'a>) -> EvalRes<T>,
+    ) -> EvalRes<T> {
+        loop {
+            drop(take_pending_thunk());
+            let res = compare(&self.order);
+            match take_pending_thunk() {
+                Some(thunk) if res.is_err() => {
+                    self.force_single_thunk(RuntimeVal::Thunk(thunk))?;
+                }
+                _ => return res,
+            }
+        }
     }
 
     fn eval_subcall_with_host(
@@ -9986,8 +10067,8 @@ impl<'a> Machine<'a> {
             let mut args = args.into_iter();
             let (lhs, rhs) = (args.next().unwrap(), args.next().unwrap());
             self.compare(op, lhs, rhs, tail, range)
-        } else if lazy_list_cells_created() {
-            self.eval_builtin_retrying_lazy_lists(range, name, args, tail, counted_pairs)
+        } else if lazy_values_stored() {
+            self.eval_builtin_retrying_lazy_values(range, name, args, tail, counted_pairs)
         } else if name == PLANNED {
             self.run_planned(args, tail, range)
         } else {
@@ -10001,32 +10082,49 @@ impl<'a> Machine<'a> {
         res
     }
 
-    /// Runs a builtin, and runs it again after forcing a `lazy` list tail
-    /// that it reached before the tail was evaluated (Emet ADR 0134). The
-    /// frames that the first run pushed are dropped; the list builtins do
-    /// not perform effects before they return.
-    fn eval_builtin_retrying_lazy_lists(
+    /// Runs a builtin, and runs it again after forcing a thunk that it
+    /// reached: a `lazy` list tail, a value that it compares or shows, or the
+    /// element that gave it a value of another type (Emet ADR 0134). The
+    /// frames that the first run pushed are dropped; the builtins do not
+    /// perform effects before they return.
+    fn eval_builtin_retrying_lazy_values(
         &mut self,
         range: Option<ByteRange>,
         name: &str,
-        args: Vec<RuntimeVal>,
+        mut args: Vec<RuntimeVal>,
         tail: bool,
-        counted_pairs: u64,
+        mut counted_pairs: u64,
     ) -> EvalRes<Control> {
-        let _ = take_pending_lazy_list();
+        let _ = take_pending_thunk();
         let kont_len = self.kont.len();
+        let trace_len = self.stats.trace.len();
         let meter = Rc::clone(&self.order.meter);
-        let (res, counted_pairs) = meter.count_pairs_from(counted_pairs, || {
-            if name == PLANNED {
-                self.run_planned(args.clone(), tail, range)
-            } else {
-                self.eval_builtin_fn_control_inner(name, args.clone(), tail)
+        let thunk = loop {
+            let (res, pairs) = meter.count_pairs_from(counted_pairs, || {
+                if name == PLANNED {
+                    self.run_planned(args.clone(), tail, range)
+                } else {
+                    self.eval_builtin_fn_control_inner(name, args.clone(), tail)
+                }
+            });
+            counted_pairs = pairs;
+            let demanded = take_pending_thunk();
+            if demanded.is_none() && !is_type_error(&res) {
+                return res;
             }
-        });
-        let Some(thunk) = take_pending_lazy_list() else {
-            return res;
+            self.kont.truncate(kont_len);
+            self.stats.trace.truncate(trace_len);
+            if let Some(thunk) = demanded {
+                break thunk;
+            }
+            let mut settled = Settled::default();
+            let vals = args.iter().map(|arg| settled.settle(arg, 0)).collect();
+            match settled.first_pending {
+                _ if settled.replaced => args = vals,
+                Some((_, thunk)) => break thunk,
+                None => return res,
+            }
         };
-        self.kont.truncate(kont_len);
         self.kont.push(Frame::RetryBuiltin {
             range,
             name: name.to_owned(),
@@ -10057,7 +10155,7 @@ impl<'a> Machine<'a> {
             }
             let meter = Rc::clone(&self.order.meter);
             let val = dispatch_packed_builtin(name, &args, &mut &*meter, |callback, values| {
-                self.eval_pure_subcall(callback.clone(), values)
+                self.eval_demanded_subcall(callback.clone(), values)
             })
             .ok_or_else(|| Self::err("E02102", format!("unknown packed builtin `{name}`")))??;
             return Ok(Control::ApplyVal { val, tail });
@@ -11366,7 +11464,8 @@ impl<'a> Machine<'a> {
                 let mut xs = pop_list_vec(&mut args);
                 let cmp = args.pop().unwrap();
                 xs = merge_sort(xs, &mut |a, b| {
-                    let val = self.eval_pure_subcall(cmp.clone(), vec![a.clone(), b.clone()])?;
+                    let val =
+                        self.eval_demanded_subcall(cmp.clone(), vec![a.clone(), b.clone()])?;
                     let order = to_numeric(&val).and_then(|n| n.widen_to_int());
                     let Some(order) = order else {
                         return Err(Self::err(
@@ -12296,6 +12395,25 @@ impl<'a> Machine<'a> {
                 Ok(Control::ApplyVal { val: res, tail })
             }
         }
+    }
+
+    /// Continues a builtin with the thunk that a function gave it. Forces the thunk unless the
+    /// builtin only keeps it (Emet ADR 0134).
+    fn step_std_ho_with_thunk(
+        &mut self,
+        state: StdHoState,
+        thunk: RuntimeVal,
+    ) -> EvalRes<StepResult> {
+        if state.keeps_result() {
+            let kont_len = self.kont.len();
+            let res = self.step_std_ho(state.clone(), thunk.clone());
+            if !is_type_error(&res) {
+                return res;
+            }
+            self.kont.truncate(kont_len);
+        }
+        self.kont.push(Frame::StdHo(state));
+        Ok(StepResult::Next(self.force_or_continue(thunk, false)?))
     }
 
     fn step_std_ho(&mut self, state: StdHoState, val: RuntimeVal) -> EvalRes<StepResult> {
@@ -13240,7 +13358,7 @@ impl<'a> Machine<'a> {
                 )?))
             }
             StdHoState::ComparingStep2 { fx, tail } => {
-                let ord = compare_vals(&fx, &val, &self.order)?;
+                let ord = self.compare_results(|order| compare_vals(&fx, &val, order))?;
                 Ok(StepResult::Next(Control::ApplyVal {
                     val: make_ordering_from_ord(ord),
                     tail,
@@ -13826,9 +13944,12 @@ impl<'a> Machine<'a> {
                         false,
                     )?))
                 } else {
-                    pairs =
-                        merge_sort(pairs, &mut |(a, _), (b, _)| compare_vals(a, b, &self.order))?;
-                    let sorted = pairs.into_iter().map(|(_, item)| item).collect();
+                    let sorted = self.compare_results(|order| {
+                        merge_sort(pairs.iter().collect(), &mut |(a, _), (b, _)| {
+                            compare_vals(a, b, order)
+                        })
+                    })?;
+                    let sorted = sorted.into_iter().map(|(_, item)| item.clone()).collect();
                     Ok(StepResult::Next(Control::ApplyVal {
                         val: vec_to_list_val(sorted),
                         tail,
@@ -14395,18 +14516,7 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Bool(ctor_name == "Nothing"))
             }
             (names::MAYBE_CAT_MAYBES, [RuntimeVal::List(c)]) => {
-                let out: Vec<RuntimeVal> = list_cell_to_vec(c)
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        RuntimeVal::Data {
-                            ctor_name,
-                            mut fields,
-                            ..
-                        } if ctor_name == "Just" && fields.len() == 1 => fields.pop(),
-                        _ => None,
-                    })
-                    .collect();
-                Ok(vec_to_list_val(out))
+                constructor_fields(c, "Just").map(vec_to_list_val)
             }
             (
                 names::MAYBE_MAYBE_TO_LIST,
@@ -14461,32 +14571,10 @@ impl<'a> Machine<'a> {
                 }
             }
             (names::EITHER_LEFTS, [RuntimeVal::List(c)]) => {
-                let out = list_cell_to_vec(c)
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        RuntimeVal::Data {
-                            ctor_name,
-                            mut fields,
-                            ..
-                        } if ctor_name == "Left" && fields.len() == 1 => fields.pop(),
-                        _ => None,
-                    })
-                    .collect();
-                Ok(vec_to_list_val(out))
+                constructor_fields(c, "Left").map(vec_to_list_val)
             }
             (names::EITHER_RIGHTS, [RuntimeVal::List(c)]) => {
-                let out = list_cell_to_vec(c)
-                    .into_iter()
-                    .filter_map(|v| match v {
-                        RuntimeVal::Data {
-                            ctor_name,
-                            mut fields,
-                            ..
-                        } if ctor_name == "Right" && fields.len() == 1 => fields.pop(),
-                        _ => None,
-                    })
-                    .collect();
-                Ok(vec_to_list_val(out))
+                constructor_fields(c, "Right").map(vec_to_list_val)
             }
             (names::EITHER_PARTITION_EITHERS, [RuntimeVal::List(c)]) => {
                 let mut lefts = Vec::new();
@@ -14804,21 +14892,9 @@ impl<'a> Machine<'a> {
                 Ok(RuntimeVal::Int(acc))
             }
             (names::LIST_AND, [RuntimeVal::List(c)]) => {
-                for item in list_cell_to_vec(c) {
-                    if !matches!(item, RuntimeVal::Bool(true)) {
-                        return Ok(RuntimeVal::Bool(false));
-                    }
-                }
-                Ok(RuntimeVal::Bool(true))
+                find_bool(c, false).map(|found| RuntimeVal::Bool(!found))
             }
-            (names::LIST_OR, [RuntimeVal::List(c)]) => {
-                for item in list_cell_to_vec(c) {
-                    if matches!(item, RuntimeVal::Bool(true)) {
-                        return Ok(RuntimeVal::Bool(true));
-                    }
-                }
-                Ok(RuntimeVal::Bool(false))
-            }
+            (names::LIST_OR, [RuntimeVal::List(c)]) => find_bool(c, true).map(RuntimeVal::Bool),
             (names::LIST_SORT, [RuntimeVal::List(c)]) => {
                 let mut xs = list_cell_to_vec(c);
                 xs = merge_sort(xs, &mut |a, b| compare_vals(a, b, &self.order))?;
@@ -15027,7 +15103,7 @@ impl<'a> Machine<'a> {
             _ if is_evaluator_builtin(name) => {
                 let meter = Rc::clone(&self.order.meter);
                 dispatch_packed_builtin(name, args, &mut &*meter, |callback, values| {
-                    self.eval_pure_subcall(callback.clone(), values)
+                    self.eval_demanded_subcall(callback.clone(), values)
                 })
                 .ok_or_else(|| Self::err("E02102", format!("unknown builtin `{name}`")))?
             }
@@ -15317,7 +15393,7 @@ impl<'a> Machine<'a> {
                 let mut out = Vec::new();
                 for (k, v) in tm.to_vec() {
                     if let RuntimeVal::Bool(true) =
-                        self.eval_pure_subcall(p.clone(), vec![v.clone()])?
+                        self.eval_demanded_subcall(p.clone(), vec![v.clone()])?
                     {
                         out.push((k, v));
                     }
@@ -15331,7 +15407,7 @@ impl<'a> Machine<'a> {
                 let mut out = Vec::new();
                 for (k, v) in tm.to_vec() {
                     if let RuntimeVal::Bool(true) =
-                        self.eval_pure_subcall(p.clone(), vec![k.clone(), v.clone()])?
+                        self.eval_demanded_subcall(p.clone(), vec![k.clone(), v.clone()])?
                     {
                         out.push((k, v));
                     }
@@ -15389,7 +15465,7 @@ impl<'a> Machine<'a> {
                 if let Some(v) = crate::containers::AvlMapNode::lookup(&tm, k, &mut |x, y| {
                     compare_vals(x, y, &order)
                 })? {
-                    let res = self.eval_pure_subcall(f.clone(), vec![v])?;
+                    let res = self.eval_demanded_subcall(f.clone(), vec![v])?;
                     let updated = match res {
                         RuntimeVal::Data {
                             ctor_name,
@@ -15421,7 +15497,7 @@ impl<'a> Machine<'a> {
                     Some(v) => make_just(v),
                     None => make_nothing(),
                 };
-                let res = self.eval_pure_subcall(f.clone(), vec![arg])?;
+                let res = self.eval_demanded_subcall(f.clone(), vec![arg])?;
                 let updated = match res {
                     RuntimeVal::Data {
                         ctor_name,
@@ -15472,7 +15548,7 @@ impl<'a> Machine<'a> {
                         ctor_name,
                         mut fields,
                         ..
-                    } = self.eval_pure_subcall(f.clone(), vec![v])?
+                    } = self.eval_demanded_subcall(f.clone(), vec![v])?
                         && ctor_name == "Just"
                         && fields.len() == 1
                     {
@@ -15585,7 +15661,7 @@ impl<'a> Machine<'a> {
                 let mut out = Vec::new();
                 for item in ts.to_vec() {
                     if let RuntimeVal::Bool(true) =
-                        self.eval_pure_subcall(p.clone(), vec![item.clone()])?
+                        self.eval_demanded_subcall(p.clone(), vec![item.clone()])?
                     {
                         out.push(item);
                     }
@@ -15597,11 +15673,12 @@ impl<'a> Machine<'a> {
             (names::SET_MAP, [f, s]) => {
                 let ts = unpack_set_tree(s)?;
                 let mut acc = crate::containers::AvlSetNode::empty();
-                let order = self.order.clone();
                 for item in ts.to_vec() {
                     let mapped = self.eval_pure_subcall(f.clone(), vec![item])?;
-                    acc = crate::containers::AvlSetNode::insert(&acc, mapped, &mut |x, y| {
-                        compare_vals(x, y, &order)
+                    acc = self.compare_results(|order| {
+                        crate::containers::AvlSetNode::insert(&acc, mapped.clone(), &mut |x, y| {
+                            compare_vals(x, y, order)
+                        })
                     })?;
                 }
                 Ok(RuntimeVal::SetTree(acc))
@@ -16247,6 +16324,7 @@ impl<'a> Machine<'a> {
                 let mut elems = Vec::with_capacity(new_indices.len());
                 for i in new_indices {
                     let mapped = self.eval_pure_subcall(f.clone(), vec![i])?;
+                    let mapped = self.deep_force_runtime(mapped)?;
                     if !ix_in_range(&arr.lo, &arr.hi, &mapped)? {
                         return Ok(make_nothing());
                     }
@@ -17384,6 +17462,38 @@ fn combine_traversable(
     }
 }
 
+/// Whether the list of `Bool` has the element `wanted`.
+fn find_bool(c: &Rc<ListCell>, wanted: bool) -> EvalRes<bool> {
+    for item in list_cell_to_vec(c) {
+        match item {
+            RuntimeVal::Bool(item) if item == wanted => return Ok(true),
+            RuntimeVal::Bool(_) => {}
+            _ => return Err(Machine::err("E02101", "expected a list of Bool")),
+        }
+    }
+    Ok(false)
+}
+
+/// The fields of the elements with the constructor `ctor`, which has one field.
+fn constructor_fields(c: &Rc<ListCell>, ctor: &str) -> EvalRes<Vec<RuntimeVal>> {
+    let mut out = Vec::new();
+    for item in list_cell_to_vec(c) {
+        match item {
+            RuntimeVal::Data {
+                ctor_name,
+                mut fields,
+                ..
+            } => {
+                if ctor_name == ctor && fields.len() == 1 {
+                    out.extend(fields.pop());
+                }
+            }
+            _ => return Err(Machine::err("E02101", "expected a list of constructors")),
+        }
+    }
+    Ok(out)
+}
+
 /// `max`, or `min`, of the elements from the first one on.
 fn list_extremum(c: &Rc<ListCell>, op: CompareOp, order: &ValueOrder<'_>) -> EvalRes<RuntimeVal> {
     let mut iter = list_cell_to_vec(c).into_iter();
@@ -18180,7 +18290,7 @@ fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
     match list_uncons_step(cell) {
         Ok(step) => step,
         Err(thunk) => {
-            note_pending_lazy_list(thunk);
+            note_pending_thunk(thunk);
             None
         }
     }
@@ -18189,10 +18299,79 @@ fn list_uncons(cell: &Rc<ListCell>) -> Option<(RuntimeVal, Rc<ListCell>)> {
 /// Whether an operator keeps an explicit `lazy` thunk as its operand: the
 /// head and tail of `:` are constructor fields (Emet ADR 0134).
 fn keeps_lazy_operand(op: BinOp, val: &RuntimeVal) -> bool {
-    matches!(op, BinOp::Cons) && matches!(val, RuntimeVal::Thunk(ResolvedThunk::Lazy(_)))
+    let keeps =
+        matches!(op, BinOp::Cons) && matches!(val, RuntimeVal::Thunk(ResolvedThunk::Lazy(_)));
+    if keeps {
+        note_lazy_value_stored();
+    }
+    keeps
 }
 
-/// Whether `frame` puts the value that it receives in a field or an argument.
+/// Whether a builtin stopped at a value of another type, or one without an instance. In a
+/// checked program, a thunk can be such a value.
+fn is_type_error<T>(res: &EvalRes<T>) -> bool {
+    matches!(res, Err(diagnostic) if matches!(diagnostic.code().as_str(), "E02101" | "E02114"))
+}
+
+/// The thunks that a builtin can reach in its arguments: in the elements and the fields of
+/// them, and in the fields of those (Emet ADR 0134).
+#[derive(Default)]
+struct Settled {
+    /// Whether an evaluated thunk was replaced by its value.
+    replaced: bool,
+    /// The first thunk of the smallest depth that is not evaluated yet.
+    first_pending: Option<(usize, ResolvedThunk)>,
+}
+
+impl Settled {
+    const MAX_DEPTH: usize = 2;
+
+    /// `val` at `depth` with the values of its evaluated thunks.
+    fn settle(&mut self, val: &RuntimeVal, depth: usize) -> RuntimeVal {
+        let mut val = val.clone();
+        while let RuntimeVal::Thunk(thunk) = &val {
+            let Some(done) = thunk.map_done(Clone::clone) else {
+                if self
+                    .first_pending
+                    .as_ref()
+                    .is_none_or(|(at, _)| depth < *at)
+                {
+                    self.first_pending = Some((depth, thunk.clone()));
+                }
+                return val;
+            };
+            self.replaced = true;
+            val = done;
+        }
+        if depth == Self::MAX_DEPTH {
+            return val;
+        }
+        match &mut val {
+            RuntimeVal::List(cell) => *cell = self.settle_list(cell, depth + 1),
+            RuntimeVal::Tuple(fields) | RuntimeVal::Data { fields, .. } => {
+                let vals = fields.iter().map(|field| self.settle(field, depth + 1));
+                *fields = Fields::from(vals.collect::<Vec<_>>());
+            }
+            _ => {}
+        }
+        val
+    }
+
+    fn settle_list(&mut self, cell: &Rc<ListCell>, depth: usize) -> Rc<ListCell> {
+        let mut items = Vec::new();
+        let mut rest = Rc::clone(cell);
+        // The cells after a pending tail are not known yet.
+        while let Ok(Some((head, tail))) = list_uncons_step(&rest) {
+            items.push(self.settle(&head, depth));
+            rest = tail;
+        }
+        let cons = |rest, item| Rc::new(ListCell::cons(item, rest));
+        items.into_iter().rev().fold(rest, cons)
+    }
+}
+
+/// Whether `frame` puts the value that it receives in a field or an argument. A builtin that
+/// continues with the result of a function can put it in a list or a map.
 fn stores_value(frame: &Frame) -> bool {
     matches!(
         frame,
@@ -18203,14 +18382,20 @@ fn stores_value(frame: &Frame) -> bool {
             | Frame::MakeAnonRecord { .. }
             | Frame::RecordUpdateOp { .. }
             | Frame::PerformArgs { .. }
+            | Frame::StdHo(_)
     )
 }
 
 /// The value to put in a field or an argument, or the `where` binding to evaluate before
 /// that. An explicit `lazy` thunk stays a thunk (Emet ADR 0134).
 fn bound_value(val: RuntimeVal) -> Result<RuntimeVal, RuntimeVal> {
-    let RuntimeVal::Thunk(thunk @ ResolvedThunk::Local { .. }) = &val else {
-        return Ok(val);
+    let thunk = match &val {
+        RuntimeVal::Thunk(thunk @ ResolvedThunk::Local { .. }) => thunk,
+        RuntimeVal::Thunk(ResolvedThunk::Lazy(_)) => {
+            note_lazy_value_stored();
+            return Ok(val);
+        }
+        _ => return Ok(val),
     };
     match thunk.map_done(Clone::clone) {
         Some(done) if !matches!(done, RuntimeVal::Thunk(_)) => Ok(done),
@@ -18297,7 +18482,7 @@ fn list_cell_to_vec(cell: &Rc<ListCell>) -> Vec<RuntimeVal> {
             ListCellInner::Lazy(thunk) => match resolve_lazy_list(thunk) {
                 Ok(rest) => stack.push(rest),
                 Err(thunk) => {
-                    note_pending_lazy_list(thunk);
+                    note_pending_thunk(thunk);
                     return out;
                 }
             },
@@ -18747,6 +18932,7 @@ fn show_runtime_val(val: &RuntimeVal) -> String {
 /// Whether `show` puts `val` in parentheses as a field of a constructor.
 fn is_compound(val: &RuntimeVal) -> bool {
     match val {
+        RuntimeVal::Thunk(thunk) => thunk.map_done(is_compound).unwrap_or(false),
         RuntimeVal::Data { fields, .. } => !fields.is_empty(),
         RuntimeVal::Bytes(_) | RuntimeVal::ByteString(_) => true,
         _ => false,
@@ -18826,9 +19012,13 @@ fn show_metered(val: &RuntimeVal, meter: &mut impl WorkMeter) -> Result<String, 
                 format!("{ctor_name} {}", parts.join(" "))
             }
         }
-        RuntimeVal::Thunk(thunk) => thunk
-            .map_done(|val| show_metered(val, meter))
-            .unwrap_or_else(|| Ok("<thunk>".to_owned()))?,
+        RuntimeVal::Thunk(thunk) => match thunk.map_done(Clone::clone) {
+            Some(val) => show_metered(&val, meter)?,
+            None => {
+                note_pending_thunk(thunk.clone());
+                "<thunk>".to_owned()
+            }
+        },
         _ => "<function>".to_owned(),
     })
 }
@@ -19653,7 +19843,7 @@ impl<'a> Machine<'a> {
             }),
             ("Test.Prop.forAll", [generator, prop_fn]) => {
                 let sample = self.sample_runtime_gen(generator, 50)?;
-                let res = self.eval_pure_subcall(prop_fn.clone(), vec![sample])?;
+                let res = self.eval_demanded_subcall(prop_fn.clone(), vec![sample])?;
                 Ok(Control::ApplyVal { val: res, tail })
             }
             ("Test.Prop.Exhaustive.tiersBool", []) => Ok(Control::ApplyVal {
@@ -19964,7 +20154,7 @@ impl<'a> Machine<'a> {
     ) -> EvalRes<Option<RuntimeVal>> {
         for tier in tiers.iter().take(depth.saturating_add(1)) {
             for item in tier {
-                let res = self.eval_pure_subcall(pred.clone(), vec![item.clone()])?;
+                let res = self.eval_demanded_subcall(pred.clone(), vec![item.clone()])?;
                 if matches!(res, RuntimeVal::Bool(false)) {
                     return Ok(Some(item.clone()));
                 }
@@ -20041,14 +20231,14 @@ impl<'a> Machine<'a> {
             }
             ("Bind", [inner, f]) => {
                 let v = self.sample_runtime_gen(inner, size)?;
-                let next_gen = self.eval_pure_subcall(f.clone(), vec![v])?;
+                let next_gen = self.eval_demanded_subcall(f.clone(), vec![v])?;
                 self.sample_runtime_gen(&next_gen, size)
             }
             ("Filter", [p, inner]) => {
                 for _ in 0..256 {
                     let v = self.sample_runtime_gen(inner, size)?;
                     if matches!(
-                        self.eval_pure_subcall(p.clone(), vec![v.clone()])?,
+                        self.eval_demanded_subcall(p.clone(), vec![v.clone()])?,
                         RuntimeVal::Bool(true)
                     ) {
                         return Ok(v);

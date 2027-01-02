@@ -22,7 +22,7 @@ use super::{
     ComparisonMeter, Control, EvalConfig, EvalRes, EvalStats, Fields, FnDef, Frame,
     HostEffectHandler, ListCell, Machine, Program, ResolvedThunk, RuntimeVal, StepMeter, TestRng,
     ValueOrder, bytes_runtime_data, list_cell_to_vec, list_uncons_step, map_num_err,
-    note_pending_lazy_list, to_numeric, unit, vec_to_list_val,
+    note_pending_thunk, to_numeric, unit, vec_to_list_val,
 };
 
 /// The builtin that runs another one with a plan: the plan and the name come before the
@@ -990,8 +990,8 @@ impl<'a> ValueOrder<'a> {
     }
 }
 
-/// Compares two values inside a builtin, which does not evaluate thunks. The tail of a list
-/// that is not evaluated yet is noted for the machine, which runs the builtin again.
+/// Compares two values inside a builtin, which does not evaluate thunks. A thunk that is not
+/// evaluated yet is noted for the machine, which runs the builtin again.
 pub(super) fn compare_vals(
     a: &RuntimeVal,
     b: &RuntimeVal,
@@ -1000,24 +1000,34 @@ pub(super) fn compare_vals(
     if let Some((Planned::Values(plan), methods)) = &order.planned {
         return methods.compare(*plan, a, b, &order.meter);
     }
-    let parts = match compare_heads(a, b, order)? {
-        Heads::Order(ord) => return Ok(ord),
-        Heads::Same(parts) => parts,
+    let mut comparison = match compare_heads(a, b, order) {
+        Ok(Heads::Order(ord)) => return Ok(ord),
+        Ok(Heads::Same(parts)) => Comparison {
+            pending: vec![(parts, Plans::Structural)],
+            ..Comparison::default()
+        },
+        Err(_) if [a, b].iter().any(|val| matches!(val, RuntimeVal::Thunk(_))) => Comparison {
+            current: Some(Pair {
+                lhs: a.clone(),
+                rhs: b.clone(),
+                plan: None,
+            }),
+            ..Comparison::default()
+        },
+        Err(err) => return Err(err),
     };
-    let mut comparison = Comparison {
-        current: None,
-        pending: vec![(parts, Plans::Structural)],
-        ..Comparison::default()
-    };
-    match comparison.run(order)? {
-        Compared::Order(ord) => Ok(ord),
-        Compared::Demands(thunk) => {
-            if comparison.current.is_none() {
-                note_pending_lazy_list(thunk);
-            }
-            Err(not_comparable())
+    loop {
+        match comparison.run(order)? {
+            Compared::Order(ord) => return Ok(ord),
+            Compared::Demands(thunk) => match thunk.map_done(Clone::clone) {
+                Some(val) if comparison.current.is_some() => comparison.resume(val)?,
+                _ => {
+                    note_pending_thunk(thunk);
+                    return Err(not_comparable());
+                }
+            },
+            Compared::Calls(..) | Compared::Converts(..) => return Err(not_comparable()),
         }
-        Compared::Calls(..) | Compared::Converts(..) => Err(not_comparable()),
     }
 }
 

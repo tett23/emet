@@ -44,7 +44,7 @@ fn adr0183_a5_calls_leave_no_pending_lazy_list() {
             ..EvalConfig::default()
         };
         let outcome = eval_program_function(&program, name, vec![], &config, None);
-        (outcome.is_ok(), take_pending_lazy_list().is_some())
+        (outcome.is_ok(), take_pending_thunk().is_some())
     };
     assert_eq!(left("value", 10_000), (true, false));
     assert_eq!(left("failing", 10_000), (false, false));
@@ -62,14 +62,14 @@ fn adr0183_a5_putting_a_program_back_empties_the_pending_lazy_list() {
     let module = parse_module("lazy-lists.emet", LAZY_LISTS, &mut diagnostics)
         .unwrap_or_else(|| panic!("{:?}", diagnostics.resolve()));
     let program = Program::from_module(&module);
-    note_pending_lazy_list(ResolvedThunk::lazy(
+    note_pending_thunk(ResolvedThunk::lazy(
         EvalExprRef::new(EvalExpr::Unit),
         program.cached_top_env.clone(),
     ));
-    assert!(has_pending_lazy_list());
+    assert!(has_pending_thunk());
     let kept = KeptProgram::default();
     kept.put_back(Box::new(program));
-    assert!(!has_pending_lazy_list());
+    assert!(!has_pending_thunk());
     assert!(kept.take().is_some());
 }
 
