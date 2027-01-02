@@ -644,15 +644,25 @@ pub(super) fn builtin_call(
 }
 
 /// The function that calls the builtin `name` with the conversions, for a reference to the
-/// builtin as a value. `None` when the builtin needs no conversion.
+/// builtin as a value. It forces its arguments when they can be thunks. `None` when the builtin
+/// needs neither.
 pub(super) fn builtin_function(
     name: &str,
     arity: usize,
-    call: impl FnOnce(Vec<E>) -> E,
+    has_thunks: bool,
+    mut call: impl FnMut(Vec<E>) -> E,
 ) -> Option<FrontendFunc> {
     let params: Vec<String> = (0..arity).map(|i| format!("a{i}")).collect();
-    let args = params.iter().map(|param| var(param)).collect();
-    let body = builtin_call(&mut Builder::default(), name, args, call)?;
+    let arg = |param: &String| {
+        if has_thunks {
+            E::Force(Box::new(var(param)))
+        } else {
+            var(param)
+        }
+    };
+    let args: Vec<E> = params.iter().map(arg).collect();
+    let body = builtin_call(&mut Builder::default(), name, args.clone(), &mut call)
+        .or_else(|| has_thunks.then(|| call(args)))?;
     let types = vec![FrontendValType::Unknown; arity];
     let result = match standard_types(name) {
         Some((_, result)) if is_number(&result) => FrontendValType::SmallInt,
@@ -706,12 +716,14 @@ pub(super) fn host_call(
 }
 
 /// The function with the public name `name` that calls the function `inner` of Emet. Its
-/// integers have 64 bits. The integer that an executable prints becomes text with the end
-/// `printed_end`, since an exact integer can be larger.
+/// integers have 64 bits. `gives_thunk` tells that the value of `inner` can be a thunk, which the
+/// host does not take (Emet ADR 0134). The integer that an executable prints becomes text with
+/// the end `printed_end`, since an exact integer can be larger.
 pub(super) fn exported_function(
     name: &str,
     inner: &str,
     signature: &Signature,
+    gives_thunk: bool,
     printed_end: Option<&str>,
 ) -> FrontendFunc {
     let mut b = Builder::default();
@@ -738,7 +750,7 @@ pub(super) fn exported_function(
             _ => var(param),
         })
         .collect();
-    let value = app(inner, args);
+    let value = result_for_host(inner, args, gives_thunk);
     let result = &signature.result;
     let number = fixed_ty(result);
     let with_end = |text| match printed_end {
@@ -763,6 +775,31 @@ pub(super) fn exported_function(
     let mut func = function(name, params, types, ret_type, body);
     func.is_pub = true;
     func
+}
+
+/// The public function `name` that gives the host the value of the function `inner` instead of a
+/// thunk (Emet ADR 0134).
+pub(super) fn forcing_function(
+    name: &str,
+    inner: &str,
+    params: &[String],
+    ret_type: FrontendValType,
+) -> FrontendFunc {
+    let args = params.iter().map(|param| var(param)).collect();
+    let body = result_for_host(inner, args, true);
+    let types = vec![FrontendValType::Unknown; params.len()];
+    let mut func = function(name, params.to_vec(), types, ret_type, body);
+    func.is_pub = true;
+    func
+}
+
+fn result_for_host(inner: &str, args: Vec<E>, gives_thunk: bool) -> E {
+    let value = app(inner, args);
+    if gives_thunk {
+        E::Force(Box::new(value))
+    } else {
+        value
+    }
 }
 
 /// The number of parameters of a builtin that [`builtin_call`] accepts.

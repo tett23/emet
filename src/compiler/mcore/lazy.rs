@@ -527,6 +527,15 @@ pub(crate) fn force_demanded_values(expr: CoreExpr) -> CoreExpr {
 
 /// Wraps a value in `Force` unless it is already in weak head normal form.
 fn force_value(expr: CoreExpr) -> CoreExpr {
+    if can_be_thunk(&expr) {
+        CoreExpr::Force(Box::new(expr))
+    } else {
+        expr
+    }
+}
+
+/// Whether the value of `expr` can be a thunk, in a program that has some.
+pub(crate) fn can_be_thunk(expr: &CoreExpr) -> bool {
     match expr {
         CoreExpr::Force(_)
         | CoreExpr::Lit(_)
@@ -538,10 +547,64 @@ fn force_value(expr: CoreExpr) -> CoreExpr {
         | CoreExpr::RecordMake { .. }
         | CoreExpr::RecordSet { .. }
         | CoreExpr::RecordRest { .. }
-        | CoreExpr::Closure { .. } => expr,
-        CoreExpr::Prim { op, .. } if op != PrimOp::Cons => expr,
-        other => CoreExpr::Force(Box::new(other)),
+        | CoreExpr::Closure { .. } => false,
+        CoreExpr::Prim { op, .. } => *op == PrimOp::Cons,
+        _ => true,
     }
+}
+
+/// The functions of `funcs`, a program that has thunks, whose result can be one. The other
+/// functions give a value that is already evaluated.
+pub(crate) fn functions_with_thunk_results(funcs: &[CoreFunc]) -> BTreeSet<&str> {
+    let results: Vec<(&str, Vec<&CoreExpr>)> = funcs
+        .iter()
+        .map(|func| (func.name.as_str(), result_exprs(&func.body)))
+        .collect();
+    let mut evaluated: BTreeSet<&str> = results.iter().map(|(name, _)| *name).collect();
+    loop {
+        let found: Vec<&str> = results
+            .iter()
+            .filter(|(name, exprs)| {
+                evaluated.contains(name)
+                    && exprs.iter().any(|expr| match expr {
+                        CoreExpr::App { func, .. } => !evaluated.contains(func.as_str()),
+                        expr => can_be_thunk(expr),
+                    })
+            })
+            .map(|(name, _)| *name)
+            .collect();
+        if found.is_empty() {
+            break;
+        }
+        for name in found {
+            evaluated.remove(name);
+        }
+    }
+    let names = funcs.iter().map(|func| func.name.as_str());
+    names.filter(|name| !evaluated.contains(name)).collect()
+}
+
+/// The expressions in `body` whose value is the value of `body`.
+fn result_exprs(body: &CoreExpr) -> Vec<&CoreExpr> {
+    let mut results = Vec::new();
+    let mut stack = vec![body];
+    while let Some(expr) = stack.pop() {
+        match expr {
+            CoreExpr::Let { body, .. }
+            | CoreExpr::LetThunk { body, .. }
+            | CoreExpr::LetRec { body, .. }
+            | CoreExpr::Assume { body, .. } => stack.push(body),
+            CoreExpr::If {
+                then_br, else_br, ..
+            } => stack.extend([&**then_br, &**else_br]),
+            CoreExpr::Case { alts, default, .. } => {
+                stack.extend(alts.iter().map(|alt| &alt.body));
+                stack.extend(default.as_deref());
+            }
+            expr => results.push(expr),
+        }
+    }
+    results
 }
 
 /// Rebuilds an expression with `f` applied to each direct child.

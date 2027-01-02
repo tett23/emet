@@ -22,7 +22,9 @@ pub use self::comparisons::Comparisons;
 pub(crate) use self::comparisons::{ComparedCtor, order_lit};
 use self::copies::{BodyOrigin, Copies, CopySource, GivenVars};
 use self::dictionaries::{Dictionaries, GivenDict};
-pub(crate) use self::lazy::{force_demanded_values, has_lazy_thunks};
+pub(crate) use self::lazy::{
+    can_be_thunk, force_demanded_values, functions_with_thunk_results, has_lazy_thunks,
+};
 pub use self::numbers::{ComparedType, NatSide, OperandRepr};
 use self::numbers::{LocalBody, LoweredNumber, OpenFns};
 pub(crate) use self::numbers::{split_typed_name, to_fixed_target, without_rat};
@@ -638,6 +640,8 @@ pub struct LoweredPackage {
     pub references: Vec<StdReference>,
     /// The types of the public functions with an integer in their type.
     pub(crate) exports: BTreeMap<String, Signature>,
+    /// The public functions, with the names of the effects in their signatures.
+    pub(crate) public_effects: BTreeMap<String, Vec<String>>,
 }
 
 /// A reference to a standard library function that the user wrote. The diagnostic of a
@@ -1303,6 +1307,7 @@ fn lower_modules_with(
     ctx.add_standard_bodies();
     let mut bag = DiagnosticBag::new();
     let mut exports = BTreeMap::new();
+    let mut public_effects = BTreeMap::new();
     let mut pending_fns: Vec<PendingTopFn> = Vec::new();
     let mut pending_instances: Vec<PendingInstance> = Vec::new();
 
@@ -1673,6 +1678,10 @@ fn lower_modules_with(
             {
                 ctx.open_fns.insert(core_name, pfn.clone());
             }
+            if pfn.is_pub {
+                let effects = pfn.full_sig.as_ref().map(signature_effects);
+                public_effects.insert(pfn.core_name.clone(), effects.unwrap_or_default());
+            }
             if pfn.is_pub
                 && let Some(sites) = ctx.class_sites.get(&pfn.module_id)
                 && let Some(signature) = sites.numbers.signatures.get(&pfn.source_name)
@@ -1875,6 +1884,7 @@ fn lower_modules_with(
             },
             func_constraints,
             exports,
+            public_effects,
             compiled_haskell: haskell_bundle.cloned().unwrap_or_default(),
             references,
         })))
@@ -2355,6 +2365,25 @@ fn extract_type_constraints(ty: &TypeExpr) -> Vec<TypeConstraint> {
             }
             _ => return out,
         }
+    }
+}
+
+/// The names of the effects in the signature `ty` of a function.
+fn signature_effects(ty: &TypeExpr) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cur = ty;
+    loop {
+        cur = match cur {
+            TypeExpr::Constrained { ty, .. } | TypeExpr::Forall { ty, .. } => &ty.node,
+            TypeExpr::Fun { ret, .. } | TypeExpr::DepFun { ret, .. } => &ret.node,
+            TypeExpr::EffectAnnotated { effect, ty } => {
+                let effects = effect.effects.iter();
+                names.extend(effects.filter_map(|effect| type_expr_head_name(&effect.node)));
+                names.extend(effect.tail.iter().map(|tail| tail.node.clone()));
+                &ty.node
+            }
+            _ => return names,
+        };
     }
 }
 
