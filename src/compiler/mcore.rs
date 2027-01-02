@@ -4422,9 +4422,27 @@ fn lower_expr(
                 ret,
             })
         }
-        Expr::Resume => Ok(CoreExpr::Resume(Box::new(CoreExpr::Lit(CoreLit::Unit)))),
+        Expr::Resume => lower_resume_value(ctx, span, scope, bag),
         Expr::Lambda { params, body } => lower_lambda(ctx, params, body, scope, bag),
     }
+}
+
+/// `resume` that is not called where it is written becomes `\y -> resume y`: mCore has only the
+/// call, which would run the continuation at once.
+fn lower_resume_value(
+    ctx: &mut LowerCtx,
+    span: Option<ByteRange>,
+    scope: &FnLowerScope,
+    bag: &mut DiagnosticBag,
+) -> Result<CoreExpr, DiagnosticBag> {
+    let span = span.unwrap_or(ByteRange::new(0, 0));
+    let arg = ctx.fresh("resume");
+    let body = Expr::App(
+        Box::new(Spanned::new(Expr::Resume, span)),
+        Box::new(Spanned::new(Expr::Var(arg.clone()), span)),
+    );
+    let params = [Spanned::new(Pattern::Var(arg), span)];
+    lower_lambda(ctx, &params, &Spanned::new(body, span), scope, bag)
 }
 
 /// Lifts a lambda to the function `__lambda_<enclosing function>_<number>` whose first
@@ -4880,18 +4898,15 @@ fn lower_app_chain(
 
     match head {
         Expr::Resume => {
+            let resumed = CoreExpr::Resume(Box::new(args.remove(0)));
             if args.is_empty() {
-                Ok(CoreExpr::Resume(Box::new(CoreExpr::Lit(CoreLit::Unit))))
-            } else if args.len() == 1 {
-                Ok(CoreExpr::Resume(Box::new(args.into_iter().next().unwrap())))
-            } else {
-                let first = args.remove(0);
-                Ok(CoreExpr::CallClosure {
-                    callee: Box::new(CoreExpr::Resume(Box::new(first))),
-                    args,
-                    is_tail: tail_pos,
-                })
+                return Ok(resumed);
             }
+            Ok(CoreExpr::CallClosure {
+                callee: Box::new(resumed),
+                args,
+                is_tail: tail_pos,
+            })
         }
         Expr::Con(ctor_name) => Ok(ctx.lower_ctor_application(&scope.module_id, ctor_name, args)),
         Expr::Var(name) => {
