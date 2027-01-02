@@ -7,8 +7,9 @@ use crate::compiler::backend_support::WRITTEN;
 use crate::compiler::compare_lowering::{self, CompareFns};
 use crate::compiler::mcore::{
     CoreAltTag, CoreExpr, CoreLit, CoreProgram, CtorMeta, LIST_APPEND, LoweredPackage, OperandRepr,
-    OptimizationStats, PrimOp as CorePrimOp, StdReference, has_lazy_thunks,
-    lower_module_to_mcore_for_lowering, optimize_mcore, without_rat,
+    OptimizationStats, PrimOp as CorePrimOp, StdReference, can_be_thunk,
+    functions_with_thunk_results, has_lazy_thunks, lower_module_to_mcore_for_lowering,
+    optimize_mcore, without_rat,
 };
 use crate::compiler::{BuildConfig, exact_int, float_lowering};
 use crate::diagnostic::{ByteRange, Diagnostic, DiagnosticBag, DiagnosticCode, Span};
@@ -1711,6 +1712,7 @@ pub fn lower_core_to_mcore_ir_with_options(
 ) -> Result<FrontendCoreModule, DiagnosticBag> {
     let exports = Exports {
         signatures: &BTreeMap::new(),
+        public_effects: &BTreeMap::new(),
         printed_end: None,
     };
     lower_core_to_mcore_ir_with_haskell(program, func_constraints, host_modules, exports, None)
@@ -1723,6 +1725,7 @@ impl LoweredPackage {
     pub(crate) fn exports(&self, printed_end: Option<&'static str>) -> Exports<'_> {
         Exports {
             signatures: &self.exports,
+            public_effects: &self.public_effects,
             printed_end,
         }
     }
@@ -1739,6 +1742,8 @@ pub(crate) fn exact_function_name(name: &str) -> String {
 pub(crate) struct Exports<'a> {
     /// The types of the public functions with an integer in their type.
     pub(crate) signatures: &'a BTreeMap<String, Signature>,
+    /// The public functions, with the names of the effects in their signatures.
+    pub(crate) public_effects: &'a BTreeMap<String, Vec<String>>,
     /// The end of the integer that `main` prints, when the output is a program.
     pub(crate) printed_end: Option<&'static str>,
 }
@@ -1810,6 +1815,24 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             .then_some((func.name.as_str(), signature))
         })
         .collect();
+    let has_thunks = haskell_bundle.is_some_and(|b| b.all_deps().next().is_some())
+        || has_lazy_thunks(&program.funcs);
+    let thunk_results = if has_thunks {
+        functions_with_thunk_results(&program.funcs)
+    } else {
+        BTreeSet::new()
+    };
+    let forced: BTreeSet<&str> = program
+        .funcs
+        .iter()
+        .map(|func| func.name.as_str())
+        .filter(|name| {
+            let effects = exports.public_effects.get(*name);
+            thunk_results.contains(name)
+                && !exported.contains_key(name)
+                && effects.is_some_and(|effects| effects.iter().all(is_host))
+        })
+        .collect();
     // Host operations keep their declared names in the ABI unless two host effects share one.
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for f in &program.funcs {
@@ -1831,14 +1854,12 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
         next_id: 0,
         bag: DiagnosticBag::new(),
         integers: exact_int::Builder::default(),
-        comparisons: CompareFns::new(
-            &program.comparisons,
-            haskell_bundle.is_some_and(|b| b.all_deps().next().is_some())
-                || has_lazy_thunks(&program.funcs),
-        ),
+        comparisons: CompareFns::new(&program.comparisons, has_thunks),
         builtin_functions: BTreeMap::new(),
         host_ops: unhandled_host_ops(program, host_modules),
         exported,
+        forced,
+        has_thunks,
     };
 
     let mut funcs = Vec::with_capacity(program.funcs.len());
@@ -1851,6 +1872,7 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
             .map_or(FrontendValType::Unknown, |ty| {
                 val_type_from_type_expr_with_opaque(ty, &opaque_names)
             });
+        let gives_thunk = thunk_results.contains(cf.name.as_str());
         let constraints = func_constraints.get(&cf.name).cloned().unwrap_or_default();
         let signature = ctx.exported.get(cf.name.as_str()).copied();
         let name = ctx.function_name(&cf.name);
@@ -1860,12 +1882,24 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
                 &cf.name,
                 &name,
                 signature,
+                gives_thunk,
                 printed_end,
             ));
         }
+        let is_forced = ctx.forced.contains(cf.name.as_str());
+        if is_forced {
+            funcs.push(exact_int::forcing_function(
+                &cf.name, &name, &cf.params, ret_type,
+            ));
+        }
+        // A thunk of a scalar is a pointer, so the declared type does not hold for it.
+        let ret_type = match ret_type {
+            FrontendValType::Scalar if gives_thunk => FrontendValType::Unknown,
+            ty => ty,
+        };
         funcs.push(FrontendFunc {
             name,
-            is_pub: cf.is_pub && signature.is_none(),
+            is_pub: cf.is_pub && signature.is_none() && !is_forced,
             params: cf.params.clone(),
             param_types,
             ret_type,
@@ -1895,7 +1929,7 @@ pub(crate) fn lower_core_to_mcore_ir_with_haskell(
     let referenced = referenced_func_names(
         funcs
             .iter()
-            .filter(|func| !ctx.exported.contains_key(func.name.as_str())),
+            .filter(|func| !ctx.has_outer_function(&func.name)),
     );
     let cafs: Vec<FrontendCafDecl> = program
         .funcs
@@ -2149,6 +2183,10 @@ struct LowerIrCtx<'a> {
     host_ops: BTreeMap<(String, String), &'a HostEffectOpSpec>,
     /// The public functions that code outside Emet calls with 64-bit integers.
     exported: BTreeMap<&'a str, &'a Signature>,
+    /// The other public functions whose value can be a thunk, which the host does not take.
+    forced: BTreeSet<&'a str>,
+    /// Whether a value of the program can be a thunk.
+    has_thunks: bool,
 }
 
 impl<'a> LowerIrCtx<'a> {
@@ -2312,10 +2350,15 @@ impl<'a> LowerIrCtx<'a> {
         }
     }
 
-    /// The name of the function `name` of Emet. A public function with integers has the
-    /// name of its function for the outside.
+    /// Whether code outside Emet calls the function `name` through another function.
+    fn has_outer_function(&self, name: &str) -> bool {
+        self.exported.contains_key(name) || self.forced.contains(name)
+    }
+
+    /// The name of the function `name` of Emet. A public function with a function for the
+    /// outside gives that function its name.
     fn function_name(&self, name: &str) -> String {
-        if self.exported.contains_key(name) {
+        if self.has_outer_function(name) {
             exact_function_name(name)
         } else {
             name.to_owned()
@@ -2355,7 +2398,9 @@ impl<'a> LowerIrCtx<'a> {
         if self.builtin_functions.contains_key(&function) {
             return function;
         }
-        let built = exact_int::builtin_function(name, arity, |args| self.call_builtin(name, args));
+        let built = exact_int::builtin_function(name, arity, self.has_thunks, |args| {
+            self.call_builtin(name, args)
+        });
         match built {
             Some(built) => {
                 self.builtin_functions.insert(function.clone(), built);
@@ -2368,13 +2413,22 @@ impl<'a> LowerIrCtx<'a> {
         }
     }
 
+    /// An argument of an operation outside the program, which takes no thunk (Emet ADR 0134).
+    fn lower_demanded(&mut self, arg: &CoreExpr) -> FrontendExpr {
+        let value = self.lower_expr(arg);
+        if self.has_thunks && can_be_thunk(arg) {
+            FrontendExpr::Force(Box::new(value))
+        } else {
+            value
+        }
+    }
+
     fn lower_perform(
         &mut self,
         effect: Option<&String>,
         op: &str,
         args: &[CoreExpr],
     ) -> FrontendExpr {
-        let args = args.iter().map(|a| self.lower_expr(a)).collect();
         let name = self.op_name(effect.map(String::as_str), op);
         let perform = |args| FrontendExpr::Perform {
             eff: effect.cloned(),
@@ -2388,6 +2442,18 @@ impl<'a> LowerIrCtx<'a> {
                 let is_effect = effect.is_none_or(|effect| effect == host_effect);
                 (is_effect && host_op == op).then_some(*spec)
             });
+        let is_host = spec.is_some()
+            || effect.is_some_and(|effect| crate::effects::is_protected_host_effect(effect));
+        let args = args
+            .iter()
+            .map(|arg| {
+                if is_host {
+                    self.lower_demanded(arg)
+                } else {
+                    self.lower_expr(arg)
+                }
+            })
+            .collect();
         match spec {
             Some(spec) => {
                 exact_int::host_call(&mut self.integers, &spec.args, &spec.ret, args, perform)
@@ -2533,9 +2599,19 @@ impl<'a> LowerIrCtx<'a> {
                 args,
                 is_tail,
             } => {
-                let lowered_args: Vec<FrontendExpr> =
-                    args.iter().map(|a| self.lower_expr(a)).collect();
                 let func = without_rat(func);
+                let is_emet =
+                    self.defined_funcs.contains(func) && !float_lowering::is_library(func);
+                let lowered_args: Vec<FrontendExpr> = args
+                    .iter()
+                    .map(|arg| {
+                        if is_emet {
+                            self.lower_expr(arg)
+                        } else {
+                            self.lower_demanded(arg)
+                        }
+                    })
+                    .collect();
                 match func {
                     compare_lowering::STRING_EQ => {
                         return FrontendExpr::Prim {

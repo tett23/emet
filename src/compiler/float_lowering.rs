@@ -165,6 +165,11 @@ pub(super) fn show_name(width: FloatWidth) -> String {
     typed_name("show", width)
 }
 
+/// Whether `name` is a function of [`SOURCE`].
+pub(super) fn is_library(name: &str) -> bool {
+    name.starts_with(PREFIX)
+}
+
 /// [`SOURCE`] as functions with their names in a program.
 fn library() -> Result<&'static CoreProgram, DiagnosticBag> {
     static LIBRARY: OnceLock<Result<CoreProgram, DiagnosticBag>> = OnceLock::new();
