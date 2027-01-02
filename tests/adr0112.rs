@@ -1,3 +1,6 @@
+#[path = "support/native_exe.rs"]
+mod native_exe;
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -66,7 +69,7 @@ fn run_native_exe_stdout(dir: &Path) -> String {
         perms.set_mode(0o755);
         fs::set_permissions(&exe_path, perms).expect("chmod +x");
     }
-    let out = Command::new(&exe_path).output().expect("run native exe");
+    let out = native_exe::output(&mut Command::new(&exe_path)).expect("run native exe");
     assert!(
         out.status.success(),
         "native exe failed (status {:?}): {}",

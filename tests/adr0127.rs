@@ -1,6 +1,9 @@
 #[path = "support/wasmtime.rs"]
 mod wasmtime;
 
+#[path = "support/native_exe.rs"]
+mod native_exe;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -75,7 +78,7 @@ fn compile_and_run_native(dir: &Path) -> String {
         perms.set_mode(0o755);
         fs::set_permissions(&exe_path, perms).expect("chmod +x");
     }
-    let out = Command::new(&exe_path).output().expect("run native exe");
+    let out = native_exe::output(&mut Command::new(&exe_path)).expect("run native exe");
     assert!(
         out.status.success(),
         "native exe failed (status {:?}): {}",
